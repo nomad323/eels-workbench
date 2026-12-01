@@ -1,0 +1,280 @@
+"""Safe NPY (v1/v2/v3), sidecar JSON calibration, DM4 fallback, and synchronized regex pairing."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+import operator
+from pathlib import Path
+import re
+from typing import Any
+
+import numpy as np
+from numpy.lib import format as npformat
+
+# Official synchronized acquisition naming rule:
+# (Acquire|Sequence) Synchronized (EELS Image|EELS|HAADF) <ID>.(npy|json|dm4)
+SYNC_FILE_RE = re.compile(
+    r"^(?:(?P<prefix>.+?)[_-])?"
+    r"(?P<mode>Acquire|Sequence)\s+Synchronized\s+"
+    r"(?P<kind>EELS\s+Image|EELS|HAADF)\s+"
+    r"(?P<acq_id>\d+)\.(?P<ext>npy|json|dm4)$",
+    re.IGNORECASE,
+)
+
+
+def read_npy_header(fp) -> tuple[tuple[int, ...], np.dtype]:
+    """Read NPY v1/v2/v3 header safely; reject object/non-numeric and Fortran arrays."""
+    version = npformat.read_magic(fp)
+    readers = {
+        (1, 0): npformat.read_array_header_1_0,
+        (2, 0): npformat.read_array_header_2_0,
+        (3, 0): getattr(npformat, "read_array_header_3_0", npformat.read_array_header_2_0),
+    }
+    if version not in readers:
+        raise ValueError(f"Unsupported NPY version {version}")
+    shape, fortran, dtype = readers[version](fp)
+    if fortran or dtype.hasobject or dtype.kind not in "biufc":
+        raise ValueError("Only C-order numeric arrays accepted")
+    return shape, dtype
+
+
+def read_exact(fp, n: int) -> bytes:
+    """Handle legal short reads; EOF before n bytes remains an error."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Byte count must be nonnegative")
+    chunks = []
+    remaining = n
+    while remaining:
+        chunk = fp.read(remaining)
+        if not chunk:
+            raise OSError(f"Truncated input: {n - remaining} < {n}")
+        if len(chunk) > remaining:
+            raise OSError("Stream returned more bytes than requested")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def load_npy_safe(path: str | Path) -> np.ndarray:
+    """Load numeric C-order NPY safely without pickle execution."""
+    p = Path(path)
+    with p.open("rb") as fp:
+        shape, dtype = read_npy_header(fp)
+        raw = read_exact(fp, math.prod(shape) * dtype.itemsize)
+    return np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float64, copy=True)
+
+
+def to_jsonable(x: Any) -> Any:
+    """Convert NumPy scalars/arrays and non-finite floats cleanly to strict JSON types."""
+    if isinstance(x, dict):
+        return {str(k): to_jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [to_jsonable(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return to_jsonable(x.tolist())
+    if isinstance(x, np.generic):
+        return to_jsonable(x.item())
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    if isinstance(x, Path):
+        return str(x)
+    return x
+
+
+@dataclass
+class AxisCoord:
+    scale: float = 1.0
+    offset: float = 0.0
+    unit: str = "ch"
+
+    def values(self, length: int) -> np.ndarray:
+        return self.offset + np.arange(length, dtype=np.float64) * self.scale
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"scale": float(self.scale), "offset": float(self.offset), "unit": str(self.unit)}
+
+
+def parse_sidecar_calibrations(
+    meta: dict[str, Any] | None,
+    ndim: int,
+    modality: str,
+) -> tuple[list[str], dict[str, AxisCoord], dict[str, Any]]:
+    """Extract axis names and physical calibrations from Nion Swift or custom sidecar JSON.
+
+    Gracefully degrades to channel/pixel coordinates when sidecar JSON is absent or partial.
+    """
+    is_seq = bool(meta.get("is_sequence", False)) if meta else False
+    # Determine canonical axis names from dimensionality and modality
+    norm_mod = modality.upper().strip()
+    if norm_mod == "HAADF":
+        if ndim == 1:
+            axes = ["x"]
+        elif ndim == 2:
+            axes = ["y", "x"]
+        else:
+            axes = ["t", "y", "x"][-ndim:]
+    elif norm_mod == "EELS IMAGE":
+        if ndim == 2:
+            axes = ["q", "E"]
+        elif ndim == 3:
+            axes = ["z", "q", "E"]
+        else:
+            axes = (["t", "y", "x", "q", "E"] if is_seq else ["y", "x", "q", "E"])[-ndim:]
+    else:  # Standard Synchronized EELS
+        if ndim == 1:
+            axes = ["E"]
+        elif ndim == 2:
+            axes = ["t", "E"] if is_seq else ["x", "E"]
+        elif ndim == 3:
+            axes = ["t", "x", "E"] if is_seq else ["y", "x", "E"]
+        else:
+            axes = ["t", "y", "x", "E"][-ndim:]
+
+    default_units = {"E": "ch", "q": "ch", "x": "px", "y": "px", "z": "px", "t": "frame"}
+    coords = {ax: AxisCoord(1.0, 0.0, default_units.get(ax, "px")) for ax in axes}
+    extra_info: dict[str, Any] = {"calibrated": False}
+
+    if not meta:
+        return axes, coords, extra_info
+
+    # 1. Nion Swift standard dimensional_calibrations list
+    dim_cals = meta.get("dimensional_calibrations") or meta.get("calibrations")
+    if isinstance(dim_cals, list) and len(dim_cals) > 0:
+        for idx, ax in enumerate(axes):
+            if idx < len(dim_cals) and isinstance(dim_cals[idx], dict):
+                dc = dim_cals[idx]
+                scale = float(dc.get("scale", 1.0) or 1.0)
+                offset = float(dc.get("offset", 0.0) or 0.0)
+                unit = str(dc.get("units", dc.get("unit", "")) or default_units.get(ax, "px")).strip()
+                if not unit:
+                    unit = default_units.get(ax, "px")
+                coords[ax] = AxisCoord(scale=scale, offset=offset, unit=unit)
+                if unit not in ("ch", "px", "frame") or scale != 1.0 or offset != 0.0:
+                    extra_info["calibrated"] = True
+
+    # 2. Explicit flat or nested convenience keys (energy_offset, dispersion, pixel_size_nm, etc.)
+    hw = meta.get("metadata", {}).get("hardware_source", {}) if isinstance(meta.get("metadata"), dict) else {}
+    flat_sources = [meta, hw]
+    for src in flat_sources:
+        if not isinstance(src, dict):
+            continue
+        if "E" in coords:
+            disp = src.get("dispersion") or src.get("energy_scale") or src.get("eV_per_channel")
+            e_off = src.get("energy_offset") if "energy_offset" in src else src.get("e_offset")
+            e_unit = src.get("energy_unit") or src.get("energy_units")
+            if disp is not None:
+                coords["E"].scale = float(disp)
+                if coords["E"].unit == "ch":
+                    coords["E"].unit = str(e_unit or "eV")
+                extra_info["calibrated"] = True
+            if e_off is not None:
+                coords["E"].offset = float(e_off)
+                if coords["E"].unit == "ch":
+                    coords["E"].unit = str(e_unit or "eV")
+                extra_info["calibrated"] = True
+        for sp_ax in ("x", "y", "z"):
+            if sp_ax in coords:
+                px = src.get("pixel_size") or src.get("pixel_size_nm") or src.get(f"{sp_ax}_scale")
+                if px is not None:
+                    coords[sp_ax].scale = float(px)
+                    if coords[sp_ax].unit == "px":
+                        coords[sp_ax].unit = str(src.get("spatial_unit", "nm"))
+                    extra_info["calibrated"] = True
+
+    for key in ("high_tension_v", "beam_energy_eV", "exposure_ms", "collection_angle_mrad", "convergence_angle_mrad", "title"):
+        if key in meta:
+            extra_info[key] = meta[key]
+        elif key in hw:
+            extra_info[key] = hw[key]
+
+    return axes, coords, extra_info
+
+
+@dataclass
+class PairedAcquisitionItem:
+    """Represents one discovered synchronized dataset in a folder."""
+    group_key: str
+    acq_mode: str
+    acq_id: str
+    modality: str  # "EELS" or "EELS Image"
+    eels_path: Path
+    eels_json: Path | None = None
+    haadf_path: Path | None = None
+    haadf_json: Path | None = None
+    extra_files: list[Path] = field(default_factory=list)
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "group_key": self.group_key,
+            "acq_mode": self.acq_mode,
+            "acq_id": self.acq_id,
+            "modality": self.modality,
+            "eels_file": self.eels_path.name,
+            "has_eels_json": self.eels_json is not None,
+            "haadf_file": self.haadf_path.name if self.haadf_path else None,
+            "has_haadf_json": self.haadf_json is not None,
+        }
+
+
+def scan_synchronized_directory(directory: str | Path) -> list[PairedAcquisitionItem]:
+    """Scan a folder using the official 3-class synchronized naming rule and pair EELS + HAADF + JSON."""
+    folder = Path(directory)
+    if not folder.is_dir():
+        return []
+
+    buckets: dict[tuple[str, str, str], dict[str, Path]] = {}
+    for f in sorted(folder.iterdir()):
+        if not f.is_file():
+            continue
+        m = SYNC_FILE_RE.match(f.name)
+        if not m:
+            continue
+        prefix = (m.group("prefix") or "").strip().lower()
+        mode = m.group("mode").capitalize()
+        kind = re.sub(r"\s+", " ", m.group("kind").strip()).upper()
+        if kind == "EELS IMAGE":
+            kind_norm = "EELS Image"
+        elif kind == "EELS":
+            kind_norm = "EELS"
+        else:
+            kind_norm = "HAADF"
+        acq_id = m.group("acq_id")
+        ext = m.group("ext").lower()
+        key = (prefix, mode, acq_id)
+        buckets.setdefault(key, {})[f"{kind_norm}.{ext}"] = f
+
+    items: list[PairedAcquisitionItem] = []
+    for (prefix, mode, acq_id), files in sorted(buckets.items(), key=lambda x: (x[0][1], int(x[0][2]))):
+        for mod in ("EELS", "EELS Image"):
+            data_path = files.get(f"{mod}.npy") or files.get(f"{mod}.dm4")
+            if data_path is None:
+                continue
+            eels_json = files.get(f"{mod}.json")
+            if eels_json is None:
+                candidate = data_path.with_suffix(".json")
+                if candidate.is_file():
+                    eels_json = candidate
+            haadf_path = files.get("HAADF.npy") or files.get("HAADF.dm4")
+            haadf_json = files.get("HAADF.json")
+            if haadf_path is not None and haadf_json is None:
+                hcand = haadf_path.with_suffix(".json")
+                if hcand.is_file():
+                    haadf_json = hcand
+            label_prefix = f"{prefix}_" if prefix else ""
+            mod_slug = "EELSImg" if mod == "EELS Image" else "EELS"
+            group_key = f"{label_prefix}{mode}_{mod_slug}_{acq_id}"
+            items.append(
+                PairedAcquisitionItem(
+                    group_key=group_key,
+                    acq_mode=mode,
+                    acq_id=acq_id,
+                    modality=mod,
+                    eels_path=data_path,
+                    eels_json=eels_json,
+                    haadf_path=haadf_path,
+                    haadf_json=haadf_json,
+                )
+            )
+    return items

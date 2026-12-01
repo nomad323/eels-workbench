@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+sample_data/*.npy
+sample_data/*.json
+sample_data/*.dm4

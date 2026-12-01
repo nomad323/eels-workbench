@@ -1,0 +1,220 @@
+"""Spatial translation, 2D NCC registration (bug-fixed), and 1D scanline row-drift estimation."""
+from __future__ import annotations
+
+import numpy as np
+
+
+def sample_spatial(
+    a: np.ndarray,
+    dy: float,
+    dx: float,
+    valid: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Output[y, x] = input[y + dy, x + dx] with strict bilinear valid support."""
+    a = np.asarray(a)
+    if a.ndim < 2 or min(a.shape[:2]) == 0:
+        raise ValueError("Expected nonempty spatial axes")
+    if not np.isfinite(dy) or not np.isfinite(dx):
+        raise ValueError("Shifts must be finite")
+    ny, nx = a.shape[:2]
+    if valid is not None and np.shape(valid) != (ny, nx):
+        raise ValueError("valid must match the two spatial axes")
+
+    if float(dy).is_integer() and float(dx).is_integer():
+        iy, ix = int(dy), int(dx)
+        if valid is None:
+            valid = (
+                np.all(np.isfinite(a), axis=tuple(range(2, a.ndim)))
+                if a.ndim > 2
+                else np.isfinite(a)
+            )
+        out = np.full(a.shape, np.nan, dtype=np.float64)
+        ok = np.zeros((ny, nx), dtype=bool)
+        y0, y1 = max(0, -iy), min(ny, ny - iy)
+        x0, x1 = max(0, -ix), min(nx, nx - ix)
+        if y1 > y0 and x1 > x0:
+            source = (slice(y0 + iy, y1 + iy), slice(x0 + ix, x1 + ix))
+            target = (slice(y0, y1), slice(x0, x1))
+            mask = np.asarray(valid, dtype=bool)[source]
+            out[target] = np.where(mask[(...,) + (None,) * (a.ndim - 2)], a[source], np.nan)
+            ok[target] = mask
+        return out, ok
+
+    yy, xx = np.meshgrid(np.arange(ny) + dy, np.arange(nx) + dx, indexing="ij")
+    y0, x0 = np.floor(yy).astype(int), np.floor(xx).astype(int)
+    fy, fx = yy - y0, xx - x0
+    result = np.zeros(a.shape, dtype=np.float64)
+    ok = np.ones((ny, nx), dtype=bool)
+    if valid is None:
+        valid = (
+            np.all(np.isfinite(a), axis=tuple(range(2, a.ndim)))
+            if a.ndim > 2
+            else np.isfinite(a)
+        )
+    for oy, ox, w in [
+        (0, 0, (1 - fy) * (1 - fx)),
+        (0, 1, (1 - fy) * fx),
+        (1, 0, fy * (1 - fx)),
+        (1, 1, fy * fx),
+    ]:
+        yi, xi = y0 + oy, x0 + ox
+        needed = w > 1e-10
+        inside = (yi >= 0) & (yi < ny) & (xi >= 0) & (xi < nx)
+        yc, xc = np.clip(yi, 0, ny - 1), np.clip(xi, 0, nx - 1)
+        good = inside & valid[yc, xc]
+        ok &= ~needed | good
+        ww = w[(...,) + (None,) * (a.ndim - 2)]
+        result += np.where((good & needed)[(...,) + (None,) * (a.ndim - 2)], a[yc, xc], 0.0) * ww
+    result[~ok] = np.nan
+    return result, ok
+
+
+def highpass(a: np.ndarray, valid: np.ndarray, radius: int = 2) -> np.ndarray:
+    accum = np.zeros(a.shape, dtype=np.float64)
+    count = np.zeros(a.shape, dtype=np.float64)
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            b, ok = sample_spatial(a, dy, dx, valid)
+            accum[ok] += b[ok]
+            count[ok] += 1.0
+    out = a - accum / np.maximum(count, 1.0)
+    out[~valid] = np.nan
+    return out
+
+
+def corr(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
+    """Zero-variance-safe normalized cross-correlation (fixes NaN poisoning in max())."""
+    if np.count_nonzero(mask) < 2:
+        return -2.0
+    x, y = a[mask], b[mask]
+    x = x - np.mean(x)
+    y = y - np.mean(y)
+    denom = float(np.sqrt(np.dot(x, x) * np.dot(y, y)))
+    if not np.isfinite(denom) or denom <= 1e-15:
+        return -2.0
+    val = float(np.dot(x, y) / denom)
+    return val if np.isfinite(val) else -2.0
+
+
+def register_2d(
+    ref: np.ndarray,
+    moving: np.ndarray,
+    rv: np.ndarray | None = None,
+    mv: np.ndarray | None = None,
+    ry: int = 8,
+    rx: int = 15,
+) -> dict:
+    """2D NCC translation search with subpixel refinement; safe for small windows and flat regions."""
+    ref = np.asarray(ref, dtype=np.float64)
+    moving = np.asarray(moving, dtype=np.float64)
+    if rv is None:
+        rv = np.isfinite(ref)
+    if mv is None:
+        mv = np.isfinite(moving)
+    ry = max(0, int(ry))
+    rx = max(0, int(rx))
+    r, m = highpass(ref, rv), highpass(moving, mv)
+
+    def score(dy: float, dx: float) -> float:
+        b, ok = sample_spatial(m, dy, dx, mv)
+        ok &= rv
+        if ok.sum() < 0.5 * min(rv.sum(), mv.sum()):
+            return -2.0
+        return corr(r, b, ok)
+
+    scores = [(score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
+    best = max(scores, key=lambda item: item[0])
+    sep_candidates = [
+        s[0] for s in scores if abs(s[1] - best[1]) >= 2 or abs(s[2] - best[2]) >= 2
+    ]
+    separated = max(sep_candidates) if sep_candidates else best[0]
+
+    fine = [
+        (score(float(y), float(x)), float(y), float(x))
+        for y in np.arange(best[1] - 0.6, best[1] + 0.61, 0.1)
+        for x in np.arange(best[2] - 0.6, best[2] + 0.61, 0.1)
+    ]
+    s, y, x = max(fine, key=lambda item: item[0])
+    shifted, ok = sample_spatial(moving, y, x, mv)
+    return dict(
+        sample_dy=round(y, 4),
+        sample_dx=round(x, 4),
+        highpass_ncc=float(s),
+        coarse_separated_peak_gap=float(best[0] - separated),
+        raw_ncc=corr(ref, shifted, ok & rv),
+        overlap_pixels=int((ok & rv).sum()),
+        search_boundary=bool((ry > 0 and abs(best[1]) == ry) or (rx > 0 and abs(best[2]) == rx)),
+    )
+
+
+def estimate_row_shifts_1d(
+    image_2d: np.ndarray,
+    max_shift: int = 12,
+    reference_mode: str = "neighbor_chain",
+    damping: float = 0.85,
+) -> np.ndarray:
+    """Estimate 1D per-row horizontal shifts along axis 1 (fast-scan axis) from a 2D HAADF map.
+
+    Returns `shifts` of shape `(ny,)` such that resampling `image[y, x + shifts[y]]` aligns features.
+    """
+    img = np.asarray(image_2d, dtype=np.float64)
+    if img.ndim != 2:
+        raise ValueError("Expected 2D image for row-by-row alignment")
+    ny, nx = img.shape
+    if ny < 2 or nx < 4 or max_shift <= 0:
+        return np.zeros(ny, dtype=np.float64)
+
+    max_s = min(int(max_shift), nx // 3)
+    # Detrend each row gently to emphasize structural gradients/interfaces
+    detrended = np.zeros_like(img)
+    for y in range(ny):
+        row = img[y]
+        finite = np.isfinite(row)
+        if np.count_nonzero(finite) < 4:
+            continue
+        med = np.median(row[finite])
+        clean = np.where(finite, row - med, 0.0)
+        grad = np.gradient(clean)
+        detrended[y] = grad
+
+    def best_1d_shift(ref_1d: np.ndarray, mov_1d: np.ndarray) -> float:
+        best_c, best_d = -2.0, 0
+        for d in range(-max_s, max_s + 1):
+            x0, x1 = max(0, -d), min(nx, nx - d)
+            if x1 - x0 < max(4, nx // 3):
+                continue
+            r_seg = ref_1d[x0:x1]
+            m_seg = mov_1d[x0 + d : x1 + d]
+            denom = float(np.sqrt(np.dot(r_seg, r_seg) * np.dot(m_seg, m_seg)))
+            c = float(np.dot(r_seg, m_seg) / denom) if denom > 1e-12 else -2.0
+            if c > best_c:
+                best_c, best_d = c, d
+        # Subpixel 3-point parabolic refinement around best_d
+        if -max_s < best_d < max_s:
+            vals = []
+            for dd in (best_d - 1, best_d, best_d + 1):
+                x0, x1 = max(0, -dd), min(nx, nx - dd)
+                r_seg = ref_1d[x0:x1]
+                m_seg = mov_1d[x0 + dd : x1 + dd]
+                denom = float(np.sqrt(np.dot(r_seg, r_seg) * np.dot(m_seg, m_seg)))
+                vals.append(float(np.dot(r_seg, m_seg) / denom) if denom > 1e-12 else -2.0)
+            denom_p = 2.0 * (vals[0] - 2.0 * vals[1] + vals[2])
+            if abs(denom_p) > 1e-12 and vals[1] >= vals[0] and vals[1] >= vals[2]:
+                frac = np.clip((vals[0] - vals[2]) / denom_p, -0.5, 0.5)
+                return float(best_d + frac)
+        return float(best_d)
+
+    shifts = np.zeros(ny, dtype=np.float64)
+    if reference_mode == "median_profile":
+        ref_prof = np.nanmedian(detrended, axis=0)
+        for y in range(ny):
+            shifts[y] = best_1d_shift(ref_prof, detrended[y])
+    else:
+        # Neighbor-chained relative shift with zero-mean drift removal so straight vertical features stay vertical
+        rel = np.zeros(ny, dtype=np.float64)
+        for y in range(1, ny):
+            rel[y] = best_1d_shift(detrended[y - 1], detrended[y]) * damping
+        cum = np.cumsum(rel)
+        # Remove linear shear trend only if minimal, keep zero-median centering
+        shifts = cum - np.median(cum)
+    return np.clip(shifts, -max_s, max_s)

@@ -1,0 +1,398 @@
+"""Fractional channel integration, Pearson VII + bounded soft-L1 fitting, Power-Law, Fourier-Log, and KK."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import operator
+import numpy as np
+
+from .spectral import align_energy
+
+
+def _grid(energy: np.ndarray) -> tuple[np.ndarray, float]:
+    e = np.asarray(energy, dtype=np.float64)
+    if e.ndim != 1 or e.size < 2 or not np.all(np.isfinite(e)):
+        raise ValueError("Expected a finite 1D energy axis with >= 2 channels")
+    de = float(np.median(np.diff(e)))
+    if de <= 0 or not np.allclose(np.diff(e), de, rtol=1e-5, atol=1e-9):
+        raise ValueError("Uniform increasing channel centers required")
+    return e, de
+
+
+@dataclass(frozen=True)
+class WindowIntegral:
+    """Fractional uniform-channel integration of counts/channel; outside-window NaNs ignored."""
+    channels: int
+    indices: np.ndarray
+    weights: np.ndarray
+
+    @classmethod
+    def prepare(cls, energy: np.ndarray, window: tuple[float, float]) -> "WindowIntegral":
+        e, de = _grid(energy)
+        lo, hi = float(window[0]), float(window[1])
+        if not np.isfinite(lo) or not np.isfinite(hi) or hi < lo:
+            raise ValueError("Expected finite ordered integration bounds")
+        weights = np.maximum(0.0, np.minimum(e + de / 2.0, hi) - np.maximum(e - de / 2.0, lo)) / de
+        indices = np.flatnonzero(weights > 0)
+        weights = weights[indices]
+        indices.setflags(write=False)
+        weights.setflags(write=False)
+        return cls(len(e), indices, weights)
+
+    def apply(self, counts: np.ndarray) -> np.ndarray:
+        a = np.asarray(counts, dtype=np.float64)
+        if a.ndim == 0 or a.shape[-1] != self.channels:
+            raise ValueError("Counts must match the prepared energy axis")
+        if self.indices.size == 0:
+            return np.zeros(a.shape[:-1], dtype=np.float64)
+        return np.sum(a[..., self.indices] * self.weights, axis=-1)
+
+
+def strict_axis_sum(
+    a: np.ndarray,
+    axes_to_sum: tuple[int, ...],
+    mode: str = "mean_valid",
+) -> np.ndarray:
+    """Aggregate over selected spatial/momentum axes while respecting NaN support."""
+    arr = np.asarray(a, dtype=np.float64)
+    if not axes_to_sum:
+        return arr.copy()
+    if mode == "strict_common":
+        return np.sum(arr, axis=axes_to_sum)
+    finite = np.isfinite(arr)
+    count = np.sum(finite, axis=axes_to_sum)
+    total = np.sum(np.where(finite, arr, 0.0), axis=axes_to_sum)
+    if mode == "sum_valid":
+        return np.where(count > 0, total, np.nan)
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
+# --- Pearson VII + Bounded Soft-L1 Solver ---
+
+def pearson(e: np.ndarray, p: np.ndarray, unit: float) -> np.ndarray:
+    amp = np.exp(p[0])
+    center = p[1] * unit
+    width = np.exp(p[2]) * unit
+    m = np.exp(p[3])
+    ratio = np.exp(p[4]) if len(p) > 4 else 1.0
+    w = np.where(e > center, width * ratio, width)
+    return amp * (1.0 + 4.0 * np.expm1(np.log(2.0) / m) * ((e - center) / w) ** 2) ** (-m)
+
+
+def pearson_jacobian(e: np.ndarray, p: np.ndarray, unit: float) -> np.ndarray:
+    e = np.asarray(e, dtype=np.float64)
+    g = pearson(e, p, unit)
+    m = np.exp(p[3])
+    width = np.exp(p[2]) * unit
+    right = e > p[1] * unit
+    ratio = np.exp(p[4]) if len(p) > 4 else 1.0
+    w = width * np.where(right, ratio, 1.0)
+    z = (e - p[1] * unit) / w
+    h = np.log(2.0) / m
+    t = np.expm1(h)
+    q = 1.0 + 4.0 * t * z * z
+    dw = 8.0 * m * t * z * z / q
+    columns = [
+        np.ones_like(e),
+        8.0 * m * t * z / (w * q) * unit,
+        dw,
+        -m * np.log(q) + 4.0 * m * z * z * h * np.exp(h) / q,
+    ]
+    if len(p) > 4:
+        columns.append(dw * right)
+    return np.stack(columns, axis=-1) * g[..., None]
+
+
+def soft_l1(r: np.ndarray) -> float:
+    return float(np.sum(2.0 * (np.sqrt(1.0 + r * r) - 1.0)))
+
+
+def bounded_robust(fun, start, lo, hi, iterations: int = 800, jac=None) -> tuple[np.ndarray, dict]:
+    iterations = operator.index(iterations)
+    start, lo, hi = (np.asarray(v, dtype=np.float64) for v in (start, lo, hi))
+    if iterations <= 0:
+        raise ValueError("iterations must be positive")
+    p = np.clip(start, lo, hi)
+    r = np.asarray(fun(p), dtype=np.float64)
+    score, damping = soft_l1(r), 0.01
+    accepted, converged, stop_reason = 0, False, "iteration limit"
+
+    for iteration in range(iterations):
+        if jac is None:
+            cols = []
+            for k in range(len(p)):
+                if lo[k] == hi[k]:
+                    cols.append(np.zeros_like(r))
+                    continue
+                step = 2e-5 * max(1.0, abs(p[k]))
+                q = p.copy()
+                q[k] = min(hi[k], p[k] + step)
+                if q[k] == p[k]:
+                    q[k] = max(lo[k], p[k] - step)
+                cols.append((fun(q) - r) / (q[k] - p[k]))
+            J = np.stack(cols, axis=-1)
+        else:
+            J = np.asarray(jac(p), dtype=np.float64)
+
+        robust_w = 1.0 / np.sqrt(1.0 + r * r)
+        H = J.T @ (robust_w[:, None] * J)
+        g = J.T @ (robust_w * r)
+        diag = np.maximum(np.diag(H), 1e-9)
+
+        active = ((p <= lo + 1e-8) & (g > 0)) | ((p >= hi - 1e-8) & (g < 0)) | (lo == hi)
+        free = ~active
+        if not free.any():
+            converged, stop_reason = True, "all feasible directions active"
+            break
+        delta = np.zeros_like(p)
+        try:
+            delta[free] = np.linalg.solve(
+                H[np.ix_(free, free)] + damping * np.diag(diag[free]), -g[free]
+            )
+        except np.linalg.LinAlgError:
+            damping *= 10.0
+            continue
+        q = np.clip(p + delta, lo, hi)
+        rr = fun(q)
+        ss = soft_l1(rr)
+        if ss < score:
+            change = score - ss
+            p, r, score = q, rr, ss
+            accepted += 1
+            damping = max(damping / 2.0, 1e-8)
+            if np.max(np.abs(delta)) < 1e-7 or change < 1e-9 * (1.0 + score):
+                converged, stop_reason = True, "step/objective tolerance"
+                break
+        else:
+            damping = min(damping * 5.0, 1e12)
+        if damping >= 1e12:
+            stop_reason = "damping limit"
+            break
+
+    return p, {
+        "objective": score,
+        "iterations": iteration + 1,
+        "accepted_steps": accepted,
+        "converged": converged,
+        "stop_reason": stop_reason,
+    }
+
+
+def fit_pearson_background_1d(
+    e: np.ndarray,
+    y: np.ndarray,
+    fit_windows: list[tuple[float, float]],
+    asymmetric: bool = True,
+    neg_penalty: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Fit Pearson VII ZLP/elastic tail over one or two sideband windows on 1D or pooled spectrum."""
+    e = np.asarray(e, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    use = np.zeros(len(e), dtype=bool)
+    for lo_w, hi_w in fit_windows:
+        use |= (e >= lo_w) & (e <= hi_w)
+    use &= np.isfinite(y)
+    if np.count_nonzero(use) < 6:
+        raise ValueError("Need at least 6 finite channels inside Pearson fit windows")
+
+    de = float(np.median(np.diff(e)))
+    unit = max(de, 1e-3)
+    finite_y = np.where(np.isfinite(y), y, -np.inf)
+    peak_idx = int(np.argmax(finite_y))
+    c0 = float(e[peak_idx])
+    baseline = float(np.nanpercentile(y[np.isfinite(y)], 5))
+    peak_amp = max(float(y[peak_idx] - baseline), 1.0)
+    fwhm_est = max(4.0 * de, float(np.ptp(e)) * 0.03)
+
+    lo = np.array([np.log(peak_amp) - 5.0, (c0 - 5.0 * fwhm_est) / unit, np.log(de / unit), np.log(0.55), np.log(0.5)])
+    hi = np.array([np.log(peak_amp) + 3.0, (c0 + 5.0 * fwhm_est) / unit, np.log(np.ptp(e) / unit), np.log(10.0), np.log(2.0)])
+    p0 = np.array([np.log(peak_amp), c0 / unit, np.log(fwhm_est / unit), np.log(2.0), 0.0])
+    if not asymmetric:
+        lo, hi, p0 = lo[:-1], hi[:-1], p0[:-1]
+
+    xx, yy = e[use], y[use]
+    sigma = np.sqrt(np.maximum(np.abs(yy), 1.0))
+
+    def fun(p):
+        pred = baseline + pearson(xx, p, unit)
+        res = (pred - yy) / sigma
+        return res * np.where(pred > yy, neg_penalty, 1.0)
+
+    def jac(p):
+        pred = baseline + pearson(xx, p, unit)
+        raw = pearson_jacobian(xx, p, unit)
+        factor = np.where(pred > yy, neg_penalty, 1.0) / sigma
+        return raw * factor[:, None]
+
+    best_p, info = bounded_robust(fun, p0, lo, hi, iterations=600, jac=jac)
+    bg = baseline + pearson(e, best_p, unit)
+    residual = y - bg
+    info.update(
+        center=float(best_p[1] * unit),
+        fwhm_left=float(np.exp(best_p[2]) * unit),
+        shape_m=float(np.exp(best_p[3])),
+        baseline=baseline,
+    )
+    return bg, residual, info
+
+
+def fit_powerlaw_background(
+    e: np.ndarray,
+    spectra: np.ndarray,
+    bg_window: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Vectorized log-linear Power-Law background A * E^(-r) across 1D/2D/3D spectra."""
+    e = np.asarray(e, dtype=np.float64)
+    arr = np.asarray(spectra, dtype=np.float64)
+    lo, hi = float(bg_window[0]), float(bg_window[1])
+    if lo <= 0:
+        # Shift relative to minimum if operating in uncalibrated channel mode or near zero
+        e_eff = e - min(0.0, float(e[0])) + 1.0
+        lo_eff = lo - min(0.0, float(e[0])) + 1.0
+        hi_eff = hi - min(0.0, float(e[0])) + 1.0
+    else:
+        e_eff, lo_eff, hi_eff = e, lo, hi
+
+    mask = (e_eff >= lo_eff) & (e_eff <= hi_eff)
+    if np.count_nonzero(mask) < 4:
+        raise ValueError("Power-law fit window must contain at least 4 channels")
+
+    lx = np.log(e_eff[mask])
+    lx_mean = float(np.mean(lx))
+    dx = lx - lx_mean
+    denom = float(np.dot(dx, dx))
+
+    flat = arr.reshape(-1, arr.shape[-1])
+    sub = flat[:, mask]
+    pos_sub = np.maximum(np.where(np.isfinite(sub), sub, 1e-9), 1e-9)
+    ly = np.log(pos_sub)
+    ly_mean = np.mean(ly, axis=-1, keepdims=True)
+    slope = np.sum((ly - ly_mean) * dx[None, :], axis=-1) / max(denom, 1e-12)
+    # Constrain r = -slope > 0.1 for physical decaying tail
+    r_exp = np.clip(-slope, 0.1, 12.0)
+    log_a = ly_mean[:, 0] + r_exp * lx_mean
+
+    eval_mask = e_eff >= lo_eff
+    bg_flat = np.full_like(flat, np.nan)
+    bg_eval = np.exp(log_a[:, None] - r_exp[:, None] * np.log(e_eff[None, eval_mask]))
+    bg_flat[:, eval_mask] = bg_eval
+    net_flat = np.where(eval_mask[None, :], flat - bg_flat, np.nan)
+
+    post_mask = e_eff > hi_eff
+    neg_frac = 0.0
+    if np.any(post_mask):
+        post_vals = net_flat[:, post_mask]
+        fin = np.isfinite(post_vals)
+        if np.any(fin):
+            neg_frac = float(np.mean(post_vals[fin] < 0))
+
+    return (
+        bg_flat.reshape(arr.shape),
+        net_flat.reshape(arr.shape),
+        {
+            "median_exponent_r": float(np.nanmedian(r_exp)),
+            "negative_post_edge_fraction": round(neg_frac, 4),
+            "fit_channels": int(np.count_nonzero(mask)),
+        },
+    )
+
+
+@dataclass(frozen=True)
+class FiniteCellKK:
+    """Finite-band piecewise-constant Cauchy PV KK operator (fixes boundary float check with isclose)."""
+    kernel: np.ndarray
+    weights: np.ndarray
+
+    @classmethod
+    def prepare(
+        cls,
+        left: np.ndarray,
+        right: np.ndarray,
+        evaluation: np.ndarray | None = None,
+    ) -> "FiniteCellKK":
+        left, right = np.asarray(left, dtype=np.float64), np.asarray(right, dtype=np.float64)
+        if left.ndim != 1 or not left.size or right.shape != left.shape:
+            raise ValueError("Expected matching nonempty cell endpoints")
+        if not np.all(np.isfinite(left) & np.isfinite(right) & (left > 0) & (right > left)):
+            raise ValueError("Cells must have finite 0 < left < right")
+        e = (left + right) / 2.0 if evaluation is None else np.asarray(evaluation, dtype=np.float64)
+        if e.ndim != 1 or not np.all(np.isfinite(e) & (e >= 0)):
+            raise ValueError("Expected finite nonnegative evaluation energies")
+        if np.any(np.isclose(e[:, None], left[None, :], rtol=0.0, atol=1e-12)) or np.any(
+            np.isclose(e[:, None], right[None, :], rtol=0.0, atol=1e-12)
+        ):
+            raise ValueError("PV evaluation must not lie on or near a cell boundary")
+        kernel = (
+            np.log(
+                np.maximum(
+                    np.abs((right[None, :] ** 2 - e[:, None] ** 2) / (left[None, :] ** 2 - e[:, None] ** 2)),
+                    1e-300,
+                )
+            )
+            / np.pi
+        )
+        weights = 2.0 / np.pi * np.log(right / left)
+        kernel.setflags(write=False)
+        weights.setflags(write=False)
+        return cls(kernel, weights)
+
+    def apply(self, loss: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        loss = np.asarray(loss, dtype=np.float64)
+        if loss.ndim == 0 or loss.shape[-1] != len(self.weights):
+            raise ValueError("Loss must match the prepared cells")
+        return loss @ self.kernel.T, np.sum(loss * self.weights, axis=-1)
+
+
+def fourier_log_deconv(
+    a: np.ndarray,
+    e: np.ndarray,
+    zlp_window: tuple[float, float] = (-2.0, 2.0),
+    damping_ratio: float = 0.01,
+) -> tuple[np.ndarray, dict]:
+    """Regularized finite-band Fourier-log single-scattering deconvolution."""
+    a = np.asarray(a, dtype=np.float64)
+    e, de = _grid(e)
+    iz = int(np.argmin(np.abs(e)))
+    zmask = (e >= zlp_window[0]) & (e <= zlp_window[1])
+    if np.count_nonzero(zmask) < 3:
+        raise ValueError("ZLP window must cover at least 3 channels around E=0")
+
+    flat = a.reshape(-1, len(e))
+    out_flat = np.full_like(flat, np.nan)
+    nfft = int(2 ** np.ceil(np.log2(len(e) * 2)))
+    shifts_idx = (np.arange(len(e)) - iz) % nfft
+
+    valid_rows = np.all(np.isfinite(flat), axis=-1)
+    if not np.any(valid_rows):
+        return out_flat.reshape(a.shape), {"valid_spectra": 0}
+
+    j_mat = flat[valid_rows]
+    r_mat = np.where(zmask[None, :], np.maximum(j_mat, 0.0), 0.0)
+    i0 = np.sum(r_mat, axis=-1)
+    good = (np.sum(j_mat, axis=-1) > 0) & (i0 > 0)
+
+    valid_idx = np.flatnonzero(valid_rows)[good]
+    if valid_idx.size == 0:
+        return out_flat.reshape(a.shape), {"valid_spectra": 0}
+
+    j_g, r_g, i0_g = j_mat[good], r_mat[good], i0[good]
+    aj = np.zeros((len(valid_idx), nfft), dtype=np.float64)
+    ar = np.zeros_like(aj)
+    aj[:, shifts_idx] = j_g
+    ar[:, shifts_idx] = r_g
+
+    fj = np.fft.rfft(aj, axis=-1)
+    fr = np.fft.rfft(ar, axis=-1)
+    amp = np.maximum(np.abs(fr), 1e-14 * i0_g[:, None])
+    ratio = fj / np.where(np.abs(fr) > 0, fr, 1e-14 * i0_g[:, None])
+    phase = np.unwrap(np.angle(ratio), axis=-1)
+    taper = amp / (amp + max(damping_ratio, 1e-5) * i0_g[:, None])
+    taper /= np.maximum(taper[:, :1], 1e-12)
+    lf = (np.log(np.maximum(np.abs(ratio), 1e-14)) + 1j * phase) * taper
+    ss = np.fft.irfft(lf, nfft, axis=-1)
+    out_flat[valid_idx] = ss[:, shifts_idx] / de
+
+    t_over_lambda = np.log(np.maximum(np.sum(j_g, axis=-1) / i0_g, 1.0))
+    return out_flat.reshape(a.shape), {
+        "valid_spectra": int(len(valid_idx)),
+        "median_t_over_lambda": round(float(np.median(t_over_lambda)), 4),
+    }

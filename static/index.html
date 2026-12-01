@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="类 Scratch 分叉积木树 STEM-EELS 与同谱 HAADF 可扩展数据处理工作台，支持受限 Pi Agent 造块转正与固定网格累加 PPT 批量导出。" />
+  <title>STEM-EELS 积木工作台 · Scratch Tree &amp; Pi Agent Workbench</title>
+  <link rel="stylesheet" href="/static/styles/index.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1>STEM-EELS 积木工作台</h1>
+      <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="control-group">
+        <label for="dataset-select">当前配对数据</label>
+        <select id="dataset-select" aria-label="选择同步采集数据集"></select>
+        <label class="btn" for="file-upload-input" title="上传同号 .npy + .json / .dm4">上传数据</label>
+        <input id="file-upload-input" type="file" multiple accept=".npy,.json,.dm4" style="display:none;" />
+      </div>
+
+      <div class="control-group">
+        <label for="recipe-select">自动线模板</label>
+        <select id="recipe-select" aria-label="选择已保存的自动线"></select>
+        <button id="btn-save-recipe" class="btn" type="button">保存当前自动线</button>
+      </div>
+
+      <button id="btn-reset-seed" class="btn" type="button" title="重置为初始双分支示例">重置示例树</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Center: Branching Scratch Block Tree Canvas -->
+    <section class="canvas-pane" aria-label="积木树编排画布">
+      <div class="agent-composer-bar">
+        <strong style="font-size:12.5px;white-space:nowrap;">Agent 自动编排：</strong>
+        <input
+          id="agent-goal-input"
+          type="text"
+          placeholder="输入目标，例如：先做 HAADF 对齐，用 AI 参谋自动找背景窗扣幂律背景成图，同时分叉自动分区对比谱线..."
+        />
+        <button id="btn-agent-compose" class="btn btn-primary" type="button">生成积木树</button>
+      </div>
+
+      <div id="tree-canvas-root" class="tree-root"></div>
+    </section>
+
+    <!-- Right: Export Cart & Deterministic PPT Grid Preview -->
+    <aside class="export-pane" aria-label="导出篮与 PPT 排版预览">
+      <div class="export-head">
+        <h2>勾选图件与 PPT 排版篮</h2>
+        <p>在任意积木图左上角打勾 (☑) 并选页码，自动按 1~9 张固定网格排版</p>
+      </div>
+
+      <div id="export-slides-container" class="export-slides-scroll"></div>
+
+      <div class="export-footer">
+        <input id="export-wf-name" type="text" value="STEM-EELS 自动处理线" aria-label="导出报告标题" />
+        <div class="export-row-btns">
+          <button id="btn-export-single-pptx" class="btn" type="button">单样品 PPTX</button>
+          <button id="btn-export-single-html" class="btn" type="button">交互式 HTML</button>
+        </div>
+        <button id="btn-export-single-zip" class="btn btn-primary" type="button" style="justify-content:center;">
+          导出当前样品全套包 (PPTX + HTML + 矢量 SVG)
+        </button>
+        <button id="btn-export-batch-pptx" class="btn btn-teal" type="button" style="justify-content:center;">
+          批量运行同模态数据 → 累加生成大 PPTX
+        </button>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Modal 1: Scratch '+' Block Drawer -->
+  <div id="drawer-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawer-modal-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="drawer-modal-title">选择要拼接的积木块</h3>
+        <button id="btn-close-drawer" class="btn" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p id="drawer-upstream-info" style="margin:0 0 12px;font-size:12.5px;color:#52525B;"></p>
+        <div id="drawer-cat-tabs" class="drawer-cat-tabs"></div>
+        <div id="drawer-blocks-grid" class="drawer-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Pi Agent Temporary Block Smith & Promotion ("临时块 -> 转正") -->
+  <div id="smith-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="smith-modal-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="smith-modal-title">关联 Pi Agent 锻造临时块 → 验算转正</h3>
+        <button id="btn-close-smith" class="btn" type="button">关闭</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div style="font-size:12px;background:#FAF9F6;border:1px solid #E4E2DC;padding:8px 12px;border-radius:6px;">
+          <strong>发给 Agent 的轻量行李牌 (Claim-Check，不含原始大数组)：</strong>
+          <code id="smith-claim-check" style="display:block;margin-top:4px;word-break:break-all;color:#3F3F46;"></code>
+        </div>
+
+        <div style="display:flex;gap:8px;">
+          <input
+            id="smith-prompt-input"
+            type="text"
+            style="flex:1;"
+            value="计算双特征能量窗积分强度比值 (如白线比 L3/L2) 并输出空间分布图"
+            placeholder="描述你想让 Agent 编写的新算子逻辑..."
+          />
+          <button id="btn-smith-generate" class="btn btn-primary" type="button">让 Agent 生成模具代码</button>
+        </div>
+
+        <textarea id="smith-code-editor" class="code-editor" spellcheck="false" aria-label="积木模具 Python 代码"></textarea>
+
+        <div id="smith-verify-feedback" style="display:none;padding:10px;border-radius:6px;font-size:12.5px;"></div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;border-top:1px solid #E4E2DC;padding-top:12px;">
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="btn-smith-dryrun" class="btn" type="button">1. 沙盒干跑自检</button>
+            <button id="btn-smith-attach-temp" class="btn btn-amber" type="button">2. 作为临时块挂上画布</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="smith-promote-title" type="text" placeholder="转正后的正式名称" style="width:165px;" />
+            <select id="smith-promote-cat" aria-label="转正归属分类">
+              <option value="spectral">降噪与谱学</option>
+              <option value="geometry">几何与对齐</option>
+              <option value="integrate">积分与投影</option>
+              <option value="partition">分区与对比</option>
+            </select>
+            <button id="btn-smith-promote" class="btn btn-teal" type="button">3. 转正归档入库 (同步 Pi Skill)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Fullscreen Figure Lightbox -->
+  <div id="lightbox-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="大图预览">
+    <div class="modal-panel" style="width:min(920px,95vw);align-items:center;padding:16px;">
+      <img id="lightbox-img" src="" alt="放大预览" style="max-width:100%;max-height:78vh;border-radius:6px;" />
+      <div style="margin-top:10px;display:flex;gap:12px;align-items:center;">
+        <span id="lightbox-caption" style="font-weight:600;"></span>
+        <button id="btn-close-lightbox" class="btn" type="button">关闭预览</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

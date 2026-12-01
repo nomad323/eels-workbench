@@ -1,0 +1,84 @@
+{
+  "schema": "eels-scratch-workflow-v1",
+  "name": "默认双分支对比线 (对齐+全谱+自动分区)",
+  "description": "导入 -> HAADF逐行对齐 -> 分支1整体EELS积分 + 分支2自动分区 -> 跨分支叠谱对比",
+  "nodes": [
+    {
+      "node_id": "n_161b86",
+      "block_id": "ingest_synchronized",
+      "parent_id": null,
+      "params": {
+        "rows": "all",
+        "override_dispersion": 0.0,
+        "haadf_cmap": "magma",
+        "percentile": 99.5
+      },
+      "checked_figures": {
+        "raw_haadf": 1
+      }
+    },
+    {
+      "node_id": "n_6e5949",
+      "block_id": "haadf_row_align",
+      "parent_id": "n_161b86",
+      "params": {
+        "align_dim": "dim1_fast",
+        "max_shift": 10,
+        "ref_mode": "median_profile",
+        "damping": 0.85,
+        "inspect_row": 12,
+        "cmap": "magma"
+      },
+      "checked_figures": {
+        "haadf_align_comparison": 1
+      }
+    },
+    {
+      "node_id": "n_8ecc08",
+      "block_id": "eels_spatial_integrate",
+      "parent_id": "n_6e5949",
+      "params": {
+        "axes_mode": "all_spatial",
+        "agg_mode": "mean_valid",
+        "subrange_lo_pct": 0.0,
+        "subrange_hi_pct": 100.0,
+        "view_e_lo_pct": 0.0,
+        "view_e_hi_pct": 100.0,
+        "weight_mode": "none",
+        "log_y": false
+      },
+      "checked_figures": {
+        "integrated_eels_1d": 2
+      }
+    },
+    {
+      "node_id": "n_c6bc2a",
+      "block_id": "auto_partition",
+      "parent_id": "n_6e5949",
+      "params": {
+        "method": "haadf_quantile",
+        "n_regions": 3,
+        "normalize": false,
+        "stack_offset": 0.0
+      },
+      "checked_figures": {
+        "partition_haadf_overlay": 1,
+        "partition_region_spectra": 2
+      }
+    },
+    {
+      "node_id": "n_cdc4d1",
+      "block_id": "cross_branch_compare",
+      "parent_id": "n_c6bc2a",
+      "params": {
+        "ref_node_id": "n_8ecc08",
+        "normalize": true,
+        "stack_offset": 0.28,
+        "show_diff": true
+      },
+      "checked_figures": {
+        "cross_branch_overlay": 2
+      }
+    }
+  ]
+}
