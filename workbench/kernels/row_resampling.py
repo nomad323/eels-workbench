@@ -38,29 +38,33 @@ def warp_cube(
     boundary: np.ndarray,
     u: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Strict x-only per-channel resampling along axis 1 for a (ny, nx, nE) cube."""
+    """Strict x-only per-channel resampling; trailing axes are independent."""
     a = np.asarray(a, dtype=np.float64)
-    if a.ndim != 3 or len(boundary) != len(a):
-        raise ValueError("Expected 3D cube (ny, nx, nE) and matching row shift trace")
+    if a.ndim < 3 or len(boundary) != len(a):
+        raise ValueError("Expected spatial cube (ny, nx, ...) and matching row shift trace")
     if u is None:
         u = np.arange(a.shape[1], dtype=np.float64)
     u = np.asarray(u, dtype=np.float64)
-    out = np.full((len(a), len(u), a.shape[-1]), np.nan, dtype=np.float64)
+    out = np.zeros((len(a), len(u)) + a.shape[2:], dtype=np.float64)
+    extra = (None,) * (a.ndim - 2)
     for y in range(len(a)):
         pos = u + float(boundary[y])
         j = np.floor(pos).astype(int)
         f = pos - j
-        value = np.zeros((len(u), a.shape[-1]), dtype=np.float64)
-        valid = np.ones(value.shape, dtype=bool)
+        target = out[y]
+        target[~np.isfinite(f)] = np.nan
         for dj, w in [(0, 1.0 - f), (1, f)]:
-            inside = (j + dj >= 0) & (j + dj < a.shape[1])
-            v = a[y, np.clip(j + dj, 0, a.shape[1] - 1)]
+            source = j + dj
+            inside = (source >= 0) & (source < a.shape[1])
             needed = w > 1e-10
-            good = inside[:, None] & np.isfinite(v)
-            valid &= ~needed[:, None] | good
-            value += np.where(needed[:, None] & good, v, 0.0) * w[:, None]
-        value[~valid] = np.nan
-        out[y] = value
+            target[needed & ~inside] = np.nan
+            use = needed & inside
+            if not use.any():
+                continue
+            samples = a[y, source[use]]  # owned gather; never write to upstream
+            samples[~np.isfinite(samples)] = np.nan
+            samples *= w[use][(...,) + extra]
+            target[use] += samples
     return out
 
 
@@ -79,11 +83,10 @@ def align_along_axis(
             warped_t, _ = warp_rows(arr.T, shifts)
             return warped_t.T
         raise ValueError("align_axis for 2D array must be 0 or 1")
-    if arr.ndim == 3:
+    if arr.ndim >= 3:
         if align_axis == 1:
             return warp_cube(arr, shifts)
         elif align_axis == 0:
-            transposed = np.transpose(arr, (1, 0, 2))
-            return np.transpose(warp_cube(transposed, shifts), (1, 0, 2))
-        raise ValueError("align_axis for 3D cube must be spatial axis 0 or 1")
-    raise ValueError("Expected 2D or 3D array for spatial alignment")
+            return warp_cube(arr.swapaxes(0, 1), shifts).swapaxes(0, 1)
+        raise ValueError("align_axis for cube must be spatial axis 0 or 1")
+    raise ValueError("Expected at least two spatial axes")

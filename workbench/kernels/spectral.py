@@ -6,9 +6,44 @@ import operator
 import numpy as np
 
 
+# Bound the number of (spectrum, channel) values per working array. A single
+# spectrum is never split; basic slices also work on transposed/mapped inputs.
+_TILE_VALUES = 65536
+
+
+def _spectrum_tiles(shape):
+    size = shape[-1]
+    for axis in reversed(range(len(shape) - 1)):
+        span = max(1, _TILE_VALUES // max(1, size))
+        if span < shape[axis]:
+            suffix = (slice(None),) * (len(shape) - axis - 2)
+            for prefix in np.ndindex(shape[:axis]):
+                for start in range(0, shape[axis], span):
+                    yield prefix + (slice(start, start + span),) + suffix
+            return
+        size *= shape[axis]
+    yield ()
+
+
+def mean_projection(a, keep=1):
+    """Display mean over leading axes, weighted by actual non-NaN counts."""
+    if a.ndim == keep:
+        return a
+    shape = a.shape[-keep:]
+    total = np.zeros(shape, dtype=np.float64)
+    count = np.zeros(shape, dtype=np.intp)
+    for tile in _spectrum_tiles(a.shape[:-keep] + (total.size,)):
+        part = a[tile]
+        axes = tuple(range(part.ndim - keep))
+        use = ~np.isnan(part)
+        total += np.sum(part, where=use, axis=axes, dtype=np.float64)
+        count += use.sum(axis=axes)
+    return np.divide(total, count, out=np.full(shape, np.nan), where=count != 0)
+
+
 def centers(a: np.ndarray, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
     """7-point log-quadratic peak localization; NaN-safe (fixes NaN argmax bug in eels_core)."""
-    a = np.asarray(a, dtype=np.float64)
+    a = np.asarray(a)
     if a.ndim == 0 or a.shape[-1] < 7:
         raise ValueError("Expected spectrum axis with >= 7 channels")
     n_ch = a.shape[-1]
@@ -17,9 +52,18 @@ def centers(a: np.ndarray, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
     if lo_i >= hi_i:
         raise ValueError(f"Invalid peak search channel interval [{lo_i}, {hi_i}) for {n_ch} channels")
 
-    # Replace NaNs in the 3-point search proxy ONLY so np.argmax never latches onto NaN
-    safe_a = np.where(np.isfinite(a), a, -np.inf)
-    b = (safe_a[..., lo_i - 1 : hi_i - 1] + 2.0 * safe_a[..., lo_i:hi_i] + safe_a[..., lo_i + 1 : hi_i + 1]) * 0.25
+    peaks = np.empty(a.shape[:-1], dtype=np.float64)
+    valid = np.empty(a.shape[:-1], dtype=bool)
+    for tile in _spectrum_tiles(a.shape):
+        peaks[tile], valid[tile] = _centers_tile(np.asarray(a[tile], dtype=np.float64), lo_i, hi_i)
+    return peaks, valid
+
+
+def _centers_tile(a, lo_i, hi_i):
+    # Only the search proxy uses -inf. Fit and baseline see original values.
+    band = a[..., lo_i - 1:hi_i + 1]
+    safe = np.where(np.isfinite(band), band, -np.inf)
+    b = (safe[..., :-2] + 2.0 * safe[..., 1:-1] + safe[..., 2:]) * 0.25
     k = np.argmax(b, axis=-1) + lo_i
 
     xx = np.arange(-3.0, 4.0)
@@ -34,7 +78,7 @@ def centers(a: np.ndarray, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
     d = np.divide(-slope, 2.0 * curve, out=np.zeros_like(curve), where=curve < 0)
 
     win = a[..., lo_i:hi_i]
-    base = np.nanmedian(win, axis=-1)
+    base = np.nanmedian(win, axis=-1) if np.isnan(win).any() else np.median(win, axis=-1)
     base = np.where(np.isfinite(base), base, 0.0)
     top = np.where(neighborhood_finite, np.max(v_clean, axis=-1), -np.inf)
 
@@ -94,7 +138,44 @@ class EnergyShift:
         return result
 
 
+def _shift_tile(a, centers_ch, reference):
+    """One gather per tile: adjacent output bins share a source contributor."""
+    n = a.shape[-1]
+    rows = a.reshape(-1, n)  # at most one tile copied for strided input
+    delta = np.where(np.isfinite(centers_ch), centers_ch - reference, -n - 1.)
+    delta = np.clip(delta, -n - 1, n + 1).reshape(-1, 1)
+    grid = np.arange(n + 1)
+    idx = grid + np.floor(delta).astype(np.intp)
+    # Do not replace this with delta % 1: channel + delta can round to an
+    # integer, changing the needed contributors next to a NaN or an edge.
+    f = (grid[:-1] + delta) - idx[:, :-1]
+    outside = (idx < 0) | (idx >= n)
+    idx += np.arange(len(rows), dtype=np.intp)[:, None] * n
+    values = rows.take(idx, mode='clip')
+    values[outside | ~np.isfinite(values)] = np.nan
+    w = 1.0 - f
+    left = values[:, :-1] * w
+    left[w <= 1e-10] = 0.
+    right = values[:, 1:] * f
+    right[f <= 1e-10] = 0.
+    left += right
+    return left.reshape(a.shape)
+
+
 def align_energy(a: np.ndarray, centers_ch: np.ndarray, reference: float) -> np.ndarray:
-    a = np.asarray(a, dtype=np.float64)
-    b_centers = np.broadcast_to(centers_ch, a.shape[:-1])
-    return EnergyShift.prepare(a.shape[-1], b_centers, reference).apply(a)
+    a = np.asarray(a)
+    channels = a.shape[-1]
+    if channels < 2 or not np.isfinite(reference):
+        raise ValueError("Finite reference and >= 2 channels required")
+    b_centers = np.broadcast_to(np.asarray(centers_ch, dtype=np.float64), a.shape[:-1])
+    out = np.empty(a.shape, dtype=np.float64)
+    for tile in _spectrum_tiles(a.shape):
+        c = b_centers[tile]
+        if np.all(c == reference):
+            # Global reference / identical centers: still convert inf to NaN
+            # and produce an independent scientific output (including last bin).
+            src = np.asarray(a[tile], dtype=np.float64)
+            out[tile] = np.where(np.isfinite(src), src, np.nan)
+        else:
+            out[tile] = _shift_tile(np.asarray(a[tile], dtype=np.float64), c, reference)
+    return out

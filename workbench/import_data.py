@@ -71,23 +71,27 @@ def available_files(directory):
                   if p.is_file() and not p.is_symlink() and p.suffix.lower() in ('.npy', '.json', '.dm4'))
 
 
-def resolve_import(directory, *, combination, file_format, anchor='', anchor_role='', files=None, allow_uncalibrated=False):
-    if combination not in COMBINATIONS or file_format not in ('npy', 'dm4'):
-        raise ValueError('请选择 单 EELS / 单 HAADF / EELS+HAADF，以及 NPY / DM4')
-    available = available_files(directory)
+def resolve_import(directory, *, combination, file_format='auto', anchor='', anchor_role='', files=None, allow_uncalibrated=False, _available=None):
+    # Retain the old request field for callers/recipes, never as a shared format constraint.
+    if combination not in COMBINATIONS or file_format not in ('auto', 'npy', 'dm4'):
+        raise ValueError('请选择 EELS / HAADF / EELS+HAADF；文件支持 NPY、JSON、DM4')
+    # Directory queue indexing already enumerated this exact group. Reuse its
+    # trusted filenames instead of rescanning a large directory for every ID.
+    available = available_files(directory) if _available is None else list(_available)
     lookup = {}
     for name in available:
         lookup.setdefault(name.casefold(), []).append(name)
-    roles = [r for base in COMBINATIONS[combination] for r in ([base, base + '_json'] if file_format == 'npy' else [base])]
+    bases = COMBINATIONS[combination]
+    roles = [r for base in bases for r in (base, base + '_json')]
     chosen = {}
     for role, value in (files or {}).items():
         if role not in roles:
-            raise ValueError('文件角色不符合当前组合/格式')
+            raise ValueError('文件角色不符合当前组合')
         if not value:
             continue
         name = _name(value)
-        expected = '.json' if role.endswith('_json') else '.' + file_format
-        if name not in available or Path(name).suffix.lower() != expected:
+        expected = ('.json',) if role.endswith('_json') else ('.npy', '.dm4')
+        if name not in available or Path(name).suffix.lower() not in expected:
             raise ValueError(f'{role} 文件不存在或格式不符：{name}')
         chosen[role] = name
     def match(role, name):
@@ -103,33 +107,47 @@ def resolve_import(directory, *, combination, file_format, anchor='', anchor_rol
             'haadf' if combination == 'haadf' or sync and sync['kind'].upper() == 'HAADF' else 'eels')
         role = base + ('_json' if Path(anchor).suffix.lower() == '.json' else '')
         if role not in roles:
-            raise ValueError('起始文件与所选组合或格式不符')
+            raise ValueError('起始文件与所选组合不符')
         match(role, anchor)
         if sync and combination == 'paired':
             other = 'eels' if base == 'haadf' else 'haadf'
             kinds = ['EELS', 'EELS Image'] if other == 'eels' else ['HAADF']
-            candidates = []
+            candidates, sidecars = [], []
             for name in available:
                 parsed = SYNC_FILE_RE.match(name)
-                if parsed and (parsed['prefix'] or '').casefold() == (sync['prefix'] or '').casefold() and parsed['mode'].casefold() == sync['mode'].casefold() and parsed['acq_id'] == sync['acq_id'] and re.sub(r'\s+', ' ', parsed['kind']).upper() in [k.upper() for k in kinds] and parsed['ext'].lower() == file_format:
-                    candidates.append(name)
+                if parsed and (parsed['prefix'] or '').casefold() == (sync['prefix'] or '').casefold() and parsed['mode'].casefold() == sync['mode'].casefold() and parsed['acq_id'] == sync['acq_id'] and re.sub(r'\s+', ' ', parsed['kind']).upper() in [k.upper() for k in kinds]:
+                    (sidecars if parsed['ext'].lower() == 'json' else candidates).append(name)
+            # Multiple formats/datasets are ambiguous: ask, never prefer NPY or DM4 silently.
             if len(candidates) == 1:
                 match(other, candidates[0])
+            elif not candidates and len(sidecars) == 1:
+                match(other + '_json', sidecars[0])
     # Exactly one same-stem pass; explicit manual assignments are never replaced.
-    for base in COMBINATIONS[combination]:
+    for base in bases:
+        if base not in chosen and base + '_json' in chosen:
+            stem = Path(chosen[base + '_json'])
+            candidates = [name for ext in ('.npy', '.dm4')
+                          for name in lookup.get(str(stem.with_suffix(ext)).casefold(), [])]
+            if len(candidates) == 1:
+                match(base, candidates[0])
         if base in chosen:
-            if file_format == 'npy':
+            if Path(chosen[base]).suffix.lower() == '.npy':
                 match(base + '_json', str(Path(chosen[base]).with_suffix('.json')))
-        elif base + '_json' in chosen:
-            match(base, str(Path(chosen[base + '_json']).with_suffix('.' + file_format)))
+            else:
+                # DM4 owns its coordinates; a JSON anchor is not an override or requirement.
+                chosen.pop(base + '_json', None)
+    formats = {base: Path(chosen[base]).suffix.lower().lstrip('.') if base in chosen else '' for base in bases}
+    roles = [r for base in bases for r in ([base] if formats[base] == 'dm4' else [base, base + '_json'])]
     missing = [r for r in roles if r not in chosen and not (allow_uncalibrated and r.endswith('_json'))]
+    primary = 'haadf' if combination == 'haadf' else 'eels'
     return dict(files={r: chosen.get(r, '') for r in roles}, missing=missing, complete=not missing,
-                available=available, combination=combination, file_format=file_format, match_attempted=True,
+                available=available, combination=combination, file_format=formats[primary] or 'auto',
+                file_formats=formats, match_attempted=True,
                 warnings=['未提供 JSON 的 NPY 仅按 ch/px 标尺导入，不作为物理能量标尺']
-                         if allow_uncalibrated and any(r.endswith('_json') and r not in chosen for r in roles) else [])
+                         if allow_uncalibrated and any(formats[base] == 'npy' and base + '_json' not in chosen for base in bases) else [])
 
 
-def item_from_selection(directory, selection):
+def item_from_selection(directory, selection, *, source_namespace=None):
     if not selection['complete']:
         raise ValueError('请补传或手动选择缺失文件：' + ', '.join(selection['missing']))
     folder = Path(directory)
@@ -138,7 +156,9 @@ def item_from_selection(directory, selection):
     path = folder / files[primary]
     match = SYNC_FILE_RE.match(path.name)
     modality = 'HAADF' if primary == 'haadf' else ('EELS Image' if match and re.sub(r'\s+', ' ', match['kind']).upper() == 'EELS IMAGE' else 'EELS')
-    identity = json.dumps([str(folder.resolve()), selection['combination'], selection['file_format'], files], sort_keys=True)
+    # Session imports use a stable logical namespace so recipes can be rebound after re-upload.
+    namespace = str(folder.resolve()) if source_namespace is None else source_namespace
+    identity = json.dumps([namespace, selection['combination'], path.suffix.lower().lstrip('.'), files], sort_keys=True)
     return PairedAcquisitionItem(group_key='import_' + uuid.uuid5(uuid.NAMESPACE_URL, identity).hex,
         acq_mode=match['mode'].capitalize() if match else 'Import', acq_id=match['acq_id'] if match else path.stem,
         modality=modality, eels_path=path,

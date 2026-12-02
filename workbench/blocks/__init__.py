@@ -12,6 +12,10 @@ def load_builtin_blocks() -> None:
         advisor_blocks,
     )
     from ..block_spec import register_block
+    from ..scratch_blocks.spatial_crop import BLOCK_SPEC as crop
+    from ..scratch_blocks.spatial_pooling import BLOCK_SPEC as pooling
+    register_block(crop)
+    register_block(pooling)
     from ..scratch_blocks.partition_area import BLOCK_SPEC as area
     from ..scratch_blocks.export_sink import BLOCK_SPEC as output
     register_block(area)

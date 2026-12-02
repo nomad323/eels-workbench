@@ -79,68 +79,141 @@ def fit_profile(e, y, windows, method, settings=None):
     e and windows are explicitly meV. Returned amplitudes have input-count units;
     polynomial/rate parameters use the declared energy_scale_mev, default 100 meV.
     """
+    return prepare_profile(e, windows, method, settings).fit(y)
+
+
+def prepare_profile(e, windows, method, settings=None):
+    """Prepare the immutable grid, open window masks and solver configuration once."""
     cfg = validate_settings(method, settings or {})
-    e, y = np.asarray(e, dtype=float), np.asarray(y, dtype=float)
-    if e.ndim != 1 or y.shape != e.shape or not np.isfinite(e).all():
+    e = np.asarray(e, dtype=float)
+    if e.ndim != 1 or not np.isfinite(e).all():
         raise ValueError("背景拟合需要同长度的有限能轴和一维谱")
     windows = np.asarray(windows, dtype=float)
     if windows.ndim != 2 or windows.shape[1] != 2 or not len(windows) or not np.isfinite(windows).all() or np.any(windows[:, 0] >= windows[:, 1]):
         raise ValueError("拟合窗须为非空、有限、有序的 [lo, hi] 列表")
-    mask = np.zeros(len(e), bool)
-    counts = []
-    for lo, hi in windows:
-        w = (e > lo) & (e < hi) & np.isfinite(y)
-        if method.startswith("exppoly") or method == "power":
-            w &= y > 0
-        if method == "power":
-            w &= e > 0
-        counts.append(int(w.sum()))
-        mask |= w
+    parts = (e > windows[:, :1]) & (e < windows[:, 1:])
+    if method == "power":
+        parts &= e > 0
+    x = e / cfg["energy_scale_mev"]
+    within = (e >= windows[:, 0].min()) & (e <= windows[:, 1].max())
+    return PreparedProfile(e, x, within, parts, method, cfg)
+
+
+class PreparedProfile:
+    def __init__(self, e, x, within, parts, method, cfg):
+        self.e, self.x, self.within, self.parts = e, x, within, parts
+        self.use = parts.any(axis=0)
+        self.method, self.cfg = method, cfg
+        self.minimum = len(PARAMETERS[method]) + cfg["extra_fit_channels"]
+        self.window_counts = parts.sum(axis=1)
+
+    def common_polynomial(self, rows):
+        """Multi-RHS polyfit for well-conditioned, common fit-window support.
+
+        Partial support and unusual numeric ranges take the scalar diagnostic
+        path, including rank warnings and overflow/underflow behavior.
+        """
+        if (not self.method.startswith("exppoly") or len(rows) < 2 or
+                self.use.sum() < self.minimum or self.window_counts.min() < self.cfg["min_window_channels"]):
+            return None
+        sub = rows[:, self.use]
+        scales = np.fmax.reduce(rows, axis=1)
+        ids = np.flatnonzero(np.all(np.isfinite(sub) & (sub > 0), axis=1) & np.isfinite(scales) & (scales > 0))
+        if len(ids) < 2:
+            return None
+        sub, scales = sub[ids], scales[ids]
+        degree = int(self.method[-1])
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise", under="raise"):
+                pars, (_, rank, singular, _) = np.polynomial.polynomial.polyfit(
+                    self.x[self.use], np.log(sub / scales[:, None]).T, degree, full=True)
+                if rank != degree + 1 or singular[0] > 1e4 * singular[-1]:
+                    return None
+                log_scale = np.log(scales)
+                # Use only channels in the measured prediction envelope.
+                logbg = np.polynomial.polynomial.polyval(self.x[self.within], pars)
+                if np.any(logbg + log_scale[:, None] >= np.log(np.finfo(float).max)):
+                    return None
+                predicted = np.exp(logbg) * scales[:, None]
+                bg = np.full((len(ids), len(self.e)), np.nan)
+                bg[:, self.within] = np.where(np.isfinite(rows[ids][:, self.within]), predicted, np.nan)
+                pars[0] += log_scale
+                mse = ((sub - bg[:, self.use]) ** 2).mean(axis=1)
+                sst = ((sub - sub.mean(axis=1, keepdims=True)) ** 2).sum(axis=1)
+                r2 = 1 - np.divide(mse * self.use.sum(), sst, out=np.full_like(mse, np.nan), where=sst > 0)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            return None
+        return ids, bg, pars.T, mse, r2
+
+    def fit(self, y):
+        y = np.asarray(y, dtype=float)
+        if y.shape != self.e.shape:
+            raise ValueError("背景拟合需要同长度的有限能轴和一维谱")
+        finite = np.isfinite(y)
+        valid = finite & (y > 0) if self.method.startswith("exppoly") or self.method == "power" else finite
+        mask = self.use & valid
+        counts = np.count_nonzero(self.parts & valid, axis=1).tolist()
+        return _fit_prepared(self.e, self.x, self.within, y, finite, mask, counts, self.method, self.cfg, self.minimum)
+
+
+def _fit_prepared(e, x, within, y, finite, mask, counts, method, cfg, minimum):
     diag = dict(success=False, background=None, parameters=None, boundary=False,
                 mse=np.nan, r2=np.nan, fit_channels=0, fit_mask=mask,
                 window_channels=counts, reason="", warnings=[])
-    npars = len(PARAMETERS[method])
-    if min(counts) < cfg["min_window_channels"] or mask.sum() < npars + cfg["extra_fit_channels"]:
+    if min(counts) < cfg["min_window_channels"] or mask.sum() < minimum:
         return {**diag, "reason": "insufficient fit-window support"}
     scale = float(np.nanmax(y))
     if not np.isfinite(scale) or scale <= 0:
         return {**diag, "reason": "nonpositive or nonfinite scale"}
-    yy, x = y / scale, e / cfg["energy_scale_mev"]
-    within = (e >= windows[:, 0].min()) & (e <= windows[:, 1].max())
+    yy = y[mask] / scale
     boundary = False
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             if method.startswith("exppoly"):
-                pars = np.polynomial.polynomial.polyfit(x[mask], np.log(yy[mask]), int(method[-1]))
+                pars = np.polynomial.polynomial.polyfit(x[mask], np.log(yy), int(method[-1]))
                 logbg = np.polynomial.polynomial.polyval(x, pars)
                 bg = np.full_like(e, np.nan)
-                valid = np.isfinite(y) & within & (logbg + np.log(scale) < np.log(np.finfo(float).max))
+                valid = finite & within & (logbg + np.log(scale) < np.log(np.finfo(float).max))
                 bg[valid] = np.exp(logbg[valid]) * scale
                 pars[0] += np.log(scale)
             else:
                 low, high = cfg["lower_bounds"], cfg["upper_bounds"]
                 if method == "toolbox-pearson":
-                    def model(p):
+                    def evaluate(p, energy):
                         a, w, m, mu = p
-                        return a * np.exp(-m * np.log1p(np.expm1(np.log(2) / m) * (2 * (e - mu) / w) ** 2))
+                        return a * np.exp(-m * np.log1p(np.expm1(np.log(2) / m) * (2 * (energy - mu) / w) ** 2))
                     initial = cfg["initial_guess"]
+                    xx = e[mask]
+                    weight = np.sqrt(abs(xx))
+                    # Keep full evaluation in extreme custom configurations that
+                    # can emit numerical warnings outside the fit window.
+                    edge = np.max(np.abs(e)) + max(abs(low[3]), abs(high[3]))
+                    safe = low[2] >= .001 and edge / low[1] < 1e75
+                    model = lambda p: evaluate(p, e)
                     def residual(p):
-                        r = (yy[mask] - model(p)[mask]) * np.sqrt(abs(e[mask]))
+                        r = (yy - (evaluate(p, xx) if safe else model(p)[mask])) * weight
                         return np.where(r < 0, cfg["overfit_penalty"] * r, r)
                 elif method == "power":
+                    positive = e > 0
+                    logx = np.log(x[positive])
+                    fit_logx = np.log(x[mask])
                     def model(p):
                         result = np.full_like(e, np.nan)
-                        positive = e > 0
-                        result[positive] = p[0] * np.exp(p[1] * np.log(x[positive]))
+                        result[positive] = p[0] * np.exp(p[1] * logx)
                         return result
-                    exponent, intercept = np.polyfit(np.log(x[mask]), np.log(yy[mask]), 1)
+                    exponent, intercept = np.polyfit(fit_logx, np.log(yy), 1)
                     initial = np.clip([np.exp(intercept), exponent], cfg["initial_clip_low"], cfg["initial_clip_high"])
-                    residual = lambda p: model(p)[mask] - yy[mask]
+                    safe = max(abs(low[1]), abs(high[1])) * np.max(abs(logx)) < 650 and high[0] < 1e20
+                    residual = (lambda p: p[0] * np.exp(p[1] * fit_logx) - yy) if safe else (lambda p: model(p)[mask] - yy)
                 else:
-                    model = lambda p: p[0] * np.exp(p[1] * x) + p[2] * np.exp(p[3] * x)
+                    def evaluate(p, energy):
+                        return p[0] * np.exp(p[1] * energy) + p[2] * np.exp(p[3] * energy)
                     initial = cfg["initial_guess"]
-                    residual = lambda p: model(p)[mask] - yy[mask]
+                    xx = x[mask]
+                    safe = np.max(abs(x)) * np.max(np.abs([low[1::2], high[1::2]])) < 650 and max(high[::2]) < 1e20
+                    model = lambda p: evaluate(p, x)
+                    residual = (lambda p: evaluate(p, xx) - yy) if safe else (lambda p: model(p)[mask] - yy)
                 fit = least_squares(residual, initial, bounds=(low, high), max_nfev=cfg["max_nfev"])
                 diag.update(nfev=int(fit.nfev), solver_message=str(fit.message))
                 if not fit.success:
@@ -151,9 +224,9 @@ def fit_profile(e, y, windows, method, settings=None):
                 pars[0] *= scale
                 if method == "exp2":
                     pars[2] *= scale
-            bg[~np.isfinite(y) | ~np.isfinite(bg) | ~within] = np.nan
+            bg[~finite | ~np.isfinite(bg) | ~within] = np.nan
             use = mask & np.isfinite(bg)
-            if use.sum() < npars + cfg["extra_fit_channels"]:
+            if use.sum() < minimum:
                 return {**diag, "reason": "insufficient finite prediction support", "warnings": [str(w.message) for w in caught]}
             sst = np.sum((y[use] - y[use].mean()) ** 2)
             score = float(np.mean((y[use] - bg[use]) ** 2))

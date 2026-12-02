@@ -10,13 +10,18 @@
 <body>
   <main class="workspace">
     <section class="canvas-pane" aria-label="当前积木图件与参数">
-      <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与简介"></aside>
+      <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与状态">
+        <section id="project-status" class="project-status" aria-label="工作台状态" aria-busy="false">
+          <p id="import-status" role="status" aria-live="polite" class="import-status">就绪，请选择数据。</p>
+          <progress id="project-progress" max="100" hidden aria-label="当前任务进度"></progress>
+        </section>
+      </aside>
       <div id="active-node-root" class="active-node-root"></div>
     </section>
     <section class="workflow-pane" aria-label="积木树">
       <div class="workflow-head">
         <h2>积木树 <span id="workflow-node-count" class="brand-tag">0 步</span></h2>
-        <span class="workflow-tip">点积木调参 · 点线插入 · ＋ 分叉</span>
+        <span class="workflow-tip">点积木调参 · 双击看说明 · 点线插入</span>
         <button id="btn-add-root" class="btn" type="button" title="新增独立导入起点，选择另一文件进行对比">＋ 起点</button>
         <button id="btn-add-endpoint" class="btn" type="button" title="新增右侧终点，仅连接各分支最右端块；Play 时导出">＋ 终点</button>
         <button id="btn-delete-selected" class="btn" type="button">删除选中</button>
@@ -39,27 +44,19 @@
   <!-- Controls are moved into their tree block's inspector; never duplicated or placed above the images. -->
   <div id="control-storage" hidden>
     <section id="dataset-controls" class="management-controls">
-      <label for="dataset-select">配对数据</label>
-      <select id="dataset-select" aria-label="选择同步采集数据集"></select>
       <div class="import-options">
-        <label>组合<select id="import-combination" aria-label="导入组合"><option value="eels">单 EELS</option><option value="haadf">单 HAADF</option><option value="paired" selected>EELS+HAADF</option></select></label>
-        <label>格式<select id="import-format" aria-label="文件格式"><option value="npy">NPY + JSON</option><option value="dm4">DM4（内置标尺）</option></select></label>
+        <label>组合<select id="import-combination" aria-label="导入组合"><option value="eels">EELS</option><option value="haadf">HAADF</option><option value="paired" selected>EELS+HAADF</option></select></label>
       </div>
-      <label class="btn" for="file-upload-input">选择 / 上传起始文件</label>
-      <input id="file-upload-input" type="file" multiple accept=".npy,.json" hidden />
-      <button id="btn-import-folder" class="btn" type="button">选择数据文件夹并自动匹配</button>
+      <label id="import-data-entry" class="btn" for="import-folder-input">上传目录</label>
       <input id="import-folder-input" type="file" webkitdirectory multiple hidden />
+      <label id="import-cached-group-label" hidden>当前编号<select id="import-cached-group" aria-label="当前缓存编号"></select></label>
       <div id="import-file-roles"></div>
       <details id="import-dm4-options" class="import-dm4-options" hidden>
         <summary id="import-dm4-summary">DM4 数据集索引：主文件 0 / HAADF 0</summary>
-        <label>主文件索引<input id="import-dm4-index" aria-label="导入主文件 DM4 数据集索引" type="number" min="0" step="1" value="0" required /></label>
+        <label id="import-primary-index-label">主文件索引<input id="import-dm4-index" aria-label="导入主文件 DM4 数据集索引" type="number" min="0" step="1" value="0" required /></label>
         <label id="import-haadf-index-label">配对 HAADF 索引<input id="import-haadf-index" aria-label="导入配对 HAADF DM4 数据集索引" type="number" min="0" step="1" value="0" required /></label>
       </details>
-      <label class="import-check"><input id="import-uncalibrated" type="checkbox" />缺少 JSON 时允许按 ch/px 导入</label>
-      <label class="import-check"><input id="import-new-root" type="checkbox" />导入为新起点（保留当前分支）</label>
       <button id="btn-apply-import" class="btn btn-primary" type="button" disabled>应用导入</button>
-      <p id="import-status" role="status" class="import-status">选择一个数据或 JSON 文件，自动匹配一次；缺失项可单独补传。</p>
-      <p class="import-help">自动匹配仅查找已上传或已选择文件夹内的文件；浏览器不能读取未授权的同级文件。</p>
     </section>
     <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
   </div>
@@ -137,6 +134,14 @@
       </div>
     </div>
   </div>
+
+  <dialog id="block-info-dialog" class="block-info-dialog" aria-labelledby="block-info-title">
+    <h3 id="block-info-title"></h3>
+    <p id="block-info-summary"></p>
+    <p id="block-info-axes" class="axes-pill"></p>
+    <div id="block-info-metrics" class="block-info-metrics"></div>
+    <button id="btn-close-block-info" class="btn" type="button" autofocus>关闭说明</button>
+  </dialog>
 
   <dialog id="delete-dialog" class="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-message">
     <h3 id="delete-title">确认删除</h3>

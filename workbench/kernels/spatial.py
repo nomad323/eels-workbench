@@ -4,6 +4,15 @@ from __future__ import annotations
 import numpy as np
 
 
+def _integer_overlap(shape, dy, dx):
+    ny, nx = shape[:2]
+    y0, y1 = max(0, -dy), min(ny, ny - dy)
+    x0, x1 = max(0, -dx), min(nx, nx - dx)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    return (slice(y0, y1), slice(x0, x1)), (slice(y0 + dy, y1 + dy), slice(x0 + dx, x1 + dx))
+
+
 def sample_spatial(
     a: np.ndarray,
     dy: float,
@@ -30,19 +39,17 @@ def sample_spatial(
             )
         out = np.full(a.shape, np.nan, dtype=np.float64)
         ok = np.zeros((ny, nx), dtype=bool)
-        y0, y1 = max(0, -iy), min(ny, ny - iy)
-        x0, x1 = max(0, -ix), min(nx, nx - ix)
-        if y1 > y0 and x1 > x0:
-            source = (slice(y0 + iy, y1 + iy), slice(x0 + ix, x1 + ix))
-            target = (slice(y0, y1), slice(x0, x1))
+        overlap = _integer_overlap(a.shape, iy, ix)
+        if overlap is not None:
+            target, source = overlap
             mask = np.asarray(valid, dtype=bool)[source]
             out[target] = np.where(mask[(...,) + (None,) * (a.ndim - 2)], a[source], np.nan)
             ok[target] = mask
         return out, ok
 
-    yy, xx = np.meshgrid(np.arange(ny) + dy, np.arange(nx) + dx, indexing="ij")
+    yy, xx = np.arange(ny) + dy, np.arange(nx) + dx
     y0, x0 = np.floor(yy).astype(int), np.floor(xx).astype(int)
-    fy, fx = yy - y0, xx - x0
+    fy, fx = (yy - y0)[:, None], (xx - x0)[None, :]
     result = np.zeros(a.shape, dtype=np.float64)
     ok = np.ones((ny, nx), dtype=bool)
     if valid is None:
@@ -59,12 +66,12 @@ def sample_spatial(
     ]:
         yi, xi = y0 + oy, x0 + ox
         needed = w > 1e-10
-        inside = (yi >= 0) & (yi < ny) & (xi >= 0) & (xi < nx)
-        yc, xc = np.clip(yi, 0, ny - 1), np.clip(xi, 0, nx - 1)
-        good = inside & valid[yc, xc]
+        inside = ((yi >= 0) & (yi < ny))[:, None] & ((xi >= 0) & (xi < nx))[None, :]
+        gather = np.ix_(np.clip(yi, 0, ny - 1), np.clip(xi, 0, nx - 1))
+        good = inside & valid[gather]
         ok &= ~needed | good
         ww = w[(...,) + (None,) * (a.ndim - 2)]
-        result += np.where((good & needed)[(...,) + (None,) * (a.ndim - 2)], a[yc, xc], 0.0) * ww
+        result += np.where((good & needed)[(...,) + (None,) * (a.ndim - 2)], a[gather], 0.0) * ww
     result[~ok] = np.nan
     return result, ok
 
@@ -74,9 +81,12 @@ def highpass(a: np.ndarray, valid: np.ndarray, radius: int = 2) -> np.ndarray:
     count = np.zeros(a.shape, dtype=np.float64)
     for dy in range(-radius, radius + 1):
         for dx in range(-radius, radius + 1):
-            b, ok = sample_spatial(a, dy, dx, valid)
-            accum[ok] += b[ok]
-            count[ok] += 1.0
+            overlap = _integer_overlap(a.shape, dy, dx)
+            if overlap is not None:
+                target, source = overlap
+                use = valid[source]
+                np.add(accum[target], a[source], out=accum[target], where=use)
+                count[target] += use
     out = a - accum / np.maximum(count, 1.0)
     out[~valid] = np.nan
     return out
@@ -115,14 +125,28 @@ def register_2d(
     rx = max(0, int(rx))
     r, m = highpass(ref, rv), highpass(moving, mv)
 
+    minimum_overlap = 0.5 * min(rv.sum(), mv.sum())
+
     def score(dy: float, dx: float) -> float:
         b, ok = sample_spatial(m, dy, dx, mv)
         ok &= rv
-        if ok.sum() < 0.5 * min(rv.sum(), mv.sum()):
+        if np.count_nonzero(ok) < minimum_overlap:
             return -2.0
         return corr(r, b, ok)
 
-    scores = [(score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
+    def coarse_score(dy, dx):
+        if r.shape != m.shape:
+            return score(dy, dx)
+        overlap = _integer_overlap(m.shape, dy, dx)
+        if overlap is None:
+            return -2.0
+        target, source = overlap
+        ok = rv[target] & mv[source]
+        if np.count_nonzero(ok) < minimum_overlap:
+            return -2.0
+        return corr(r[target], m[source], ok)
+
+    scores = [(coarse_score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
     best = max(scores, key=lambda item: item[0])
     sep_candidates = [
         s[0] for s in scores if abs(s[1] - best[1]) >= 2 or abs(s[2] - best[2]) >= 2

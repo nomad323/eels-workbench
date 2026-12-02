@@ -69,6 +69,142 @@ class ImportDataTests(unittest.TestCase):
             self.assertTrue(result['match_attempted'])
             self.assertEqual(result['files'], expected)
 
+    def test_reported_129_npy_json_and_haadf_dm4_pair_and_decode_without_haadf_json(self):
+        eels = 'Sequence Synchronized EELS 129.npy'
+        sidecar = 'Sequence Synchronized EELS 129.json'
+        haadf = 'Sequence Synchronized HAADF 129.dm4'
+        np.save(self.folder / eels, np.ones((3, 4, 32)))
+        (self.folder / sidecar).write_text(json.dumps({'dispersion': .01, 'energy_offset': -.1, 'energy_unit': 'eV'}))
+        synthetic_dm4(self.folder / haadf, np.arange(12.).reshape(3, 4), units=['nm', 'nm'], scales=[.25, 2.])
+        for anchor in (eels, sidecar, haadf):
+            result = self.resolve(anchor=anchor)
+            self.assertTrue(result['complete'], result)
+            self.assertEqual(result['files'], {'eels': eels, 'eels_json': sidecar, 'haadf': haadf})
+            pkt = _compute_ingest(None, {}, {'paired_item': item_from_selection(self.folder, result)})
+            np.testing.assert_array_equal(pkt.haadf, np.arange(12.).reshape(3, 4))
+            self.assertEqual(pkt.coords['E'].unit, 'eV')
+
+    def test_mixed_formats_are_detected_per_modality_from_every_anchor(self):
+        for dm4_role in ('eels', 'haadf'):
+            with self.subTest(dm4_role=dm4_role), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                npy_role = 'haadf' if dm4_role == 'eels' else 'eels'
+                names = {role: f'Sequence Synchronized {role.upper()} 902.' + ('dm4' if role == dm4_role else 'npy')
+                         for role in ('eels', 'haadf')}
+                arrays = {'eels': np.arange(3 * 4 * 32.).reshape(3, 4, 32), 'haadf': np.arange(12.).reshape(3, 4)}
+                for role, name in names.items():
+                    if role == dm4_role:
+                        synthetic_dm4(folder / name, arrays[role],
+                                      units=['nm', 'nm'] if role == 'haadf' else None,
+                                      scales=[.25, 2.] if role == 'haadf' else None)
+                    else:
+                        np.save(folder / name, arrays[role])
+                    # Even a contradictory sidecar must not override DM4 embedded coordinates.
+                    (folder / Path(name).with_suffix('.json')).write_text(json.dumps({'dispersion': .03, 'energy_unit': 'meV'}))
+                expected = {**names, npy_role + '_json': str(Path(names[npy_role]).with_suffix('.json'))}
+                for anchor in [*names.values(), *(str(Path(n).with_suffix('.json')) for n in names.values())]:
+                    result = resolve_import(folder, combination='paired', anchor=anchor)
+                    self.assertTrue(result['complete'], result)
+                    self.assertEqual(result['files'], expected)
+                    self.assertEqual(result['file_formats'], {role: 'dm4' if role == dm4_role else 'npy' for role in names})
+                    item = item_from_selection(folder, result)
+                    packet = _compute_ingest(None, {}, {'paired_item': item})
+                    np.testing.assert_array_equal(packet.data, arrays['eels'])
+                    np.testing.assert_array_equal(packet.haadf, arrays['haadf'])
+                    self.assertEqual(packet.coords['E'].unit, 'eV' if dm4_role == 'eels' else 'meV')
+                    self.assertEqual(packet.coords['E'].scale, 1e-6 if dm4_role == 'eels' else .03)
+                    if dm4_role == 'haadf':
+                        self.assertEqual(packet.meta['haadf_coordinates']['x']['scale'], .25)
+                    remember_import(folder, item)
+                restored, = read_imports(folder)
+                self.assertEqual(restored.to_summary()['file_formats'], result['file_formats'])
+                engine = WorkbenchEngine(folder)
+                root = engine.add_root_block(item=restored)
+                schema = {p['name']: p['kind'] for p in engine.serialize_state()['nodes'][0]['params_schema']}
+                self.assertEqual(schema['dm4_dataset'] == 'hidden', dm4_role != 'eels')
+                self.assertEqual(schema['haadf_dm4_dataset'] == 'hidden', dm4_role != 'haadf')
+                np.testing.assert_array_equal(engine.cached_packets[root.node_id].data, arrays['eels'])
+                # Old global hints remain accepted but cannot constrain the other signal's format.
+                for legacy in ('npy', 'dm4'):
+                    result = resolve_import(folder, combination='paired', anchor=names['eels'], file_format=legacy)
+                    self.assertTrue(result['complete'])
+                    self.assertEqual(item_from_selection(folder, result).group_key, restored.group_key)
+
+    def test_mixed_import_requires_json_only_for_npy_and_can_find_a_json_only_companion(self):
+        self.folder.joinpath(self.eels).unlink()
+        self.folder.joinpath(Path(self.eels).with_suffix('.json')).unlink()
+        dm4 = str(Path(self.eels).with_suffix('.dm4'))
+        synthetic_dm4(self.folder / dm4, np.ones((3, 4, 32)))
+        self.folder.joinpath(Path(self.haadf).with_suffix('.json')).unlink()
+        result = self.resolve(anchor=dm4)
+        self.assertEqual(result['missing'], ['haadf_json'])
+        self.assertEqual(result['file_formats'], {'eels': 'dm4', 'haadf': 'npy'})
+        result = self.resolve(anchor=dm4, allow_uncalibrated=True)
+        self.assertTrue(result['complete'])
+        self.assertEqual(len(result['warnings']), 1)
+        self.folder.joinpath(self.haadf).unlink()
+        hjson = self.folder / Path(self.haadf).with_suffix('.json'); hjson.write_text('{}')
+        result = self.resolve(anchor=dm4)
+        self.assertEqual(result['files']['haadf_json'], hjson.name)
+        self.assertEqual(result['missing'], ['haadf'])
+        self.assertFalse(self.resolve(anchor=dm4, allow_uncalibrated=True)['complete'])
+
+    def test_multiple_formats_require_manual_selection_instead_of_silent_preference(self):
+        alternate = str(Path(self.haadf).with_suffix('.dm4'))
+        synthetic_dm4(self.folder / alternate, np.ones((3, 4)), units=['nm', 'nm'])
+        result = self.resolve(anchor=self.eels)
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['files']['haadf'], '')
+        for selected in (self.haadf, alternate):
+            result = self.resolve(anchor=self.eels, files={'haadf': selected})
+            self.assertTrue(result['complete'])
+            self.assertEqual(result['files']['haadf'], selected)
+        hjson = str(Path(self.haadf).with_suffix('.json'))
+        result = resolve_import(self.folder, combination='haadf', anchor=hjson)
+        self.assertEqual(result['missing'], ['haadf'])
+        self.assertFalse(result['complete'])
+
+    def test_dm4_pair_needs_no_json_and_single_haadf_uses_only_the_primary_index(self):
+        names = {}
+        for role, name in (('eels', self.eels), ('haadf', self.haadf)):
+            self.folder.joinpath(name).unlink()
+            self.folder.joinpath(Path(name).with_suffix('.json')).unlink()
+            names[role] = str(Path(name).with_suffix('.dm4'))
+            synthetic_dm4(self.folder / names[role], np.ones((3, 4, 32)) if role == 'eels' else np.ones((3, 4)),
+                          units=['nm', 'nm'] if role == 'haadf' else None)
+        result = resolve_import(self.folder, combination='paired', anchor=names['haadf'], allow_uncalibrated=True)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['files'], names)
+        self.assertEqual(result['warnings'], [])
+        single = resolve_import(self.folder, combination='haadf', anchor=names['haadf'])
+        self.assertEqual(single['files'], {'haadf': names['haadf']})
+        engine = WorkbenchEngine(self.folder)
+        root = engine.add_root_block(item=item_from_selection(self.folder, single))
+        packet = engine.cached_packets[root.node_id]
+        np.testing.assert_array_equal(packet.data, packet.haadf)
+        self.assertNotIn('E', packet.axes)
+        state = engine.serialize_state()['nodes'][0]
+        self.assertEqual(state['dataset']['file_formats'], {'haadf': 'dm4'})
+        schema = {p['name']: p['kind'] for p in state['params_schema']}
+        self.assertNotEqual(schema['dm4_dataset'], 'hidden')
+        self.assertEqual(schema['haadf_dm4_dataset'], 'hidden')
+
+    def test_arbitrary_names_and_json_to_dm4_follow_manual_roles(self):
+        eels = self.folder / 'measurement.dm4'; synthetic_dm4(eels, np.ones((3, 4, 32)))
+        hjson = self.folder / 'image ruler.json'; hjson.write_text('{}')
+        ejson = self.folder / 'measurement.json'; ejson.write_text('{}')
+        result = resolve_import(self.folder, combination='paired', anchor=ejson.name,
+                                files={'haadf': self.haadf, 'haadf_json': hjson.name})
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['files'], {'eels': eels.name, 'haadf': self.haadf, 'haadf_json': hjson.name})
+        item = item_from_selection(self.folder, result)
+        self.assertIsNone(item.eels_json)
+        self.assertEqual(item.haadf_json.name, hjson.name)
+        for mode, role in (('eels', 'eels'), ('haadf', 'haadf')):
+            selection = resolve_import(self.folder, combination=mode, anchor=ejson.name, anchor_role=role)
+            self.assertTrue(selection['complete'])
+            self.assertEqual(selection['files'], {role: eels.name})
+
     def test_missing_json_requests_manual_upload_and_uncalibrated_is_explicit(self):
         path = self.folder / Path(self.eels).with_suffix('.json'); path.unlink()
         result = self.resolve(anchor=self.eels)
@@ -212,6 +348,65 @@ class ImportDataTests(unittest.TestCase):
             self.assertEqual(error.exception.status_code, 409)
             self.assertEqual((self.folder / name).read_bytes(), payload)
             self.assertFalse(list(self.folder.glob('.upload-*')))
+
+    def test_server_session_uploads_leave_no_history_and_cleanup_on_shutdown(self):
+        import asyncio
+        import importlib
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        module = importlib.import_module('workbench.server')
+        engine = WorkbenchEngine(self.folder)
+        old_item = item_from_selection(self.folder, self.resolve(anchor=self.eels))
+        remember_import(self.folder, old_item)  # Historical files are human-owned, never read/deleted by the website.
+        manifest = self.folder / '.workbench-imports.json'
+        original_manifest = manifest.read_bytes()
+        original_array = (self.folder / self.eels).read_bytes()
+        class Upload:
+            filename = self.eels
+            def __init__(self):
+                self.offset = 0
+            async def read(self, size):
+                chunk = original_array[self.offset:self.offset + size]
+                self.offset += len(chunk)
+                return chunk
+        async def exercise():
+            keys, directories = [], []
+            for _ in range(2):
+                async with module.lifespan(module.app):
+                    directory = module.DATA_DIR
+                    directories.append(directory)
+                    self.assertNotEqual(directory, self.folder)
+                    boot = module.api_bootstrap()
+                    self.assertEqual(boot['data_storage'], 'temporary_session')
+                    self.assertEqual(boot['datasets'], [])
+                    self.assertEqual(boot['state']['nodes'], [])
+                    missing = module.api_resolve_import(module.ImportSelectionReq(combination='eels'))
+                    self.assertEqual(missing['available'], [])
+                    uploaded = await module.api_upload_files([Upload()], stage=True)
+                    self.assertTrue(uploaded['temporary'])
+                    self.assertEqual((directory / self.eels).read_bytes(), original_array)
+                    applied = module.api_apply_import(module.ImportSelectionReq(
+                        combination='eels', anchor=self.eels, allow_uncalibrated=True))
+                    keys.append(applied['state']['active_dataset']['group_key'])
+                    self.assertFalse((directory / '.workbench-imports.json').exists())
+                    self.assertTrue(engine.cached_packets)
+                    with self.assertRaises(ValueError):
+                        module.dataset_catalog(self.folder)
+                self.assertFalse(directory.exists())
+                self.assertIsNone(module.DATA_DIR)
+                self.assertIsNone(engine.active_dataset)
+                self.assertFalse(engine.datasets)
+                self.assertFalse(engine.nodes)
+                self.assertFalse(engine.cached_packets)
+            self.assertNotEqual(directories[0], directories[1])
+            self.assertEqual(keys[0], keys[1])  # Recipes can bind the same explicit re-upload without saved data.
+            with self.assertRaises(HTTPException) as error:
+                module.session_directory()
+            self.assertEqual(error.exception.status_code, 503)
+        with patch.multiple(module, engine=engine, ROOT_DIR=self.folder, DATA_DIR=None):
+            asyncio.run(exercise())
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+        self.assertEqual((self.folder / self.eels).read_bytes(), original_array)
 
     def test_terminal_frontier_clear_and_primary_root_deletion(self):
         engine = WorkbenchEngine(self.folder)

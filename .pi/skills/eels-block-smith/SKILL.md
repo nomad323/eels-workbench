@@ -50,11 +50,13 @@ BLOCK_SPEC = BlockDefinition(
 界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
 
 共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开静止2秒/切块再正式提交下游。主/替代窗旧配方保持，替代窗可选，不虚构敏感性证据；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
-- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): 单EELS/单HAADF/配对、NPY+JSON或实际DM4解码；双向同名/同步名自动匹配一次，缺失可补传或手动指定，原数组不覆盖。启动不自动读取实验数组；可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定已导入来源，适用于跨文件分支对比。
+- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): EELS/HAADF/配对，主入口只上传目录，按父目录/前缀/采集模式/编号自动配对，多个编号存入会话待批量队列，暂不执行批处理、不预加载数组。单文件仅从各角色上传；缺 JSON 默认 ch/px，DM4 用内置标尺并可混合格式。多个候选静默留空待手选，不提示唯一匹配；默认替换当前起点，新起点只从“＋起点”添加。详见 `docs/directory_imports.md`，原数组不覆盖。无历史数据选择项，启动不扫描持久数据目录；上传只作服务会话临时文件，不写导入清单，正常退出清理。可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定当前会话来源，适用于跨文件分支对比。
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；仅对齐后图 + shift trace 两张图，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): 普通 EELS 零峰校准；含 q 轴时逐位置、逐动量点寻峰归零，默认预览校准后 q–E 图；七点对数二次寻峰与非循环插值，失败谱标记需复核；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
-- `eels_spatial_integrate` (EELS 积分, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
+- `spatial_crop` (Crop · 空间裁剪, 分类 `geometry`): x/y/z 像素索引起止，左闭右开，终点 0 到轴末端；同步 HAADF/背景/掩膜及坐标原点，E/q/t 不裁切。定义：`workbench/scratch_blocks/spatial_crop.py`
+- `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。两块不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。
+- `eels_spatial_integrate` (降维, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
 - `energy_window_map` (能量窗积分衬度图, 分类 `integrate`): 部分通道覆盖积分实时滑块成图
 - `auto_partition` (自动分区, 分类 `partition`): 分区数为提交式整数输入，范围仍为 2–5；HAADF 分位数或谱聚类，执行后自动生成独立 area 输出；方法降级须提示复核
 - `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留原维度、区外 NaN；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`

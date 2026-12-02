@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import operator
 import numpy as np
 
-from .spectral import align_energy
+from .spectral import _spectrum_tiles, align_energy
 
 
 def _grid(energy: np.ndarray) -> tuple[np.ndarray, float]:
@@ -44,7 +44,13 @@ class WindowIntegral:
             raise ValueError("Counts must match the prepared energy axis")
         if self.indices.size == 0:
             return np.zeros(a.shape[:-1], dtype=np.float64)
-        return np.sum(a[..., self.indices] * self.weights, axis=-1)
+        out = np.empty(a.shape[:-1], dtype=np.float64)
+        # Budget the working set by the selected channels, not the full spectrum.
+        for tile in _spectrum_tiles(a.shape[:-1] + (len(self.indices),)):
+            selected = a[tile][..., self.indices]
+            selected *= self.weights
+            out[tile] = np.sum(selected, axis=-1)
+        return out
 
 
 def strict_axis_sum(
@@ -60,10 +66,10 @@ def strict_axis_sum(
         return np.sum(arr, axis=axes_to_sum)
     finite = np.isfinite(arr)
     count = np.sum(finite, axis=axes_to_sum)
-    total = np.sum(np.where(finite, arr, 0.0), axis=axes_to_sum)
+    total = np.sum(arr, axis=axes_to_sum, where=finite)
     if mode == "sum_valid":
         return np.where(count > 0, total, np.nan)
-    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+    return np.divide(total, count, out=np.full(np.shape(total), np.nan), where=count > 0)
 
 
 # --- Pearson VII + Bounded Soft-L1 Solver ---
@@ -268,56 +274,54 @@ def fit_powerlaw_background(
     dx = lx - lx_mean
     denom = float(np.dot(dx, dx))
 
-    flat = arr.reshape(-1, arr.shape[-1])
-    sub = flat[:, mask]
-    pos_sub = np.maximum(np.where(np.isfinite(sub), sub, 1e-9), 1e-9)
-    ly = np.log(pos_sub)
-    ly_mean = np.mean(ly, axis=-1, keepdims=True)
-    slope = np.sum((ly - ly_mean) * dx[None, :], axis=-1) / max(denom, 1e-12)
-    # Absolute multi-window fits preserve missing/nonpositive support instead of
-    # manufacturing positive observations. The legacy single-window path stays replayable.
-    if bg_windows is not None:
-        valid = np.isfinite(sub) & (sub > 0)
-        n = valid.sum(axis=1)
-        xmean = np.divide((valid * lx).sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
-        logs = np.log(np.where(valid, sub, 1.))
-        ymean = np.divide(logs.sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
-        delta = lx[None, :] - xmean[:, None]
-        denominator = np.where(valid, delta ** 2, 0.).sum(axis=1)
-        slope = np.divide(np.where(valid, delta * (logs - ymean[:, None]), 0.).sum(axis=1), denominator,
-                          out=np.full(len(flat), np.nan), where=(n >= 4) & (denominator > 0))
-        lx_mean, ly_mean = xmean, ymean[:, None]
-    # Constrain r = -slope > 0.1 for physical decaying tail
-    r_exp = np.clip(-slope, 0.1, 12.0)
-    log_a = ly_mean[:, 0] + r_exp * lx_mean
-
     eval_mask = e_eff >= lo_eff
-    bg_flat = np.full_like(flat, np.nan)
-    bg_eval = np.exp(log_a[:, None] - r_exp[:, None] * np.log(e_eff[None, eval_mask]))
-    bg_flat[:, eval_mask] = bg_eval
-    if bg_windows is not None:
-        bg_flat[~np.isfinite(flat)] = np.nan
-    net_flat = np.where(eval_mask[None, :], flat - bg_flat, np.nan)
-
+    eval_log = np.log(e_eff[eval_mask])
     post_mask = e_eff > hi_eff
-    neg_frac = 0.0
-    if np.any(post_mask):
-        post_vals = net_flat[:, post_mask]
-        fin = np.isfinite(post_vals)
-        if np.any(fin):
-            neg_frac = float(np.mean(post_vals[fin] < 0))
+    background = np.full(arr.shape, np.nan)
+    net = np.full(arr.shape, np.nan)
+    parameters = np.empty(arr.shape[:-1] + (2,))
+    negatives = post_count = 0
+    for tile in _spectrum_tiles(arr.shape):
+        part = arr[tile]
+        flat = part.reshape(-1, arr.shape[-1])
+        sub = flat[:, mask]
+        if bg_windows is None:
+            # The legacy percentage window keeps its historical positive floor.
+            ly = np.log(np.maximum(np.where(np.isfinite(sub), sub, 1e-9), 1e-9))
+            ymean = np.mean(ly, axis=-1)
+            slope = np.sum((ly - ymean[:, None]) * dx, axis=-1) / max(denom, 1e-12)
+            xmean = lx_mean
+        else:
+            valid = np.isfinite(sub) & (sub > 0)
+            n = valid.sum(axis=1)
+            xmean = np.divide((valid * lx).sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
+            logs = np.log(np.where(valid, sub, 1.))
+            ymean = np.divide(logs.sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
+            delta = lx[None, :] - xmean[:, None]
+            denominator = np.where(valid, delta ** 2, 0.).sum(axis=1)
+            slope = np.divide(np.where(valid, delta * (logs - ymean[:, None]), 0.).sum(axis=1), denominator,
+                              out=np.full(len(flat), np.nan), where=(n >= 4) & (denominator > 0))
+        r_exp = np.clip(-slope, 0.1, 12.0)
+        log_a = ymean + r_exp * xmean
+        bg_eval = log_a[:, None] - r_exp[:, None] * eval_log
+        np.exp(bg_eval, out=bg_eval)
+        if bg_windows is not None:
+            bg_eval[~np.isfinite(flat[:, eval_mask])] = np.nan
+        background[tile][..., eval_mask] = bg_eval.reshape(part.shape[:-1] + eval_log.shape)
+        np.subtract(part, background[tile], out=net[tile], where=eval_mask)
+        post = net[tile][..., post_mask]
+        finite = np.isfinite(post)
+        negatives += np.count_nonzero((post < 0) & finite)
+        post_count += np.count_nonzero(finite)
+        parameters[tile] = np.stack((log_a, r_exp), axis=-1).reshape(part.shape[:-1] + (2,))
 
-    return (
-        bg_flat.reshape(arr.shape),
-        net_flat.reshape(arr.shape),
-        {
-            "median_exponent_r": float(np.nanmedian(r_exp)),
-            "negative_post_edge_fraction": round(neg_frac, 4),
-            "fit_channels": int(np.count_nonzero(mask)),
-            "parameters": np.stack([log_a, r_exp], axis=-1).reshape(arr.shape[:-1] + (2,)),
-            "energy_shift": 1. - min(0., float(e[0])) if lo <= 0 else 0.,
-        },
-    )
+    return background, net, {
+        "median_exponent_r": float(np.nanmedian(parameters[..., 1])),
+        "negative_post_edge_fraction": round(negatives / post_count, 4) if post_count else 0.,
+        "fit_channels": int(np.count_nonzero(mask)),
+        "parameters": parameters,
+        "energy_shift": 1. - min(0., float(e[0])) if lo <= 0 else 0.,
+    }
 
 
 @dataclass(frozen=True)
@@ -341,19 +345,21 @@ class FiniteCellKK:
         e = (left + right) / 2.0 if evaluation is None else np.asarray(evaluation, dtype=np.float64)
         if e.ndim != 1 or not np.all(np.isfinite(e) & (e >= 0)):
             raise ValueError("Expected finite nonnegative evaluation energies")
-        if np.any(np.isclose(e[:, None], left[None, :], rtol=0.0, atol=1e-12)) or np.any(
-            np.isclose(e[:, None], right[None, :], rtol=0.0, atol=1e-12)
-        ):
-            raise ValueError("PV evaluation must not lie on or near a cell boundary")
-        kernel = (
-            np.log(
-                np.maximum(
-                    np.abs((right[None, :] ** 2 - e[:, None] ** 2) / (left[None, :] ** 2 - e[:, None] ** 2)),
-                    1e-300,
-                )
-            )
-            / np.pi
-        )
+        kernel = np.empty((len(e), len(left)), dtype=np.float64)
+        lsq, rsq = left ** 2, right ** 2
+        for tile in _spectrum_tiles(kernel.shape):
+            centers = e[tile][:, None]
+            if np.isclose(centers, left, rtol=0.0, atol=1e-12).any() or np.isclose(
+                    centers, right, rtol=0.0, atol=1e-12).any():
+                raise ValueError("PV evaluation must not lie on or near a cell boundary")
+            esq = centers ** 2
+            block = kernel[tile]
+            np.subtract(rsq, esq, out=block)
+            np.divide(block, lsq - esq, out=block)
+            np.abs(block, out=block)
+            np.maximum(block, 1e-300, out=block)
+            np.log(block, out=block)
+            block /= np.pi
         weights = 2.0 / np.pi * np.log(right / left)
         kernel.setflags(write=False)
         weights.setflags(write=False)
@@ -363,7 +369,10 @@ class FiniteCellKK:
         loss = np.asarray(loss, dtype=np.float64)
         if loss.ndim == 0 or loss.shape[-1] != len(self.weights):
             raise ValueError("Loss must match the prepared cells")
-        return loss @ self.kernel.T, np.sum(loss * self.weights, axis=-1)
+        moment = np.empty(loss.shape[:-1], dtype=np.float64)
+        for tile in _spectrum_tiles(loss.shape):
+            moment[tile] = np.sum(loss[tile] * self.weights, axis=-1)
+        return loss @ self.kernel.T, moment
 
 
 def fourier_log_deconv(
@@ -380,14 +389,26 @@ def fourier_log_deconv(
     if np.count_nonzero(zmask) < 3:
         raise ValueError("ZLP window must cover at least 3 channels around E=0")
 
-    flat = a.reshape(-1, len(e))
-    out_flat = np.full_like(flat, np.nan)
+    out = np.full(a.shape, np.nan)
     nfft = int(2 ** np.ceil(np.log2(len(e) * 2)))
     shifts_idx = (np.arange(len(e)) - iz) % nfft
+    thickness = []
+    for tile in _spectrum_tiles(a.shape[:-1] + (nfft,)):
+        part = a[tile]
+        transformed, t = _fourier_log_tile(part.reshape(-1, len(e)), zmask, nfft, shifts_idx, de, damping_ratio)
+        if t.size:
+            out[tile] = transformed.reshape(part.shape)
+            thickness.append(t)
+    if not thickness:
+        return out, {"valid_spectra": 0}
+    t = np.concatenate(thickness)
+    return out, {"valid_spectra": int(t.size), "median_t_over_lambda": round(float(np.median(t)), 4)}
 
+
+def _fourier_log_tile(flat, zmask, nfft, shifts_idx, de, damping_ratio):
     valid_rows = np.all(np.isfinite(flat), axis=-1)
     if not np.any(valid_rows):
-        return out_flat.reshape(a.shape), {"valid_spectra": 0}
+        return None, np.empty(0)
 
     j_mat = flat[valid_rows]
     r_mat = np.where(zmask[None, :], np.maximum(j_mat, 0.0), 0.0)
@@ -396,7 +417,7 @@ def fourier_log_deconv(
 
     valid_idx = np.flatnonzero(valid_rows)[good]
     if valid_idx.size == 0:
-        return out_flat.reshape(a.shape), {"valid_spectra": 0}
+        return None, np.empty(0)
 
     j_g, r_g, i0_g = j_mat[good], r_mat[good], i0[good]
     aj = np.zeros((len(valid_idx), nfft), dtype=np.float64)
@@ -413,10 +434,8 @@ def fourier_log_deconv(
     taper /= np.maximum(taper[:, :1], 1e-12)
     lf = (np.log(np.maximum(np.abs(ratio), 1e-14)) + 1j * phase) * taper
     ss = np.fft.irfft(lf, nfft, axis=-1)
-    out_flat[valid_idx] = ss[:, shifts_idx] / de
+    out = np.full_like(flat, np.nan)
+    out[valid_idx] = ss[:, shifts_idx] / de
 
     t_over_lambda = np.log(np.maximum(np.sum(j_g, axis=-1) / i0_g, 1.0))
-    return out_flat.reshape(a.shape), {
-        "valid_spectra": int(len(valid_idx)),
-        "median_t_over_lambda": round(float(np.median(t_over_lambda)), 4),
-    }
+    return out, t_over_lambda

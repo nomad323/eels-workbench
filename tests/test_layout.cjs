@@ -87,9 +87,11 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
     let result;
     if (url === '/api/bootstrap') {
       syncCart();
-      result = { state, categories: {}, recipes: [], pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
+      result = { state, import_queue: state.import_queue, categories: {}, recipes: [], pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
     } else if (url.startsWith('/api/catalog/')) {
       result = { blocks: [{ block_id: 'zlp_energy_align', title: '零损失峰定位与能量校准', summary: '逐 q 点归零', compatible: true, category: 'geometry', category_label: '几何', produces_desc: '零峰校准' }] };
+    } else if (url === '/api/imports/queue') {
+      result = {groups:[],total:0,ready_count:0,execution_supported:false};
     } else if (url === '/api/workflow/clear') {
       state.nodes=[];syncCart();result={state};
     } else if (url === '/api/play') {
@@ -164,10 +166,6 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       if(!state.nodes.some(n=>n.block_id!=='export_sink'&&!removed.has(n.node_id)))state.nodes.forEach(n=>removed.add(n.node_id));
       state.nodes = state.nodes.filter(n => !removed.has(n.node_id));
       state.nodes.filter(n => n.block_id === "export_sink" && removed.has(n.parent_id)).forEach(n => { n.parent_id = state.nodes[0]?.node_id || null; });
-      syncCart();
-      result = { state };
-    } else if (url === '/api/select-dataset') {
-      state = fixture('-new');
       syncCart();
       result = { state };
     } else {
@@ -300,8 +298,10 @@ test('long parameter lists scroll independently of the preview', async t => {
   assert.ok(await page.locator('.params-panel').evaluate(el => el.scrollTop > 0));
   assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
   const del = await page.locator('.btn-icon-del').boundingBox();
-  const inspector = await page.locator('#node-inspector').boundingBox();
-  assert.ok(del.y >= inspector.y && del.y + del.height < inspector.y + 45);
+  const heading = await page.locator('.inspector-heading').boundingBox();
+  const status = await page.locator('#project-status').boundingBox();
+  assert.ok(heading.y >= status.y + status.height - 1);
+  assert.ok(del.y >= heading.y && del.y + del.height <= heading.y + heading.height);
   assert.equal(await page.locator('.params-panel .block-actions').count(), 0);
   await assertFits(page);
 });
@@ -320,7 +320,7 @@ test('figure export checks and page numbers live in the inspector and survive na
   assert.equal(await page.locator('.block-card input, .block-card select, .block-card h3').count(), 0);
 });
 
-test('deleting nodes selects the surviving parent; new dataset IDs choose a valid node', async t => {
+test('deleting nodes selects the surviving parent; a replaced workflow chooses a valid node', async t => {
   const { page } = await openFixture(t);
   await page.locator('.workflow-node[data-node-id="compare"]').click();
   await page.locator('.btn-icon-del').click();
@@ -330,12 +330,12 @@ test('deleting nodes selects the surviving parent; new dataset IDs choose a vali
   await page.locator('#btn-confirm-delete').click();
   await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'align');
   assert.equal(await page.locator('.workflow-node').count(), 3);
-  await page.locator('#dataset-select').dispatchEvent('change');
+  await page.evaluate(state=>applyState(state),fixture('-new'));
   await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'root-new');
   await assertFits(page);
 });
 
-test('sidebar is always visible; only descriptions are folded without resizing the images', async t => {
+test('sidebar omits introductions; double-clicking a tree block opens its description without resizing images', async t => {
   const { page } = await openFixture(t, undefined, state => {
     state.nodes[1].block_id = 'zlp_energy_align';
     state.nodes[1].summary = 'EELS：零峰校准；色散信号：逐动量点归零。';
@@ -343,8 +343,12 @@ test('sidebar is always visible; only descriptions are folded without resizing t
   assert.equal(await page.locator('.block-title').textContent(), 'ZLP Align');
   assert.equal(await page.locator('#node-inspector').isVisible(), true);
   const before = await page.locator('.fig-item img').first().boundingBox();
-  await page.locator('.block-description summary').click();
-  assert.match(await page.locator('.block-description').textContent(), /逐动量点归零/);
+  assert.equal(await page.locator('#node-inspector .block-description').count(), 0);
+  await page.locator('.workflow-node[data-node-id="align"]').dblclick();
+  assert.equal(await page.locator('#block-info-dialog').isVisible(), true);
+  assert.match(await page.locator('#block-info-summary').textContent(), /逐动量点归零/);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#block-info-dialog').isVisible(), false);
   assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
   assert.equal(await page.locator('#btn-toggle-inspector, .node-expand').count(), 0);
 });
@@ -378,15 +382,24 @@ test('all blocks show every output side by side, without single-image mode', asy
   }
 });
 
-test('import shows two images; workflow loading and saving stay next to Play, never as a block', async t => {
+test('import labels are EELS and HAADF without a single-mode prefix; workflow controls stay next to Play', async t => {
   const { page } = await openFixture(t, undefined, () => {}, null);
   assert.equal(await page.locator('.fig-item:visible').count(), 2);
-  assert.equal(await page.locator('#dataset-select').isVisible(), true);
+  assert.equal(await page.locator('#dataset-select').count(), 0);
+  assert.equal(await page.locator('#dataset-controls').isVisible(), true);
+  assert.equal(await page.locator('#btn-import-folder').count(), 0);
+  assert.equal(await page.locator('#import-data-entry').textContent(), '上传目录');
+  assert.equal(await page.locator('#import-data-entry').getAttribute('for'), 'import-folder-input');
+  assert.notEqual(await page.locator('#import-folder-input').getAttribute('webkitdirectory'), null);
+  assert.equal(await page.locator('#file-upload-input, #import-folder-anchor, #import-uncalibrated, #import-new-root, .import-help, .import-manual-options').count(), 0);
+  assert.deepEqual(await page.locator('#import-combination option').allTextContents(), ['EELS', 'HAADF', 'EELS+HAADF']);
+  assert.deepEqual(await page.locator('#import-combination option').evaluateAll(options => options.map(o => o.value)), ['eels', 'haadf', 'paired']);
+  assert.equal(await page.getByText('— 请选择已导入数据 —',{exact:true}).count(),0);
   assert.equal(await page.locator('.workflow-head #recipe-select').isVisible(), true);
   assert.equal(await page.locator('.workflow-head #btn-save-recipe').isVisible(), true);
   assert.equal(await page.locator('.workflow-node[data-node-id="@workflow"], #btn-reset-seed').count(), 0);
   await page.locator('.workflow-node[data-node-id="align"]').click();
-  assert.equal(await page.locator('#dataset-select').isVisible(), false);
+  assert.equal(await page.locator('#dataset-controls').isVisible(), false);
   assert.equal(await page.locator('#recipe-select').isVisible(), true);
   assert.equal(await page.locator('#recipe-select').count(), 1);
 });
@@ -418,7 +431,7 @@ test('drawer has merged image/background groups, zero/far sections, ordered oper
   await page.getByRole('button', {name:'在 HAADF 对齐 后追加或分叉',exact:true}).click();
   await page.locator('#drawer-modal.open').waitFor();
   assert.deepEqual(await page.locator('#drawer-cat-tabs button').allTextContents(), ['图像处理','背底扣除','物理量计算']);
-  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','EELS 积分','自动分区']);
+  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','降维','自动分区']);
   assert.equal(await page.getByRole('button', {name:/全部类别|全部选项|导出篮/}).count(), 0);
   await page.locator('#drawer-cat-tabs').getByRole('button', {name:'背底扣除',exact:true}).click();
   assert.equal(await page.locator('.drawer-add').count(), 9);
@@ -493,10 +506,11 @@ test('deleting a processing branch excludes the global endpoint from confirmatio
   assert.equal(await page.locator('.workflow-endpoint strong').textContent(), '终点');
 });
 
-test('new import start is independent, selects its own file and restores each root selection', async t => {
-  const { page } = await openFixture(t, undefined, state => {
+test('new import start uploads its own file without a history selector and restores each root selection', async t => {
+  const first='first.npy',second='second.npy';
+  const { page,requests } = await openFixture(t, undefined, state => {
     state.active_dataset = { group_key: 'demo' };
-    state.nodes[0].dataset = { group_key: 'demo' };
+    state.nodes[0].dataset = { group_key:'demo',combination:'eels',files:{eels:first,eels_json:'first.json'} };
   });
   await page.route('**/api/root-catalog', route => route.fulfill({ json: { blocks: [{
     block_id: 'ingest_synchronized', title: '导入', is_root: true, compatible: true, category: 'ingest'
@@ -507,11 +521,14 @@ test('new import start is independent, selects its own file and restores each ro
     await route.fulfill({ json: { state, added_node_id: 'source_two' } });
   });
   let selection;
-  await page.route('**/api/select-dataset', async route => {
+  await page.route('**/api/upload-files',route=>route.fulfill({json:{available:[second,'second.json'],temporary:true}}));
+  await page.route('**/api/imports/resolve',route=>route.fulfill({json:{files:{eels:second,eels_json:'second.json'},
+    available:[second,'second.json'],complete:true,missing:[]}}));
+  await page.route('**/api/imports/apply', async route => {
     selection = route.request().postDataJSON();
     const state = await page.evaluate(() => structuredClone(APP_STATE));
-    state.nodes.find(n => n.node_id === selection.node_id).dataset.group_key = selection.group_key;
-    await route.fulfill({ json: { state } });
+    state.nodes.find(n => n.node_id === selection.node_id).dataset={group_key:'second',combination:'eels',files:selection.files};
+    await route.fulfill({ json: { state,node_id:selection.node_id } });
   });
   await page.locator('#btn-add-root').click();
   await page.locator('#drawer-modal.open').waitFor();
@@ -520,14 +537,17 @@ test('new import start is independent, selects its own file and restores each ro
   await page.waitForFunction(() => document.querySelector('.workflow-node[aria-current="step"]').dataset.nodeId === 'source_two');
   assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
   assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'source_two').parent_id), null);
-  await page.evaluate(() => document.getElementById('dataset-select').appendChild(new Option('Second file', 'second')));
-  await page.locator('#dataset-select').selectOption('second');
+  await page.getByLabel('上传EELS 数据',{exact:true}).setInputFiles({name:second,mimeType:'application/octet-stream',buffer:Buffer.from('UI bytes')});
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  await page.locator('#btn-apply-import').click();
   await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'source_two').dataset.group_key === 'second');
-  assert.deepEqual(selection, { node_id: 'source_two', group_key: 'second' });
+  assert.equal(selection.node_id,'source_two');
   await page.locator('.workflow-node[data-node-id="root"]').click();
-  assert.equal(await page.locator('#dataset-select').inputValue(), 'demo');
+  assert.equal(await page.getByLabel('EELS 数据 文件',{exact:true}).inputValue(),first);
   await page.locator('.workflow-node[data-node-id="source_two"]').click();
-  assert.equal(await page.locator('#dataset-select').inputValue(), 'second');
+  assert.equal(await page.getByLabel('EELS 数据 文件',{exact:true}).inputValue(),second);
+  assert.equal(await page.locator('#dataset-select').count(),0);
+  assert.equal(requests.some(([,url])=>url==='/api/select-dataset'),false);
   assert.deepEqual(await page.evaluate(() => APP_STATE.nodes.filter(n => n.is_root).map(n => n.dataset.group_key)), ['demo', 'second']);
 });
 
@@ -679,11 +699,11 @@ test('Escape closes enlarged preview and restores focus to the image', async t =
 
 test('axes are independent multiple-choice checkboxes, including E', async t => {
   const { page } = await openFixture(t, undefined, state => {
-    state.nodes[2].params_schema = [{ name: 'axes', label: '积分轴', kind: 'axes', tier: 'heavy', options: ['x', 'y', 'q', 'E'].map(value => ({ value, label: value })) }];
+    state.nodes[2].params_schema = [{ name: 'axes', label: '降维轴', kind: 'axes', tier: 'heavy', options: ['x', 'y', 'q', 'E'].map(value => ({ value, label: value })) }];
     state.nodes[2].params_values = { axes: ['x', 'y'] };
   });
   await page.locator('.workflow-node[data-node-id="integrate"]').click();
-  const group = page.getByRole('group', { name: '积分轴' });
+  const group = page.getByRole('group', { name: '降维轴' });
   assert.equal(await group.locator('input:checked').count(), 2);
   await group.getByLabel('q', { exact: true }).check();
   await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'integrate').params_values.axes.includes('q'));
@@ -1229,40 +1249,100 @@ test('tree delete-selected can remove the primary import with its confirmed depe
   assert.equal(await page.locator('#dataset-controls').isVisible(),true);
 });
 
-test('import exposes combinations/formats, stages JSON, requests a missing NPY, and applies the chosen root', async t => {
+test('per-role uploads are explicit, JSON is optional, and applying replaces the selected root', async t => {
   const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
-  const eels='Sequence Synchronized EELS 999.npy',json=eels.replace('.npy','.json');let files=[],applied;
+  const uploads=[], resolutions=[];let available=[], applied;
   await page.route('**/api/upload-files',async route=>{
-    const body=route.request().postDataBuffer().toString('utf8');
-    for(const name of [eels,json])if(body.includes(name)&&!files.includes(name))files.push(name);
-    await route.fulfill({json:{saved:files,available:files,datasets:[{group_key:'demo',acq_mode:'Sequence',acq_id:1,modality:'EELS'}]}});
+    const names=[...route.request().postDataBuffer().toString('utf8').matchAll(/filename="([^"]+)"/g)].map(m=>m[1]);
+    uploads.push(names);available=[...new Set([...available,...names])];
+    await route.fulfill({json:{available,saved:names}});
   });
   await page.route('**/api/imports/resolve',async route=>{
-    const body=route.request().postDataJSON();assert.equal(body.combination,'eels');assert.equal(body.file_format,'npy');
-    const selected={eels:files.includes(eels)?eels:'',eels_json:files.includes(json)?json:''};
-    await route.fulfill({json:{files:selected,available:files,missing:selected.eels?[]:['eels'],complete:!!selected.eels,match_attempted:true,warnings:[]}});
+    const body=route.request().postDataJSON();resolutions.push(body);
+    const selected=body.files;
+    await route.fulfill({json:{files:selected,available,combination:body.combination,
+      complete:!!selected.eels&&!!selected.haadf,missing:[],warnings:['ch/px metadata warning retained']}});
   });
   await page.route('**/api/imports/apply',async route=>{
     applied=route.request().postDataJSON();const state=await page.evaluate(()=>structuredClone(APP_STATE));
-    const dataset={group_key:'uploaded',acq_mode:'Import',acq_id:999,modality:'EELS',combination:'eels',file_format:'npy',files:applied.files};
-    state.nodes[0].dataset=dataset;state.active_dataset=dataset;
+    state.nodes[0].dataset={group_key:'new',combination:'paired',files:applied.files};
+    await route.fulfill({json:{state,node_id:'root'}});
+  });
+  const upload=name=>({name,mimeType:'application/octet-stream',buffer:Buffer.from('synthetic UI bytes')});
+  await page.getByLabel('上传EELS 数据',{exact:true}).setInputFiles(upload('arbitrary.npy'));
+  await page.waitForFunction(()=>document.querySelector('[aria-label="EELS 数据 文件"]').value==='arbitrary.npy');
+  assert.equal(await page.locator('#btn-apply-import').isDisabled(),true);
+  assert.doesNotMatch(await page.locator('#import-status').textContent(),/未找到|唯一|浏览器/);
+  await page.getByLabel('上传HAADF 数据',{exact:true}).setInputFiles(upload('arbitrary image.dm4'));
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  assert.equal(await page.getByLabel('HAADF JSON 文件',{exact:true}).count(),0);
+  assert.equal(resolutions.at(-1).allow_uncalibrated,true);
+  assert.equal(resolutions.at(-1).new_root,false);
+  assert.equal(resolutions.at(-1).anchor,undefined);
+  assert.deepEqual(uploads,[['arbitrary.npy'],['arbitrary image.dm4']]);
+  await page.locator('#btn-apply-import').click();
+  await page.waitForFunction(()=>APP_STATE.nodes[0].dataset.group_key==='new');
+  assert.equal(applied.node_id,'root');assert.equal(applied.new_root,false);
+  assert.equal(await page.locator('.workflow-node').count(),5);
+});
+
+test('JSON uses its own role uploader and never becomes the HAADF data file', async t => {
+  const {page}=await openFixture(t,undefined,()=>{},'root');let last,available=[];
+  await page.route('**/api/upload-files',async route=>{
+    available.push(...[...route.request().postDataBuffer().toString('utf8').matchAll(/filename="([^"]+)"/g)].map(m=>m[1]));
+    await route.fulfill({json:{available}});
+  });
+  await page.route('**/api/imports/resolve',async route=>{
+    last=route.request().postDataJSON();
+    await route.fulfill({json:{files:last.files,available,complete:false,missing:[],warnings:[]}});
+  });
+  await page.getByLabel('上传HAADF JSON',{exact:true}).setInputFiles({name:'calibration.json',mimeType:'application/json',buffer:Buffer.from('{}')});
+  await page.waitForFunction(()=>document.querySelector('[aria-label="HAADF JSON 文件"]').value==='calibration.json');
+  assert.equal(last.files.haadf_json,'calibration.json');assert.equal(last.files.haadf,undefined);
+  assert.equal(await page.getByLabel('上传HAADF 数据',{exact:true}).getAttribute('accept'),'.npy,.dm4');
+});
+
+for(const dm4Role of ['eels','haadf'])test(`mixed-format import (${dm4Role} DM4) shows only its own index and optional NPY JSON`, async t => {
+  const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
+  const npyRole=dm4Role==='eels'?'haadf':'eels';
+  const names=Object.fromEntries(['eels','haadf'].map(role=>[role,`Sequence Synchronized ${role.toUpperCase()} 997.${role===dm4Role?'dm4':'npy'}`]));
+  const selected={...names,[npyRole+'_json']:names[npyRole].replace('.npy','.json')};
+  const available=Object.values(selected);let applied;
+  await page.route('**/api/upload-files',route=>route.fulfill({json:{saved:available,available,datasets:[]}}));
+  await page.route('**/api/imports/resolve',async route=>{
+    const body=route.request().postDataJSON();assert.equal(body.file_format,undefined);
+    await route.fulfill({json:{files:selected,available,complete:true,missing:[],warnings:[]}});
+  });
+  await page.route('**/api/imports/apply',async route=>{
+    applied=route.request().postDataJSON();const state=await page.evaluate(()=>structuredClone(APP_STATE));
+    const dataset={group_key:'mixed',combination:'paired',files:selected,acq_mode:'Sequence',acq_id:997,modality:'EELS'};
+    state.nodes[0].dataset=dataset;state.nodes[0].params_values={dm4_dataset:applied.dm4_dataset,haadf_dm4_dataset:applied.haadf_dm4_dataset};
+    state.active_dataset=dataset;
     await route.fulfill({json:{state,node_id:'root',datasets:[dataset]}});
   });
-  assert.deepEqual(await page.locator('#import-combination option').evaluateAll(options=>options.map(o=>o.value)),['eels','haadf','paired']);
-  await page.getByLabel('导入组合',{exact:true}).selectOption('eels');
-  await page.locator('#file-upload-input').setInputFiles({name:json,mimeType:'application/json',buffer:Buffer.from('{}')});
-  await page.waitForFunction(()=>document.querySelector('#import-status').textContent.includes('未找到'));
-  assert.equal(await page.locator('#btn-apply-import').isDisabled(),true);
-  assert.equal(await page.evaluate(()=>APP_STATE.nodes[0].dataset.group_key),'demo');
-  // UI-only bytes; actual NPY and DM4 decoding is covered by Python/HTTP fixtures.
-  await page.getByLabel('补传EELS 数据',{exact:true}).setInputFiles({name:eels,mimeType:'application/octet-stream',buffer:Buffer.from('UI fixture, not scientific NPY')});
+  await page.getByLabel('上传EELS 数据',{exact:true}).setInputFiles({name:names.eels,mimeType:'application/octet-stream',buffer:Buffer.from('synthetic UI bytes')});
   await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
-  await page.locator('#btn-apply-import').click();await page.waitForFunction(()=>APP_STATE.nodes[0].dataset.group_key==='uploaded');
-  assert.equal(applied.node_id,'root');assert.deepEqual(applied.files,{eels,eels_json:json});
-  await page.getByLabel('导入组合',{exact:true}).selectOption('haadf');await page.getByLabel('文件格式',{exact:true}).selectOption('dm4');
-  assert.equal(await page.locator('#file-upload-input').getAttribute('accept'),'.dm4');
-  assert.equal(await page.locator('#import-file-roles select').count(),1);
-  assert.equal(await page.getByLabel('缺少 JSON 时允许按 ch/px 导入').isVisible(),false);
+  assert.equal(await page.locator('#import-format').count(),0);
+  assert.equal(await page.locator('#import-file-roles select').count(),3);
+  assert.equal(await page.getByLabel(npyRole.toUpperCase()+' JSON 文件',{exact:true}).count(),1);
+  assert.equal(await page.getByLabel(dm4Role.toUpperCase()+' JSON 文件',{exact:true}).count(),0);
+  assert.equal(await page.locator('#import-uncalibrated, #import-new-root').count(),0);
+  assert.equal(await page.locator('#import-primary-index-label').evaluate(el=>el.hidden),dm4Role!=='eels');
+  assert.equal(await page.locator('#import-haadf-index-label').evaluate(el=>el.hidden),dm4Role!=='haadf');
+  await page.locator('#import-dm4-summary').click();
+  const active=dm4Role==='eels'?'import-dm4-index':'import-haadf-index';
+  const inactive=dm4Role==='eels'?'import-haadf-index':'import-dm4-index';
+  // Hidden indices from another format do not invalidate or leak into this import.
+  await page.locator('#'+inactive).evaluate(el=>{el.value='-7';el.dispatchEvent(new Event('change'));});
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  await page.locator('#'+active).fill('-1');await page.locator('#'+active).dispatchEvent('change');
+  assert.equal(await page.locator('#btn-apply-import').isDisabled(),true);
+  await page.locator('#'+active).fill('3');await page.locator('#'+active).dispatchEvent('change');
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  await page.locator('#btn-apply-import').click();await page.waitForFunction(()=>APP_STATE.nodes[0].dataset.group_key==='mixed');
+  assert.deepEqual(applied.files,selected);
+  assert.equal(applied.dm4_dataset,dm4Role==='eels'?3:0);
+  assert.equal(applied.haadf_dm4_dataset,dm4Role==='haadf'?3:0);
 });
 
 test('linked plots have scientific frames, ticks and labels; calibrated high-loss energy displays in eV', async t => {
@@ -1285,32 +1365,139 @@ test('linked plots have scientific frames, ticks and labels; calibrated high-los
   await page.screenshot({path:'/tmp/eels-linked-axes.png'});
 });
 
-test('authorized folder matching uploads only the four necessary companions, never unrelated files', async t => {
-  const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
-  const folder=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'eels-import-ui-'));
+function directoryQueue(ids=[129,130], complete=true) {
+  const groups=ids.map(id=>{
+    const files={eels:`Sequence Synchronized EELS ${id}.npy`,eels_json:id===129?`Sequence Synchronized EELS ${id}.json`:'',
+      haadf:complete?`Sequence Synchronized HAADF ${id}.dm4`:''};
+    return {group_id:'cached_'+id,acq_id:String(id),label:'Sequence '+id,status:complete?'waiting_batch':'needs_files',
+      batch_status:'pending',dataset_key:'',selection:{files,available:Object.values(files).filter(Boolean),
+        combination:'paired',complete,missing:complete?[]:['haadf'],warnings:[]}};
+  });
+  return {groups,total:groups.length,ready_count:complete?groups.length:0,execution_supported:false};
+}
+
+test('upload-directory entry stages every number and keeps the queue pending without applying or running', async t => {
+  const {page,requests}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
+  const folder=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'eels-all-numbers-'));
   t.after(()=>fs.rm(folder,{recursive:true,force:true}));
-  const eels='Sequence Synchronized EELS 993.npy',haadf='Sequence Synchronized HAADF 993.npy';
-  const ejson=eels.replace('.npy','.json'),hjson=haadf.replace('.npy','.json');
-  const required=[eels,ejson,haadf,hjson],unrelated='unrelated-private-file.npy';
-  // File-picker fixtures only; actual numerical decoding is verified by Python/HTTP tests.
-  await Promise.all([...required,unrelated].map(name=>fs.writeFile(path.join(folder,name),'UI file-picker fixture')));
-  const uploads=[];
-  await page.route('**/api/upload-files',async route=>{
-    const body=route.request().postDataBuffer().toString('utf8');
-    uploads.push([...body.matchAll(/filename="([^"]+)"/g)].map(match=>match[1]));
-    await route.fulfill({json:{saved:uploads.at(-1),available:uploads.at(-1),datasets:[]}});
+  const queue=directoryQueue(),names=queue.groups.flatMap(g=>g.selection.available);
+  await Promise.all([...names,'ignore.txt'].map(name=>fs.writeFile(path.join(folder,name),'UI bytes')));
+  let uploaded;
+  await page.route('**/api/imports/upload-directory',async route=>{
+    uploaded=[...route.request().postDataBuffer().toString('utf8').matchAll(/filename="([^"]+)"/g)].map(m=>m[1]);
+    await route.fulfill({json:{queue,temporary:true}});
   });
-  await page.route('**/api/imports/resolve',async route=>{
-    const request=route.request().postDataJSON();assert.equal(request.combination,'paired');
-    await route.fulfill({json:{files:{eels,eels_json:ejson,haadf,haadf_json:hjson},available:required,
-      missing:[],complete:true,match_attempted:true,warnings:[]}});
-  });
+  const original=await page.evaluate(()=>structuredClone(APP_STATE));
+  const picker=page.waitForEvent('filechooser');await page.locator('#import-data-entry').click();
+  const chooser=await picker;assert.equal(await chooser.element().getAttribute('id'),'import-folder-input');
+  await chooser.setFiles(folder);
+  await page.waitForFunction(()=>document.querySelector('#import-cached-group').options.length===2);
+  assert.deepEqual(uploaded.map(name=>path.posix.basename(name)).sort(),names.slice().sort());
+  assert.ok(uploaded.every(name=>name.includes('/')));
+  assert.equal(uploaded.some(name=>name.endsWith('ignore.txt')),false);
+  assert.equal(await page.locator('#import-cached-group-label').isVisible(),true);
+  assert.match(await page.locator('#import-status').textContent(),/已缓存 2 组/);
+  await page.getByLabel('当前缓存编号',{exact:true}).selectOption('cached_130');
+  assert.equal(await page.getByLabel('EELS 数据 文件',{exact:true}).inputValue(),'Sequence Synchronized EELS 130.npy');
+  assert.deepEqual(await page.evaluate(()=>APP_STATE),original);
+  assert.equal(requests.some(([,url])=>url==='/api/imports/apply'||url==='/api/play'),false);
+});
+
+test('incomplete directory groups stay cached quietly and per-role selectors remain available', async t => {
+  const {page}=await openFixture(t,undefined,()=>{},'root');
+  const folder=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'eels-incomplete-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const name='Sequence Synchronized EELS 129.npy';await fs.writeFile(path.join(folder,name),'UI bytes');
+  await page.route('**/api/imports/upload-directory',route=>route.fulfill({json:{queue:directoryQueue([129],false)}}));
   await page.locator('#import-folder-input').setInputFiles(folder);
-  assert.equal(uploads.length,0); // authorization alone does not disclose the folder contents
-  await page.locator('#file-upload-input').setInputFiles(path.join(folder,ejson));
-  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
-  assert.equal(uploads.length,1);
-  assert.deepEqual(uploads[0].slice().sort(),required.slice().sort());
-  assert.equal(uploads[0].includes(unrelated),false);
-  assert.equal(await page.evaluate(()=>APP_STATE.nodes[0].dataset.group_key),'demo');
+  await page.waitForFunction(()=>document.querySelector('[aria-label="EELS 数据 文件"]').value.includes('129'));
+  assert.equal(await page.locator('#btn-apply-import').isDisabled(),true);
+  assert.equal(await page.locator('#import-cached-group-label').isVisible(),false);
+  assert.doesNotMatch(await page.locator('#import-status').textContent(),/未找到|唯一|补传|浏览器/);
+  assert.equal(await page.getByRole('button',{name:'上传HAADF 数据文件',exact:true}).isEnabled(),true);
+});
+
+test('interactive spectrum double-click enlarges the live SVG and keeps window dragging and drafts through redraw', async t => {
+  const {page}=await openFixture(t,undefined,linkedSpectrum);
+  const svg=page.locator('.local-spectrum-plot');
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const original=await svg.elementHandle(), small=await svg.boundingBox();
+  await svg.dblclick({position:{x:10,y:10}});
+  assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'spectrum');
+  assert.equal(await page.evaluate(el=>el===document.querySelector('.local-spectrum-plot'),original),true);
+  assert.ok((await svg.boundingBox()).width > small.width * 1.5);
+  await dragFitWindow(page);
+  await assertFitDraft(page,-50);
+  await page.evaluate(()=>applyState(structuredClone(APP_STATE)));
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'spectrum');
+  await assertFitDraft(page,-50);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),null);
+  assert.equal(await svg.evaluate(el=>el===document.activeElement),true);
+  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
+});
+
+test('HAADF double-click enlargement keeps local position controls live without scientific writes', async t => {
+  const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
+  const image=page.locator('.haadf-point-view svg');
+  await page.locator('.haadf-marker').waitFor();
+  const marker = await page.locator('.haadf-marker').elementHandle();
+  await image.dblclick();
+  assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'image');
+  const input=page.getByLabel('局部谱 x 索引');
+  await input.fill('8');await input.press('Enter');
+  await page.waitForFunction(()=>document.querySelector('.haadf-marker').getAttribute('aria-valuetext').includes('x=8'));
+  assert.equal(await marker.evaluate(el => el === document.querySelector('.haadf-marker')), true);
+  await page.getByRole('button',{name:'关闭放大（Esc）'}).click();
+  assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),null);
+  assert.equal(requests.filter(([method])=>method==='PATCH').length,0);
+});
+
+test('task status stays at inspector top while matching and parameter contents scroll', async t => {
+  const {page}=await openFixture(t,undefined,()=>{},'root');
+  let pending;
+  await page.route('**/api/imports/resolve',route=>{pending=route;});
+  await page.route('**/api/upload-files',route=>route.fulfill({json:{available:['synthetic.npy']}}));
+  await page.getByLabel('上传EELS 数据',{exact:true}).setInputFiles({name:'synthetic.npy',mimeType:'application/octet-stream',buffer:Buffer.from('UI bytes')});
+  await page.waitForFunction(()=>document.querySelector('#import-status').textContent.includes('正在匹配'));
+  assert.equal(await page.locator('#project-status').getAttribute('aria-busy'),'true');
+  assert.equal(await page.locator('#project-progress').isVisible(),true);
+  assert.equal(await page.locator('#project-progress').getAttribute('value'),null);
+  const before=await page.locator('#project-status').boundingBox();
+  await page.locator('.params-panel').evaluate(el=>{el.scrollTop=el.scrollHeight;});
+  assert.deepEqual(await page.locator('#project-status').boundingBox(),before);
+  assert.equal(await page.locator('#node-inspector > :first-child').getAttribute('id'),'project-status');
+  await pending.fulfill({json:{files:{},available:[],complete:false,missing:['eels'],warnings:[]}});
+  await page.waitForFunction(()=>document.querySelector('#project-progress').hidden);
+  assert.equal(await page.locator('#import-status').textContent(),'就绪');
+});
+
+test('directory queue survives page reload without staging files again or decoding a source', async t => {
+  const cache=directoryQueue();
+  const {page,requests}=await openFixture(t,undefined,state=>{state.import_queue=cache;},'root');
+  assert.equal(await page.getByLabel('当前缓存编号',{exact:true}).locator('option').count(),2);
+  await page.reload();
+  await page.waitForFunction(()=>document.querySelector('#import-cached-group').options.length===2);
+  await page.getByLabel('当前缓存编号',{exact:true}).selectOption('cached_130');
+  assert.equal(await page.getByLabel('EELS 数据 文件',{exact:true}).inputValue(),'Sequence Synchronized EELS 130.npy');
+  assert.equal(requests.some(([,url])=>url.includes('upload-directory')||url==='/api/imports/apply'),false);
+});
+
+test('one cached directory group applies explicitly to the current root without creating a batch run', async t => {
+  const cache=directoryQueue([129]);
+  const {page,requests}=await openFixture(t,undefined,state=>{state.import_queue=cache;},'root');
+  let applied;
+  await page.route('**/api/imports/apply',async route=>{
+    applied=route.request().postDataJSON();const state=await page.evaluate(()=>structuredClone(APP_STATE));
+    state.nodes[0].dataset={group_key:'applied-directory',combination:'paired',files:applied.files};
+    await route.fulfill({json:{state,node_id:'root'}});
+  });
+  await page.locator('#btn-apply-import').click();
+  await page.waitForFunction(()=>APP_STATE.nodes[0].dataset?.group_key==='applied-directory');
+  assert.equal(applied.group_id,'cached_129');assert.equal(applied.allow_uncalibrated,true);
+  assert.equal(applied.new_root,false);assert.equal(applied.node_id,'root');
+  assert.equal(applied.anchor,undefined);
+  assert.equal(await page.locator('.workflow-node').count(),5);
+  assert.equal(requests.some(([,url])=>url==='/api/play'),false);
 });

@@ -22,6 +22,7 @@
       node.axes?.includes('q') ? '拖动 HAADF 标志查看局部 E–q 图；保留完整 q 轴，可选择位置和帧，不做积分。' :
       '拖动 HAADF 标志查看局部 EELS；各非能量轴可直接选索引，不显示积分谱。' :
       '拖动 HAADF 标志查看局部谱；拖动区间或两侧边界调整拟合支持。');
+    guide.textContent += ' 双击图放大，可继续拖动；Esc 返回。';
     const controls = el('div', 'spectrum-position-controls');
     const plots = el('div', 'linked-spectrum-plots');
     const imageBox = el('div', 'haadf-point-view');
@@ -31,7 +32,39 @@
     spectrum.classList.add('local-spectrum-plot');
     plots.append(imageBox, spectrum);
     const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
-    box.append(guide, controls, plots, status);
+    const closeZoom = el('button', 'btn close-plot-zoom', '关闭放大（Esc）');
+    closeZoom.type = 'button'; closeZoom.hidden = true;
+    box.append(closeZoom, guide, controls, plots, status);
+    let zoomSource = null;
+    box.openZoom = type => {
+      zoomSource = type === 'image' ? image : spectrum;
+      box.dataset.zoom = type; box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-label', '放大图精细调节');
+      closeZoom.hidden = false; closeZoom.focus();
+    };
+    function endZoom() {
+      delete box.dataset.zoom; box.removeAttribute('role'); box.removeAttribute('aria-modal'); box.removeAttribute('aria-label');
+      closeZoom.hidden = true; zoomSource?.focus();
+    }
+    closeZoom.onclick = endZoom;
+    for (const [plot, type] of [[image, 'image'], [spectrum, 'spectrum']]) {
+      plot.setAttribute('tabindex', '0');
+      plot.setAttribute('title', '双击放大后可继续拖动精细调节；Enter 放大，Esc 返回');
+      plot.addEventListener('dblclick', event => { event.preventDefault(); box.openZoom(type); });
+      plot.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && event.target === plot) { event.preventDefault(); box.openZoom(type); }
+      });
+    }
+    box.addEventListener('keydown', event => {
+      if (!box.dataset.zoom) return;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); endZoom(); }
+      if (event.key === 'Tab') {
+        const items = [...box.querySelectorAll('button, input, [tabindex="0"]')].filter(n => n.getClientRects().length);
+        const index = items.indexOf(document.activeElement);
+        if (event.shiftKey && index <= 0) { event.preventDefault(); items.at(-1)?.focus(); }
+        else if (!event.shiftKey && index === items.length - 1) { event.preventDefault(); items[0]?.focus(); }
+      }
+    });
     const positionKey = JSON.stringify([node.node_id, node.dataset?.group_key, node.shape]);
     let data, indices = positions.get(positionKey) || {}, windows = clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
     let drag = null, pointDrag = false, sequence = 0, timer, controller, axisSignature = '';
@@ -65,11 +98,16 @@
       positions.set(positionKey, { ...indices }); mark(); syncIndices(); reload(70);
     });
     function syncIndices() { controls.querySelectorAll('input').forEach(input => { if (input !== document.activeElement) input.value = indices[input.dataset.axis]; }); }
+    let imageSignature = '', imageSource = '';
     function drawImage() {
       const h = data.haadf; imageBox.hidden = !h; plots.classList.toggle('without-haadf', !h);
-      if (!h) return;
+      if (!h) { imageSignature = ''; imageSource = ''; return; }
       const w = h.width, height = Math.max(h.height, w * .2), font = Math.max(w, height) / 30;
       h.view_height = height;
+      const {data_url, ...geometry} = h;
+      const signature = JSON.stringify(geometry);
+      if (imageSource === data_url && imageSignature === signature) { mark(); return; }
+      imageSource = data_url; imageSignature = signature;
       image.setAttribute('viewBox', `${-font * 4.5} ${-font * 2.7} ${w + font * 10} ${height + font * 8}`);
       const raster = sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' });
       image.replaceChildren(raster);

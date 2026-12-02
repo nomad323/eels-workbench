@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
@@ -19,7 +20,6 @@ from .block_spec import (
     validate_and_load_custom_block,
 )
 from .blocks import load_builtin_blocks
-from .demo_data import ensure_demo_datasets
 from .engine import WorkbenchEngine
 from .exporter import (
     build_accumulated_pptx,
@@ -27,7 +27,8 @@ from .exporter import (
     build_interactive_html_report,
 )
 from .kernels.npy_io import scan_synchronized_directory
-from .import_data import available_files, item_from_selection, read_imports, remember_import, resolve_import
+from .import_data import available_files, item_from_selection, resolve_import
+from .import_queue import DirectoryImportQueue, upload_relative_path
 from .workflow_export import build_workflow_exports
 from .pi_bridge import (
     compose_workflow_for_goal,
@@ -38,22 +39,41 @@ from .pi_bridge import (
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT_DIR / "sample_data"
+DATA_DIR: Path | None = None  # Temporary working files, only while the service is running.
+IMPORT_QUEUE: DirectoryImportQueue | None = None
 STATIC_DIR = ROOT_DIR / "static"
 
 load_builtin_blocks()
 load_persisted_custom_blocks(ROOT_DIR)
-ensure_demo_datasets(DATA_DIR)
 
 engine = WorkbenchEngine(ROOT_DIR)
-_initial_items = scan_synchronized_directory(DATA_DIR) + read_imports(DATA_DIR)
-engine.register_datasets(_initial_items)
-# Startup only catalogs names. Never load the first experimental acquisition or
-# manufacture a demo workflow before the owner explicitly selects/imports data.
 
 
-app = FastAPI(title="STEM-EELS Scratch Workbench", version="0.1.0")
+@asynccontextmanager
+async def lifespan(app):
+    global DATA_DIR, IMPORT_QUEUE
+    # No project data scan or import manifest. Large arrays can still use read-only mmap.
+    with tempfile.TemporaryDirectory(prefix="eels-workbench-session-") as directory:
+        DATA_DIR = Path(directory)
+        IMPORT_QUEUE = DirectoryImportQueue(DATA_DIR)
+        try:
+            yield
+        finally:
+            engine.clear_session()
+            DATA_DIR = None
+            IMPORT_QUEUE = None
+
+
+app = FastAPI(title="STEM-EELS Scratch Workbench", version="0.1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.middleware("http")
+async def no_cached_data(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # --- Request Models ---
@@ -73,12 +93,13 @@ class AddRootReq(BaseModel):
 
 class ImportSelectionReq(BaseModel):
     combination: str = "paired"
-    file_format: str = "npy"
+    file_format: str = "auto"  # Legacy hint; each signal is detected independently.
     anchor: str = ""
     anchor_role: str = ""
     files: dict[str, str] = Field(default_factory=dict)
-    allow_uncalibrated: bool = False
+    allow_uncalibrated: bool = True
     node_id: str | None = None
+    group_id: str = ""
     new_root: bool = False
     dm4_dataset: int = Field(default=0, ge=0, strict=True)
     haadf_dm4_dataset: int = Field(default=0, ge=0, strict=True)
@@ -149,11 +170,34 @@ class AgentComposeReq(BaseModel):
 # --- Routes ---
 
 def dataset_catalog(directory=None):
-    items = {item.group_key: item for item in scan_synchronized_directory(directory or DATA_DIR)}
-    if directory is None:
-        items.update({item.group_key: item for item in read_imports(DATA_DIR)})
-        items.update(engine.datasets)
-    return list(items.values())
+    if directory is not None:
+        raise ValueError("网站不保存或读取历史数据目录，请重新选择文件上传")
+    return list(engine.datasets.values())
+
+
+def session_directory():
+    if DATA_DIR is None:
+        raise HTTPException(status_code=503, detail="临时导入会话尚未启动")
+    return DATA_DIR
+
+
+def import_queue():
+    global IMPORT_QUEUE
+    directory = session_directory()
+    if IMPORT_QUEUE is None or IMPORT_QUEUE.root != directory:
+        IMPORT_QUEUE = DirectoryImportQueue(directory)
+    return IMPORT_QUEUE
+
+
+def import_selection(req):
+    if req.group_id:
+        group = import_queue().get(req.group_id)
+        if group["selection"]["combination"] != req.combination:
+            raise ValueError("缓存组与导入组合不同")
+        selection = import_queue().resolve(req.group_id, req.files, allow_uncalibrated=req.allow_uncalibrated)
+        return group["directory"], selection, "workbench-session-directory:" + group["relative_directory"]
+    selection = resolve_import(session_directory(), **req.model_dump(exclude={"node_id", "group_id", "new_root", "dm4_dataset", "haadf_dm4_dataset"}))
+    return session_directory(), selection, "workbench-session-upload"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -162,12 +206,11 @@ def index_page() -> str:
 
 
 @app.get("/api/bootstrap")
-def api_bootstrap(directory: str | None = None) -> dict[str, Any]:
-    target_dir = Path(directory) if directory else DATA_DIR
-    datasets = dataset_catalog(directory)
+def api_bootstrap() -> dict[str, Any]:
     return {
-        "data_dir": str(target_dir),
-        "datasets": [d.to_summary() for d in datasets],
+        "data_storage": "temporary_session",
+        "import_queue": import_queue().summary(engine.active_dataset.to_summary().get("combination", "paired") if engine.active_dataset else "paired"),
+        "datasets": [d.to_summary() for d in dataset_catalog()],
         "categories": BLOCK_CATEGORIES,
         "recipes": engine.list_recipes(),
         "pi_env": detect_pi_environment(),
@@ -177,12 +220,10 @@ def api_bootstrap(directory: str | None = None) -> dict[str, Any]:
 
 @app.post("/api/select-dataset")
 def api_select_dataset(req: DatasetSelectReq) -> dict[str, Any]:
-    target_dir = Path(req.directory) if req.directory else DATA_DIR
-    datasets = dataset_catalog(req.directory)
-    match = next((d for d in datasets if d.group_key == req.group_key), None)
-    if match is None:
-        raise HTTPException(status_code=404, detail=f"未找到数据集: {req.group_key}")
     try:
+        match = next((d for d in dataset_catalog(req.directory) if d.group_key == req.group_key), None)
+        if match is None:
+            raise HTTPException(status_code=404, detail=f"当前会话未导入数据集: {req.group_key}")
         if req.node_id:
             engine.set_root_dataset(req.node_id, match)
         else:
@@ -202,46 +243,91 @@ def _same_file_bytes(first, second):
                 return True
 
 
-@app.post("/api/upload-files")
-async def api_upload_files(files: list[UploadFile] = File(...), stage: bool = Form(True)) -> dict[str, Any]:
+async def save_uploads(files, directory, *, relative=False):
+    planned = []
+    for upload in files:
+        name = upload.filename or ""
+        try:
+            path = upload_relative_path(name) if relative else Path(Path(name).name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if path.suffix.lower() in (".npy", ".json", ".dm4"):
+            planned.append((upload, path))
     saved = []
-    for f in files:
-        fname = Path(f.filename or "").name
-        if not fname or Path(fname).suffix.lower() not in (".npy", ".json", ".dm4"):
-            continue
-        dest = DATA_DIR / fname
-        if dest.is_symlink():
-            raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {fname}")
+    for upload, path in planned:
+        dest = directory / path
+        # The session owns these directories; never follow an injected symlink.
+        current = directory
+        for part in path.parts[:-1]:
+            if current.is_symlink():
+                raise HTTPException(status_code=409, detail="上传目录是符号链接")
+            current.mkdir(parents=True, exist_ok=True)
+            current = current / part
+        if current.is_symlink() or dest.is_symlink():
+            raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {path}")
+        current.mkdir(parents=True, exist_ok=True)
         temp_path = None
         try:
-            with tempfile.NamedTemporaryFile(dir=DATA_DIR, prefix=".upload-", suffix=".tmp", delete=False) as stream:
+            with tempfile.NamedTemporaryFile(dir=current, prefix=".upload-", suffix=".tmp", delete=False) as stream:
                 temp_path = Path(stream.name)
-                while chunk := await f.read(1024 * 1024):
+                while chunk := await upload.read(1024 * 1024):
                     stream.write(chunk)
             try:
-                # Atomic publish without replacement, including concurrent uploads.
                 os.link(temp_path, dest)
             except FileExistsError:
                 if dest.is_symlink() or not dest.is_file() or not _same_file_bytes(temp_path, dest):
-                    raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {fname}；本批此前已导入: {saved}")
+                    raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {path}；本批已暂存: {saved}")
         except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"上传失败: {fname}: {exc}；本批已暂存: {saved}") from exc
+            raise HTTPException(status_code=400, detail=f"上传失败: {path}: {exc}；本批已暂存: {saved}") from exc
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
-        saved.append(fname)
-    datasets = scan_synchronized_directory(DATA_DIR)
-    engine.register_datasets(datasets)
+        saved.append(path.as_posix())
+    return saved
+
+
+@app.post("/api/imports/upload-directory")
+async def api_upload_directory(files: list[UploadFile] = File(...), combination: Annotated[str, Form()] = "paired"):
+    if combination not in ("paired", "eels", "haadf"):
+        raise HTTPException(status_code=400, detail="无效导入组合")
+    cache = import_queue()
+    saved = await save_uploads(files, session_directory() / "directories", relative=True)
+    cache.add_directories(Path(name).parent for name in saved)
+    return {"saved": saved, "temporary": True, "queue": cache.summary(combination)}
+
+
+@app.get("/api/imports/queue")
+def api_import_queue(combination: str = "paired"):
+    try:
+        return import_queue().summary(combination)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/upload-files")
+async def api_upload_files(files: list[UploadFile] = File(...), stage: bool = Form(True), group_id: Annotated[str, Form()] = "") -> dict[str, Any]:
+    try:
+        directory = import_queue().get(group_id)["directory"] if group_id else session_directory()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    saved = await save_uploads(files, directory)
+    if group_id:
+        import_queue().add_files(group_id, saved)
+        available = import_queue().get(group_id)["selection"]["available"]
+    else:
+        datasets = scan_synchronized_directory(directory)
+        engine.register_datasets(datasets)
+        available = available_files(directory)
     # The legacy stage argument remains accepted, but uploading never implicitly
     # reads an acquisition or manufactures a processing tree.
-    return {"saved": saved, "staged": True, "available": available_files(DATA_DIR),
+    return {"saved": saved, "staged": True, "temporary": True, "available": available,
             "datasets": [d.to_summary() for d in dataset_catalog()], "state": engine.serialize_state()}
 
 
 @app.post("/api/imports/resolve")
 def api_resolve_import(req: ImportSelectionReq) -> dict[str, Any]:
     try:
-        return resolve_import(DATA_DIR, **req.model_dump(exclude={"node_id", "new_root", "dm4_dataset", "haadf_dm4_dataset"}))
+        return import_selection(req)[1]
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -249,8 +335,8 @@ def api_resolve_import(req: ImportSelectionReq) -> dict[str, Any]:
 @app.post("/api/imports/apply")
 def api_apply_import(req: ImportSelectionReq) -> dict[str, Any]:
     try:
-        selection = resolve_import(DATA_DIR, **req.model_dump(exclude={"node_id", "new_root", "dm4_dataset", "haadf_dm4_dataset"}))
-        item = item_from_selection(DATA_DIR, selection)
+        directory, selection, namespace = import_selection(req)
+        item = item_from_selection(directory, selection, source_namespace=namespace)
         indices = {"dm4_dataset": req.dm4_dataset, "haadf_dm4_dataset": req.haadf_dm4_dataset}
         with engine._transaction():
             engine.register_datasets([item])
@@ -264,7 +350,8 @@ def api_apply_import(req: ImportSelectionReq) -> dict[str, Any]:
                 engine.nodes[node_id].params.update(indices)
                 engine.set_root_dataset(node_id, item)
                 node = engine.nodes[node_id]
-            remember_import(DATA_DIR, item)
+        if req.group_id:
+            import_queue().mark_applied(req.group_id, item.group_key)
         return {"state": engine.serialize_state(), "node_id": node.node_id, "selection": selection,
                 "datasets": [d.to_summary() for d in dataset_catalog()]}
     except (ValueError, KeyError, OSError) as exc:
@@ -479,17 +566,17 @@ def _collect_runs(batch_same_modality: bool = False) -> list[dict[str, Any]]:
     if engine.active_dataset is None:
         raise HTTPException(status_code=400, detail="当前未加载数据集")
     if not batch_same_modality:
-        return [engine.run_recipe_on_dataset(engine.active_dataset)]
+        return [engine.run_recipe_on_dataset(engine.active_dataset, retain_results=False)]
 
-    all_items = scan_synchronized_directory(DATA_DIR)
+    all_items = scan_synchronized_directory(session_directory())
     matched = [it for it in all_items if it.modality == engine.active_dataset.modality]
-    return [engine.run_recipe_on_dataset(it) for it in matched]
+    return [engine.run_recipe_on_dataset(it, retain_results=False) for it in matched]
 
 
 @app.post("/api/play")
 def api_play() -> Response:
     try:
-        content = build_workflow_exports(engine, scan_synchronized_directory(DATA_DIR))
+        content = build_workflow_exports(engine, scan_synchronized_directory(session_directory()))
         return Response(content=content, media_type="application/zip",
                         headers={"Content-Disposition": 'attachment; filename="EELS_Outputs.zip"'})
     except Exception as exc:

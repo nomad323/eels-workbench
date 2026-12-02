@@ -6,6 +6,7 @@ packets. Unmatched HAADF grids are never presented as linked.
 """
 import base64
 import io
+from weakref import ref
 
 import numpy as np
 from matplotlib import colormaps
@@ -73,7 +74,7 @@ def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
         lo, hi = float(np.log10(lo)), float(np.log10(hi))
     if hi <= lo:
         hi = lo + 1.
-    rgba = colormaps[cmap](np.clip((mapped - lo) / (hi - lo), 0, 1))
+    rgba = colormaps[cmap](np.clip((mapped - lo) / (hi - lo), 0, 1), bytes=True)
     rgba[~np.isfinite(mapped), 3] = 0
     buffer = io.BytesIO()
     imsave(buffer, rgba, format="png", origin="upper")
@@ -81,7 +82,7 @@ def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
                 color_limits=[lo, hi], color_stops=[list(color[:3]) for color in colormaps[cmap](np.linspace(0, 1, 9))])
 
 
-def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5):
+def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5, cache=None):
     axes = spatial_axes(pkt)
     shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes)
     if pkt.haadf is None or pkt.haadf.shape != shape or not axes:
@@ -90,10 +91,19 @@ def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5):
     display = [a for a in axes if a != "t"][-2:]
     if not display:
         return None
-    image = pkt.haadf[tuple(indices[a] if a not in display else slice(None) for a in axes)]
+    selection = tuple(indices[a] if a not in display else slice(None) for a in axes)
+    image = pkt.haadf[selection]
     if image.ndim == 1:
         image = image[None, :]
-    raster = raster_view(image, cmap=cmap, percentile=percentile)
+    key = (selection, cmap, percentile)
+    if cache and cache[0][0]() is pkt.haadf and cache[0][1] == key:
+        raster = cache[0][2]
+    else:
+        raster = raster_view(image, cmap=cmap, percentile=percentile)
+        if cache is not None:
+            # The linked crosshair changes without changing the HAADF frame.
+            # One entry per engine; the cache never owns the scientific array.
+            cache[:] = [(ref(pkt.haadf), key, raster)]
     def coordinate(axis):
         return haadf_coordinate(pkt, axis)
     def label(axis):
@@ -106,7 +116,7 @@ def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5):
                 x_label=label(display[-1]), y_label=label(display[-2]) if len(display) == 2 else "扫描行 (px)")
 
 
-def momentum_preview(pkt, requested, *, include_image=True, params=None):
+def momentum_preview(pkt, requested, *, include_image=True, params=None, haadf_cache=None):
     """Import preview: select position/frame, retain every q and E channel."""
     params = params or {}
     indices = {a: i for a, i in select_indices(pkt, requested).items() if a != "q"}
@@ -135,15 +145,16 @@ def momentum_preview(pkt, requested, *, include_image=True, params=None):
         result["note"] += "；当前位置无有效 EELS 支持，未补零或改选位置"
     if include_image:
         result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
-                                    percentile=params.get("percentile", 99.5))
+                                    percentile=params.get("percentile", 99.5), cache=haadf_cache)
         if pkt.haadf is not None and result["haadf"] is None:
             result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
     return to_jsonable(result)
 
 
-def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None, momentum_map=False):
+def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None,
+                     momentum_map=False, haadf_cache=None):
     if momentum_map and "q" in pkt.axes:
-        return momentum_preview(pkt, requested, include_image=include_image, params=params)
+        return momentum_preview(pkt, requested, include_image=include_image, params=params, haadf_cache=haadf_cache)
     params = params or {}
     indices = select_indices(pkt, requested)
     curves = {"原始谱": local_curve(raw, raw.data, indices)}
@@ -182,7 +193,7 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
         result["note"] += "；拟合暂停 / 未配置，仅显示原谱"
     if include_image:
         result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
-                                    percentile=params.get("percentile", 99.5))
+                                    percentile=params.get("percentile", 99.5), cache=haadf_cache)
         if pkt.haadf is not None and result["haadf"] is None:
             result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
     return to_jsonable(result)

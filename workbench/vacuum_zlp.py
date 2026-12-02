@@ -4,7 +4,7 @@ import numpy as np
 from .block_spec import ParamSpec
 from .fit_windows import energy_mev, resolve_windows, window_params
 from .kernels.spectral import align_energy, centers
-from .kernels.vacuum_background import VacuumFFT, fit_vacuum
+from .kernels.vacuum_background import VacuumFFT, prepare_vacuum
 from .zlp_toolbox import _diagnostic_warnings, _fit_spectra, render_background
 
 SOURCE = "temp/scripts/sico_c16_physics.py::fit_vacuum; sico_upper118_total_kk.py::ReferenceFFT (array-model adaptation, SciPy WLS)"
@@ -17,7 +17,7 @@ DEFAULTS = dict(min_window_channels=2, extra_fit_channels=3, max_nfev=1000, boun
 def params_for_vacuum():
     params = window_params() + [
         ParamSpec("vacuum_dataset_key", "导入真空零峰", kind="dataset", default="",
-                  description="选择已上传/导入的配对文件；可在此上传真空文件。不读取配方中的任意路径。"),
+                  description="选择当前服务会话上传/导入的配对文件；可在此上传真空文件，不保存历史数据。不读取配方中的任意路径。"),
         ParamSpec("ref_node_id", "或用处理后的真空分支", kind="node_ref", default="",
                   description="选择节点时优先于文件；可先在独立导入分支选择区域、q 或积分。不能用只供能量绑定的参考。"),
         ParamSpec("vacuum_mode", "真空模型", kind="select", default="direct", options=[
@@ -116,11 +116,11 @@ def compute_vacuum(pkt, params, ctx):
     te, ty, template_info = prepare_template(reference, params)
     fft = VacuumFFT(te, ty, settings["padding_factor"]) if mode == "voigt" else None
     e, factor = energy_mev(pkt)
-    callback = lambda e, y, windows: fit_vacuum(e, y, windows, template_e=te, template_y=ty, mode=mode, settings=settings, fft=fft)
+    prepare = lambda windows: prepare_vacuum(e, windows, template_e=te, template_y=ty, mode=mode, settings=settings, fft=fft)
     npars = 4 if mode == "voigt" else 2
     axis = pkt.axes.index("E")
     moved = np.moveaxis(pkt.data, axis, -1)
-    residual, main = _fit_spectra(moved, e, primary, alternate or primary, "vacuum", settings, callback, npars)
+    residual, main = _fit_spectra(moved, e, primary, alternate or primary, "vacuum", settings, prepare, npars)
     for kind in ("primary", "alternate"):
         for key in ("background", "background_valid", "fit_mask"):
             main[kind][key] = np.moveaxis(main[kind][key], -1, axis)
@@ -130,7 +130,7 @@ def compute_vacuum(pkt, params, ctx):
     for name, curve in pkt.series.items():
         if np.shape(curve) != e.shape:
             raise ValueError("附带谱与能轴不匹配，不能保留未扣除旧谱")
-        series[name], series_info[name] = _fit_spectra(curve, e, primary, alternate or primary, "vacuum", settings, callback, npars)
+        series[name], series_info[name] = _fit_spectra(curve, e, primary, alternate or primary, "vacuum", settings, prepare, npars)
         warnings += _diagnostic_warnings(series_info[name], name + " · ")
     if fft:
         warnings.append("Voigt 使用端点延伸的 padded 周期 FFT；未知模板外贡献及 padding 敏感性未被物理验证，不当作额外实测真空")

@@ -10,7 +10,8 @@ from workbench.blocks.geometry_blocks import _compute_zlp_align, _render_zlp_ali
 from workbench.block_spec import BLOCK_REGISTRY, BlockResult
 from workbench.engine import WorkbenchEngine
 from workbench.kernels.npy_io import AxisCoord
-from workbench.kernels.spectral import centers
+from workbench.kernels import spectral
+from workbench.kernels.spectral import EnergyShift, align_energy, centers
 from workbench.packet import DataPacket
 
 
@@ -73,6 +74,46 @@ class ZLPAlignTests(unittest.TestCase):
         self.assert_zero_peaks(aligned)
         self.assertEqual(aligned.axes, packet.axes)
         self.assertEqual(aligned.data.shape, packet.data.shape)
+
+    def test_tiled_interpolation_exactly_matches_dense_needed_contributors(self):
+        rng = np.random.default_rng(15)
+        # Non-contiguous float32, named E moved last, gaps, large/invalid and
+        # near-integral shifts (threshold can be crossed due to j + delta).
+        a = rng.normal(size=(2, 903, 19)).astype(np.float32).transpose(0, 2, 1)[..., ::-1]
+        a[..., ::31] = np.nan
+        a[..., 20] = np.inf
+        original = a.copy()
+        shifts = np.array([np.nan, np.inf, 0., 2., -1., 0.25, -2.5, 1e-10, -1e-10, 1-1e-10,
+                           1+1e-10, 1-1e-15, -1e-15, 903., -903., 9904., -9092., 902.5, -902.5])
+        for c in (shifts, 0.):
+            expected = EnergyShift.prepare(903, np.broadcast_to(c, a.shape[:-1]), 0.).apply(a)
+            with patch.object(spectral, '_TILE_VALUES', 2709):
+                actual = align_energy(a, c, 0.)
+            self.assertEqual(actual.dtype, np.float64)
+            np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(a, original)
+
+    def test_tiled_peaks_background_and_projections_on_strided_input(self):
+        pkt = self.make_packet(np.arange(24).reshape(2, 3, 4) % 8 + 24.6, ['t', 'z', 'q', 'E'])
+        pkt.data[1, 1] = 1.  # failed spectra retain unshifted data
+        pkt.data[0, 2, 0, 5] = np.nan
+        pkt.background = pkt.data[..., ::-1]
+        pkt = pkt.copy_with(data=pkt.data.transpose(2, 3, 1, 0), background=pkt.background.transpose(2, 3, 1, 0),
+                            axes=['q', 'E', 'z', 't'])
+        with patch.object(spectral, '_TILE_VALUES', 256):
+            out = _compute_zlp_align(pkt, self.params(), {})
+            with patch('workbench.blocks.geometry_blocks.make_spectra_figure'), patch('workbench.blocks.geometry_blocks.make_image_figure') as image:
+                _render_zlp_align(out, self.params(zoom_halfwidth=3.), {})
+        sel = abs(out.axis_values('E')) <= 3.
+        expected_map = np.nanmean(out.data[:, sel], axis=(2, 3))
+        np.testing.assert_allclose(image.call_args_list[0].args[0], expected_map)
+        np.testing.assert_allclose(out.meta['zlp_after_mean_spec'], np.nanmean(out.data, axis=(0, 2, 3)))
+        np.testing.assert_allclose(out.meta['before_mean_spec'], np.nanmean(pkt.data, axis=(0, 2, 3)))
+        peaks, valid = centers(np.moveaxis(pkt.data, 1, -1), 3, 45)
+        np.testing.assert_array_equal(out.meta['zlp_valid'], valid)
+        ref = np.median(peaks[valid])
+        expected = EnergyShift.prepare(128, np.where(valid, peaks, ref), ref).apply(np.moveaxis(pkt.background, 1, -1))
+        np.testing.assert_array_equal(out.background, np.moveaxis(expected, -1, 1))
 
     def test_channel_fallback_and_optional_rezero(self):
         packet = self.make_packet([24.2, 30.7], ["q", "E"])

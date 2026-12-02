@@ -24,14 +24,23 @@ def build_workflow_exports(engine, datasets):
     selections = {node.node_id: set(node.params.get("figure_keys") or checked) for node in terminals}
     if any(not values for values in selections.values()):
         raise ValueError("每个终点至少需要一张图；请勾选图件或在终点内单独选择")
-    union = set().union(*selections.values())
     batch = any(node.params["scope"] == "batch" for node in terminals)
     if batch and not any(BLOCK_REGISTRY[n.block_id].is_root and not n.params.get("dataset_key") for n in engine.nodes.values()):
         raise ValueError("所有起点均为固定来源，无法批量重放；请改用当前样品范围，避免重复导出同一份数据")
     items = [item for item in datasets if item.modality == engine.active_dataset.modality] if batch else []
     by_key = {item.group_key: item for item in items}
     by_key[engine.active_dataset.group_key] = engine.active_dataset
-    runs = {key: engine.run_recipe_on_dataset(item, figure_keys=union) for key, item in by_key.items()}
+    runs = {}
+    for key, item in by_key.items():
+        formats_by_figure = {}
+        for node in terminals:
+            if node.params["scope"] == "current" and key != engine.active_dataset.group_key:
+                continue
+            for figure_key in selections[node.node_id]:
+                formats_by_figure.setdefault(figure_key, set()).update(node.params["formats"])
+        # Re-evaluate the complete recipe (including status and warnings), but
+        # don't keep each sample's scientific packets alive while building ZIPs.
+        runs[key] = engine.run_recipe_on_dataset(item, retain_results=False, figure_formats=formats_by_figure)
     manifest = []
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -56,7 +65,8 @@ def build_workflow_exports(engine, datasets):
             formats = node.params["formats"]
             recipe = engine.export_recipe_dict(name=name)
             if "pptx" in formats:
-                archive.writestr(f"{folder}/slides.pptx", build_accumulated_pptx(selected_runs, workflow_name=name))
+                archive.writestr(f"{folder}/slides.pptx", build_accumulated_pptx(selected_runs, workflow_name=name),
+                                 compress_type=zipfile.ZIP_STORED)
             if "html" in formats:
                 archive.writestr(f"{folder}/report.html", build_interactive_html_report(selected_runs, recipe))
             for run in selected_runs:
@@ -65,7 +75,7 @@ def build_workflow_exports(engine, datasets):
                         fig = entry["figure"]
                         stem = f"{folder}/{_safe_name(run['sample_id'])}/p{page}_{_safe_name(entry['node_id'])}_{_safe_name(fig.slot_id)}"
                         if "png" in formats:
-                            archive.writestr(f"{stem}.png", fig.png_bytes)
+                            archive.writestr(f"{stem}.png", fig.png_bytes, compress_type=zipfile.ZIP_STORED)
                         if "svg" in formats:
                             archive.writestr(f"{stem}.svg", fig.svg_bytes)
             manifest.append({"node_id": node.node_id, "folder": folder, "formats": formats, "figure_keys": sorted(keys),

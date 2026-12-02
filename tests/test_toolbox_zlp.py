@@ -18,6 +18,7 @@ from workbench.block_spec import BLOCK_REGISTRY, BlockDefinition, register_block
 from workbench.blocks import load_builtin_blocks
 from workbench.blocks.partition_blocks import _compute_cross_compare
 from workbench.engine import WorkbenchEngine
+from workbench.kernels import toolbox_background
 from workbench.kernels.npy_io import AxisCoord
 from workbench.kernels.toolbox_background import PARAMETERS, fit_profile, default_settings
 from workbench.packet import DataPacket
@@ -180,6 +181,23 @@ class ToolboxPacketTests(unittest.TestCase):
                 self.assertEqual(main["primary"]["fit_mask"].shape, data.shape)
                 self.assertEqual(int(main["attempted"].sum()), int(np.isfinite(cube).any(axis=-1).sum()))
                 np.testing.assert_allclose(main["window_delta"], main["alternate"]["background"] - out.background, equal_nan=True)
+
+    def test_only_identical_windows_reuse_the_per_spectrum_fit(self):
+        pkt, params = packet_for()
+        pkt = pkt.copy_with(axes=['E', 'q'], data=np.stack([pkt.data, -pkt.data], axis=-1))
+        for alternate, calls in [('', 2), (params['primary_windows'], 2), (params['alternate_windows'], 4)]:
+            with self.subTest(alternate=alternate), patch.object(toolbox_background, '_fit_prepared', wraps=toolbox_background._fit_prepared) as fit:
+                out = compute_background(pkt, {**params, 'alternate_windows': alternate}, {}, method='exppoly2')
+                self.assertEqual(fit.call_count, calls)
+                info = out.meta['toolbox_zlp']
+                self.assertEqual(info['independent_alternate'], bool(alternate))
+                if calls == 2:
+                    first, second = (info['main'][k] for k in ('primary', 'alternate'))
+                    np.testing.assert_array_equal(first['success'], [True, False])
+                    for key in first:
+                        np.testing.assert_array_equal(first[key], second[key])
+                    self.assertFalse(np.shares_memory(first['background'], second['background']))
+                    self.assertTrue(np.isnan(info['main']['window_delta'][:, 1]).all())
 
     def test_ev_and_mev_and_reversed_energy_coordinates_give_equivalent_results(self):
         pkt, params = packet_for()

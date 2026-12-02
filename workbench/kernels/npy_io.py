@@ -229,6 +229,9 @@ class PairedAcquisitionItem:
             "has_haadf_json": self.haadf_json is not None,
             "combination": "haadf" if self.modality == "HAADF" else "paired" if self.haadf_path else "eels",
             "file_format": self.eels_path.suffix.lower().lstrip("."),
+            "file_formats": ({"haadf": self.eels_path.suffix.lower().lstrip(".")} if self.modality == "HAADF" else
+                             {"eels": self.eels_path.suffix.lower().lstrip("."),
+                              **({"haadf": self.haadf_path.suffix.lower().lstrip(".")} if self.haadf_path else {})}),
             "files": {"eels": self.eels_path.name if self.modality != "HAADF" else "",
                       "eels_json": self.eels_json.name if self.eels_json and self.modality != "HAADF" else "",
                       "haadf": self.haadf_path.name if self.haadf_path else "",

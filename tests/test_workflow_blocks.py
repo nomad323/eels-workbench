@@ -63,7 +63,7 @@ class WorkflowBlockTests(unittest.TestCase):
                 np.testing.assert_allclose(result.data, expected)
                 self.assertEqual(result.axes, [a for a in self.packet.axes if a not in axes])
                 self.assertTrue(_render_spatial_integrate(result, p, {})[0])
-        with self.assertRaisesRegex(ValueError, "积分轴"):
+        with self.assertRaisesRegex(ValueError, "降维轴"):
             _compute_spatial_integrate(self.packet, {**p, "axes": ["q"]}, {})
 
     def test_legacy_axes_and_cropped_coordinate_companions(self):

@@ -8,7 +8,7 @@ from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
-from ..kernels.spectral import align_energy, centers
+from ..kernels.spectral import align_energy, centers, mean_projection
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -39,9 +39,8 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     def warp(array, names):
         indices = tuple(names.index(a) for a in plane)
         front = np.moveaxis(array, indices, (0, 1))
-        shape = front.shape
-        result = align_along_axis(front.reshape(*shape[:2], -1), shifts, align_axis=align_axis)
-        return np.moveaxis(result.reshape(shape), (0, 1), indices)
+        result = align_along_axis(front, shifts, align_axis=align_axis)
+        return np.moveaxis(result, (0, 1), indices)
 
     def guide_mean(array, names):
         moved = np.moveaxis(array, tuple(names.index(a) for a in plane), (0, 1))
@@ -49,8 +48,9 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
             return moved
         valid = np.isfinite(moved)
         dims = tuple(range(2, moved.ndim))
-        return np.divide(np.where(valid, moved, 0.).sum(axis=dims), valid.sum(axis=dims),
-                         out=np.full(moved.shape[:2], np.nan), where=valid.sum(axis=dims) > 0)
+        count = valid.sum(axis=dims)
+        return np.divide(np.sum(moved, axis=dims, where=valid), count,
+                         out=np.full(moved.shape[:2], np.nan), where=count > 0)
 
     plane_shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in plane)
     haadf_names = None
@@ -205,7 +205,9 @@ register_block(
 def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     if params.get("ref_node_id"):
         from ..reference_align import bind_reference
-        return bind_reference(pkt, params, _ctx)
+        bound = bind_reference(pkt, params, _ctx)
+        bound.meta["zlp_after_mean_spec"] = mean_projection(np.moveaxis(bound.data, bound.axes.index("E"), -1))
+        return bound
     coord = pkt.coords.get("E")
     e_vals = pkt.axis_values("E")
     mode = params.get("alignment_mode", "local")
@@ -246,7 +248,8 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     meta["zlp_good_fraction"] = float(np.mean(good))
     meta["zlp_axis_rezeroed"] = bool(params.get("rezero_axis", True))
     meta["zlp_valid"] = good.copy()
-    meta["before_mean_spec"] = np.nanmean(spectra, axis=tuple(range(spectra.ndim - 1))) if spectra.ndim > 1 else spectra
+    meta["before_mean_spec"] = mean_projection(spectra)
+    meta["zlp_after_mean_spec"] = mean_projection(np.moveaxis(aligned, e_axis, -1))
     warnings = list(pkt.warnings)
     if not np.all(good):
         warnings.append(f"ZLP Align：{int(np.size(good) - np.count_nonzero(good))} 条谱寻峰失败，未作局部位移校正，不能视为已归零；请调整寻峰窗。")
@@ -268,8 +271,7 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     if pkt.meta.get("unavailable"):
         return [], {}, "needs_review", "; ".join(pkt.warnings)
     e_vals = pkt.axis_values("E")
-    sp_axes = tuple(i for i, axis in enumerate(pkt.axes) if axis != "E")
-    after_spec = np.nanmean(pkt.data, axis=sp_axes) if sp_axes else pkt.data
+    after_spec = pkt.meta["zlp_after_mean_spec"]
 
     zoom_width = float(params.get("zoom_halfwidth", 15.0))
     center_e = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(after_spec))])
@@ -277,12 +279,13 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     if "q" in pkt.axes:
         # Each (position, q) spectrum was aligned independently; average only other axes for display.
         qe = np.moveaxis(pkt.data, (pkt.axes.index("q"), pkt.axes.index("E")), (-2, -1))
-        eq_map = np.nanmean(qe, axis=tuple(range(qe.ndim - 2))) if qe.ndim > 2 else qe
-        display = np.abs(e_vals - center_e) <= zoom_width
-        if np.count_nonzero(display) < 2:
-            display = np.ones(len(e_vals), dtype=bool)
+        indices = np.flatnonzero(np.abs(e_vals - center_e) <= zoom_width)
+        # Calibrated axes are affine: the zoom interval is a contiguous view,
+        # including on a descending axis. Crop before reducing over positions.
+        display = slice(indices[0], indices[-1] + 1) if len(indices) >= 2 else slice(None)
+        eq_map = mean_projection(qe[..., display], keep=2)
         figs.append(make_image_figure(
-            eq_map[:, display], slot_id="zlp_aligned_eq", title=f"ZLP Align · q–E ({pkt.sample_id})",
+            eq_map, slot_id="zlp_aligned_eq", title=f"ZLP Align · q–E ({pkt.sample_id})",
             x_vals=e_vals[display], y_vals=pkt.axis_values("q"),
             x_label=pkt.axis_label("E"), y_label=pkt.axis_label("q"), norm_mode="asinh",
         ))

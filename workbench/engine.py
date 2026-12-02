@@ -40,6 +40,7 @@ class WorkbenchEngine:
         self.cached_results: dict[str, BlockResult] = {}
         self.dirty_nodes: set[str] = set()
         self._claim_checks: dict[str, tuple[DataPacket, dict]] = {}
+        self._haadf_preview_cache = []
         self.active_dataset: PairedAcquisitionItem | None = None
         self.datasets: dict[str, PairedAcquisitionItem] = {}  # trusted service-side acquisition catalog
         self._lock = RLock()
@@ -67,6 +68,7 @@ class WorkbenchEngine:
             frozen.cached_results = dict(self.cached_results)
             frozen.dirty_nodes = set(self.dirty_nodes)
             frozen._claim_checks = dict(self._claim_checks)
+            frozen._haadf_preview_cache = []
             frozen.datasets = dict(self.datasets)
             frozen._lock = RLock()
             return frozen
@@ -93,11 +95,19 @@ class WorkbenchEngine:
         self.cached_results.clear()
         self.dirty_nodes.clear()
         self._claim_checks.clear()
+        self._haadf_preview_cache.clear()
 
     def clear_workflow(self):
         """Explicit UI clear: remove graph/caches, never source files or saved recipes."""
         with self._transaction():
             self._clear()
+
+    def clear_session(self):
+        """Release all session arrays/source references before temporary files are removed."""
+        with self._transaction():
+            self._clear()
+            self.active_dataset = None
+            self.datasets.clear()
 
     def set_dataset(self, item: PairedAcquisitionItem):
         with self._transaction():
@@ -313,6 +323,7 @@ class WorkbenchEngine:
         removed = {nid for nid in self._descendants_of(node_id) if self.nodes[nid].block_id != "export_sink"} | {node_id}
         if not any(nid not in removed and n.block_id != "export_sink" for nid, n in self.nodes.items()):
             removed.update(self.nodes)  # confirmed final-source deletion also removes orphan terminals
+        self._haadf_preview_cache.clear()
         for nid in removed:
             self.nodes.pop(nid, None)
             self.cached_packets.pop(nid, None)
@@ -369,7 +380,8 @@ class WorkbenchEngine:
             selected = select_indices(packet, indices or {})
             params = deepcopy(node.params)
             base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id), params=params,
-                                    momentum_map=definition.block_id == "ingest_synchronized")
+                                    momentum_map=definition.block_id == "ingest_synchronized",
+                                    haadf_cache=self._haadf_preview_cache)
             pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
             scope_note = "；Pearson 使用上游均谱拟合形状，再按当前位置缩放（与正式计算一致）" if pooled_pearson else ""
             base["fit_scope"] = "local_qe_map" if "eq_map" in base else "pooled_shape_local_scale" if pooled_pearson else "local_trace"
@@ -453,7 +465,7 @@ class WorkbenchEngine:
         return {"paired_item": dataset_override or self.active_dataset, "node_packets": self.cached_packets,
                 "input_ids": self._dependencies(node) if node is not None else []}
 
-    def _evaluate(self, node, packets, dataset, soft_incompatible=False):
+    def _evaluate(self, node, packets, dataset, soft_incompatible=False, *, export_slots=None):
         defn = BLOCK_REGISTRY[node.block_id]
         parent = packets.get(node.parent_id) if node.parent_id else None
         if node.block_id == "export_sink":
@@ -488,7 +500,12 @@ class WorkbenchEngine:
             parent = parent.copy_with(data=np.asarray(parent.data, dtype=np.float64),
                                       haadf=np.asarray(parent.haadf, dtype=np.float64) if parent.haadf is not None else None)
         output = defn.compute_fn(parent, node.params, ctx)
-        figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
+        if export_slots is None or defn.is_temporary:
+            figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
+        else:
+            from .plotting import export_figure_slots
+            with export_figure_slots(export_slots):
+                figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
         return BlockResult(output, figures, metrics, status, reason)
 
     def _sync_partition_areas(self, nid, packet):
@@ -552,8 +569,20 @@ class WorkbenchEngine:
                 if defn.is_root and result:
                     if "E" not in result.packet.axes and spec["name"] in ("spectrum_scale", "override_dispersion"):
                         spec["kind"] = "hidden"
-                    if result.packet.meta.get("source_format") != "dm4" and spec["name"] in ("dm4_dataset", "haadf_dm4_dataset"):
+                    source_format = {"dm4_dataset": "source_format", "haadf_dm4_dataset": "haadf_source_format"}.get(spec["name"])
+                    if source_format and (result.packet.meta.get(source_format) != "dm4" or
+                                          spec["name"] == "haadf_dm4_dataset" and result.packet.modality == "HAADF"):
                         spec["kind"] = "hidden"
+                if node.block_id in ("spatial_crop", "spatial_pooling") and parent is not None:
+                    axis, _, control = spec["name"].partition("_")
+                    if axis in ("x", "y", "z"):
+                        if axis not in parent.axes:
+                            spec["kind"] = "hidden"
+                        else:
+                            length = parent.data.shape[parent.axes.index(axis)]
+                            spec["max_val"] = length - 1 if control == "start" else length
+                            if axis == "z" and "x" not in parent.axes:
+                                spec["label"] = spec["label"].replace("z", "x", 1)
                 if spec["kind"] in ("node_ref", "node_refs"):
                     spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
                         (node.block_id != "zlp_energy_align" or
@@ -565,7 +594,7 @@ class WorkbenchEngine:
                 elif spec["name"] == "window_mode" and values.get("window_mode") == "legacy":
                     spec["options"] = spec["options"] + [{"value": "legacy", "label": "旧配方百分比窗口（保留）"}]
                 elif spec["kind"] == "dataset":
-                    spec["options"] = [{"value": "", "label": "选择已导入的真空文件"}] + [
+                    spec["options"] = [{"value": "", "label": "选择当前会话的真空文件"}] + [
                         {"value": key, "label": item.eels_path.name} for key, item in self.datasets.items()]
                 elif spec["kind"] == "axes" and parent is not None:
                     from .blocks.integrate_blocks import selected_axes
@@ -671,13 +700,23 @@ class WorkbenchEngine:
                 raise ValueError("终点必须是终结块")
             self.execute_dirty()
 
-    def run_recipe_on_dataset(self, item: PairedAcquisitionItem, figure_keys: set[str] | None = None):
+    def run_recipe_on_dataset(self, item: PairedAcquisitionItem, figure_keys: set[str] | None = None,
+                              *, retain_results=True, figure_formats=None):
         packets, results, warnings, slides = {}, {}, [], {}
+        slots_by_node = {}
+        for key, formats in (figure_formats or {}).items():
+            nid, _, slot = key.partition("::")
+            slots_by_node.setdefault(nid, {})[slot] = formats
+        if figure_formats is not None:
+            figure_keys = figure_formats.keys()
         order = self._topological_order()
         for nid in order:
             node = self.nodes[nid]
-            result = self._evaluate(node, packets, item)
-            packets[nid], results[nid] = result.packet, result
+            slots = slots_by_node.get(nid, {}) if figure_formats is not None else None
+            result = self._evaluate(node, packets, item, export_slots=slots)
+            packets[nid] = result.packet
+            if retain_results:
+                results[nid] = result
             if result.status == "needs_review" and result.status_reason:
                 warnings.append(f"[{self._title(node)}] {result.status_reason}")
             for fig in result.figures:

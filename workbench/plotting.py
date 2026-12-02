@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import io
 from typing import Any
@@ -63,6 +65,19 @@ class RenderedFigure:
         return self._preview_url
 
 
+_export_slots = ContextVar("eels_export_slots", default=None)
+
+
+@contextmanager
+def export_figure_slots(slots):
+    """Per-render export selection; normal interactive renders still build both formats."""
+    token = _export_slots.set(slots)
+    try:
+        yield
+    finally:
+        _export_slots.reset(token)
+
+
 def _export_figure(
     fig: Figure,
     slot_id: str,
@@ -71,12 +86,26 @@ def _export_figure(
     dpi: int = 150,
     interactive_trace: dict[str, Any] | None = None,
 ) -> RenderedFigure:
+    selection = _export_slots.get()
+    formats = selection.get(slot_id, ()) if selection is not None else ("png", "svg")
+    png = "png" in formats or "pptx" in formats or (
+        "html" in formats and (interactive_trace or {}).get("kind") != "spectrum_1d")
+    svg = "svg" in formats
+    if not (png or svg):
+        return RenderedFigure(slot_id, title, subtitle, interactive_trace=interactive_trace or {})
     FigureCanvasAgg(fig)
     fig.tight_layout(pad=1.1)
+    # One-shot tight_layout has already positioned labels and colorbars. Its
+    # placeholder otherwise triggers a redundant pre-draw for each savefig.
+    # Do not override a user's automatic layout policy or tight bbox crop.
+    if not (matplotlib.rcParams['figure.autolayout'] or matplotlib.rcParams['figure.constrained_layout.use']):
+        fig.set_layout_engine(None)
     png_buf = io.BytesIO()
-    fig.savefig(png_buf, format="png", dpi=dpi)
+    if png:
+        fig.savefig(png_buf, format="png", dpi=dpi)
     svg_buf = io.BytesIO()
-    fig.savefig(svg_buf, format="svg")
+    if svg:
+        fig.savefig(svg_buf, format="svg")
     return RenderedFigure(
         slot_id=slot_id,
         title=title,

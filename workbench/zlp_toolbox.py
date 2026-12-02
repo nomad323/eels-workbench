@@ -4,6 +4,7 @@ No project imports or filesystem reads. Only explicit upstream arrays, named E
 calibration, fit windows and declared settings enter the fits. Existing Pearson
 and core-loss power-law blocks are intentionally not replaced.
 """
+from copy import deepcopy
 import json
 
 import numpy as np
@@ -11,7 +12,8 @@ import numpy as np
 from .block_spec import ParamSpec
 from .fit_windows import parse_windows, resolve_windows, window_params
 from .fit_display import display_range
-from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, fit_profile, validate_settings
+from .kernels.spectral import _spectrum_tiles
+from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, prepare_profile, validate_settings
 from .plotting import make_image_figure, make_spectra_figure
 
 SOURCE = "AlGaN/scripts/eels_toolbox_background.py::profile (approved pure-array extraction)"
@@ -74,31 +76,56 @@ def _settings(method, params):
     return validate_settings(method, settings)
 
 
-def _fit_spectra(spectra, e, primary, alternate, method, settings, fit_fn=None, npars=None):
+def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=None, npars=None):
     """Last-axis batch wrapper. No pooling of model shapes between positions."""
     shape, length = spectra.shape[:-1], spectra.shape[-1]
-    flat = np.asarray(spectra, dtype=np.float64).reshape(-1, length)
-    attempted = np.any(np.isfinite(flat), axis=1)
+    rows = spectra.size // length
+    attempted = np.zeros(rows, bool)
     fits = []
     for windows in (primary, alternate):
-        bg = np.full_like(flat, np.nan)
-        support = np.zeros(flat.shape, bool)
-        pars = np.full((len(flat), npars if npars is not None else len(PARAMETERS[method])), np.nan)
-        success = np.zeros(len(flat), bool); boundary = success.copy()
-        r2 = np.full(len(flat), np.nan); mse = r2.copy()
-        channels = np.zeros(len(flat), int)
-        window_counts = np.zeros((len(flat), len(windows)), int)
-        reasons, numerical_warnings = ["no measured support"] * len(flat), set()
-        for i in np.flatnonzero(attempted):
-            result = fit_fn(e, flat[i], windows) if fit_fn else fit_profile(e, flat[i], windows, method, settings)
-            reasons[i] = result["reason"]
-            numerical_warnings.update(result["warnings"])
-            window_counts[i] = result["window_channels"]
-            support[i] = result["fit_mask"]
-            if result["success"]:
-                bg[i], pars[i] = result["background"], result["parameters"]
-                success[i], boundary[i] = True, result["boundary"]
-                r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
+        if fits and windows == primary:
+            # Same data, model, settings and ordered windows: a second solve is
+            # not an independent sensitivity test. Preserve both diagnostic
+            # records (including failures) without aliasing writable arrays.
+            fits.append(deepcopy(fits[0]))
+            continue
+        bg = np.full((rows, length), np.nan)
+        support = np.zeros(bg.shape, bool)
+        pars = np.full((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
+        success = np.zeros(rows, bool); boundary = success.copy()
+        r2 = np.full(rows, np.nan); mse = r2.copy()
+        channels = np.zeros(rows, int)
+        window_counts = np.zeros((rows, len(windows)), int)
+        reasons, numerical_warnings = ["no measured support"] * rows, set()
+        prepared = prepare_profile(e, windows, method, settings) if prepare_fn is None else None
+        fit = prepared.fit if prepared else prepare_fn(windows)
+        start = 0
+        for tile in _spectrum_tiles(spectra.shape):
+            flat = np.asarray(spectra[tile], dtype=np.float64).reshape(-1, length)
+            sl = slice(start, start + len(flat))
+            if not fits:
+                attempted[sl] = np.isfinite(flat).any(axis=1)
+            batch = prepared.common_polynomial(flat) if prepared else None
+            if batch is not None:
+                ids, backgrounds, parameters, scores, r_squared = batch
+                ids = ids + start
+                bg[ids], pars[ids], mse[ids], r2[ids] = backgrounds, parameters, scores, r_squared
+                success[ids], support[ids] = True, prepared.use
+                channels[ids], window_counts[ids] = prepared.use.sum(), prepared.window_counts
+                for i in ids:
+                    reasons[i] = ""
+            for j in np.flatnonzero(attempted[sl] & ~success[sl]):
+                i = start + j
+                result = fit(flat[j])
+                reasons[i] = result["reason"]
+                numerical_warnings.update(result["warnings"])
+                window_counts[i] = result["window_channels"]
+                support[i] = result["fit_mask"]
+                if result["success"]:
+                    bg[i], pars[i] = result["background"], result["parameters"]
+                    success[i], boundary[i] = True, result["boundary"]
+                    r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
+            start = sl.stop
         fits.append(dict(background=bg.reshape(spectra.shape), background_valid=np.isfinite(bg).reshape(spectra.shape),
                          parameters=pars.reshape(shape + (pars.shape[-1],)), success=success.reshape(shape),
                          boundary=boundary.reshape(shape), r2=r2.reshape(shape), mse=mse.reshape(shape),
@@ -108,9 +135,12 @@ def _fit_spectra(spectra, e, primary, alternate, method, settings, fit_fn=None, 
     with np.errstate(over="ignore", invalid="ignore"):
         residual = spectra - fits[0]["background"]
         delta = fits[1]["background"] - fits[0]["background"]
-    overflow = bool(np.isinf(residual).any() or np.isinf(delta).any())
-    residual = np.where(np.isfinite(residual), residual, np.nan)
-    delta = np.where(np.isfinite(delta), delta, np.nan)
+    overflow = False
+    for tile in _spectrum_tiles(spectra.shape):
+        for difference in (residual[tile], delta[tile]):
+            infinite = np.isinf(difference)
+            overflow |= bool(infinite.any())
+            difference[infinite] = np.nan
     return residual, dict(primary=fits[0], alternate=fits[1], attempted=attempted.reshape(shape),
                           window_delta=delta, nonfinite_difference=overflow)
 

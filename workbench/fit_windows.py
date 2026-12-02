@@ -84,10 +84,11 @@ def energy_mev(pkt):
 
 
 def pooled_spectrum(pkt):
-    data = np.moveaxis(pkt.data, pkt.axes.index("E"), -1).reshape(-1, len(pkt.axis_values("E")))
+    moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
+    data = moved.reshape(-1, moved.shape[-1])
     finite = np.isfinite(data)
     count = finite.sum(axis=0)
-    return np.divide(np.where(finite, data, 0.).sum(axis=0, dtype=np.float64), count,
+    return np.divide(np.sum(data, axis=0, dtype=np.float64, where=finite), count,
                      out=np.full(data.shape[-1], np.nan), where=count > 0)
 
 

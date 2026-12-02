@@ -52,6 +52,8 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
         extra["dm4_axis_permutation"] = eels_meta["dm4_axis_permutation"]
         extra["calibration_source"] = eels_meta["calibration_source"]
 
+    extra["haadf_source_format"] = (Path(paired_item.haadf_path).suffix.lower().lstrip(".")
+                                    if paired_item.haadf_path else "")
     haadf_arr, hcoords, haxes = None, {}, []
     if paired_item.haadf_path and Path(paired_item.haadf_path).is_file():
         if paired_item.haadf_path == paired_item.eels_path:
@@ -198,7 +200,7 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
     reason = "; ".join(pkt.warnings)
     metrics = {
         "维度与形状": f"{pkt.axes} = {list(pkt.data.shape)}",
-        "配对 HAADF": "单 HAADF" if pkt.modality == "HAADF" else "已同步关联" if pkt.haadf is not None else "无",
+        "配对 HAADF": "HAADF" if pkt.modality == "HAADF" else "已同步关联" if pkt.haadf is not None else "无",
         "源存储": f"只读映射 ({pkt.data.dtype})" if isinstance(pkt.data, np.memmap) else str(pkt.data.dtype),
         "能量标尺": f"Δ={pkt.coords['E'].scale:g} {pkt.coords['E'].unit}, 起点={pkt.coords['E'].offset:g}" if "E" in pkt.coords else "N/A",
     }

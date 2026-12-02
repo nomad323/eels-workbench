@@ -5,6 +5,7 @@ import unittest
 from workbench.block_spec import BLOCK_CATEGORIES, BLOCK_REGISTRY
 from workbench.blocks import load_builtin_blocks
 from workbench.blocks.spectral_blocks import _compute_pearson_bg, _compute_kk_deconv
+from workbench.blocks.integrate_blocks import _compute_spatial_integrate
 from workbench.engine import WorkbenchEngine
 
 
@@ -22,6 +23,15 @@ class BlockCategoryTests(unittest.TestCase):
                 self.assertEqual(BLOCK_REGISTRY[bid].to_catalog_item()["category"], category)
         self.assertIs(BLOCK_REGISTRY["pearson_background"].compute_fn, _compute_pearson_bg)
         self.assertIs(BLOCK_REGISTRY["fourier_kk_transform"].compute_fn, _compute_kk_deconv)
+
+    def test_dimension_reduction_renames_presentation_only(self):
+        block = BLOCK_REGISTRY["eels_spatial_integrate"]
+        self.assertEqual(block.title, "降维")
+        self.assertEqual(block.to_catalog_item()["title"], "降维")
+        self.assertIs(block.compute_fn, _compute_spatial_integrate)
+        self.assertEqual(next(p.label for p in block.params if p.name == "axes"), "降维轴")
+        self.assertEqual(block.category, "integrate")
+        self.assertEqual(block.default_params()["agg_mode"], "mean_valid")
 
     def test_display_groups_merge_without_changing_internal_operator_categories(self):
         for bid in ("haadf_row_align", "zlp_energy_align", "eels_spatial_integrate", "energy_window_map", "auto_partition", "cross_branch_compare"):

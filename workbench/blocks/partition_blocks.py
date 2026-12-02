@@ -52,13 +52,11 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
 
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
     sp_shape = spectra.shape[:-1]
-    n_e = spectra.shape[-1]
-    flat_cube = spectra.reshape(-1, n_e)
-    valid_px = np.all(np.isfinite(flat_cube), axis=-1)
+    valid_px = np.all(np.isfinite(spectra), axis=-1).ravel()
 
     if not np.any(valid_px):
         raise ValueError("自动分区没有完整有效谱，请先检查数据支持域")
-    label_flat = np.full(flat_cube.shape[0], -1, dtype=int)
+    label_flat = np.full(valid_px.shape, -1, dtype=int)
     if method == "haadf_quantile" and pkt.haadf is not None and pkt.haadf.shape == sp_shape:
         h_flat = pkt.haadf.reshape(-1)
         valid_px &= np.isfinite(h_flat)
@@ -74,9 +72,9 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
             warnings.append("HAADF 缺失或网格不匹配；本次使用谱形聚类分区，需复核。")
             method = "spectral_kmeans"
         # Spectral SVD feature clustering
-        sub = flat_cube[valid_px]
-        sub_centered = sub - np.mean(sub, axis=0, keepdims=True)
-        u, s, _ = np.linalg.svd(sub_centered, full_matrices=False)
+        sub = spectra[valid_px.reshape(sp_shape)]  # owned gather, not a reshaped copy of the full input
+        sub -= np.mean(sub, axis=0, keepdims=True)
+        u, s, _ = np.linalg.svd(sub, full_matrices=False)
         n_comp = min(4, u.shape[1])
         feats = u[:, :n_comp] * s[:n_comp]
         label_flat[valid_px] = _simple_kmeans(feats, k=k)
@@ -92,7 +90,8 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         if np.any(mask_c):
             tag = f"area {cid + 1}"
             new_masks[tag] = mask_c
-            region_series[tag] = np.nanmean(spectra[mask_c], axis=0)
+            # Every selected row was already checked for complete finite support.
+            region_series[tag] = np.mean(spectra[mask_c], axis=0)
 
     meta = dict(pkt.meta)
     meta["partition_label_map"] = label_map.astype(float)
@@ -102,7 +101,7 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     meta["partition_area_masks"] = area_masks
 
     # Downstream sees reduced 1D multi-spectra + preserved masks & HAADF!
-    mean_all = np.nanmean(flat_cube[valid_px], axis=0) if np.any(valid_px) else np.zeros(n_e)
+    mean_all = np.mean(spectra[valid_px.reshape(sp_shape)], axis=0)
     return pkt.copy_with(
         kind="multi_spectra",
         axes=["E"],

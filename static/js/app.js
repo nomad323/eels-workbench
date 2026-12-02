@@ -31,14 +31,14 @@ let TREE_LAYOUT_FRAME = 0;
 // Presentation aliases only: IDs, parameters and saved workflows stay unchanged.
 const BLOCK_LABELS = {
   ingest_synchronized: "导入", ingest_zlp_reference: "零峰绑定", zlp_vacuum: "真空零峰", haadf_row_align: "HAADF Align", zlp_energy_align: "ZLP Align",
-  eels_spatial_integrate: "EELS 积分", energy_window_map: "能窗成图", auto_partition: "自动分区",
+  eels_spatial_integrate: "降维", energy_window_map: "能窗成图", auto_partition: "自动分区",
   cross_branch_compare: "分支对比", powerlaw_background: "C·E^(−r)", pearson_background: "Pearson BG",
   fourier_kk_transform: "Fourier / KK", ai_window_advisor: "AI 选窗", export_sink: "终点",
 };
 const PARAM_LABELS = {
   align_dim: "对齐轴", max_shift: "最大位移 (px)", ref_mode: "参考", damping: "阻尼",
   inspect_row: "检视行", cmap: "色卡", haadf_cmap: "HAADF 色卡", map_cmap: "色卡", percentile: "对比度 (%)",
-  axes_mode: "积分轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
+  axes_mode: "降维轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
   transform_mode: "变换", method: "方法",
   override_dispersion: "色散 (0=标尺)", rows: "扫描行", search_lo_pct: "寻峰起点 (%)",
   search_hi_pct: "寻峰终点 (%)", rezero_axis: "零峰归零", zoom_halfwidth: "显示半宽",
@@ -62,17 +62,68 @@ function showToast(msg, ms = 2600) {
   el._timer = setTimeout(() => el.classList.remove("show"), ms);
 }
 
+// Keep task status outside the scrolling/rebuilt parameter card. Only upload
+// progress is measured; matching/computing use an honest indeterminate bar.
+const ProjectStatus = (() => {
+  const tasks = new Map();
+  let last = { text: "就绪，请选择数据。", failed: false };
+  function render() {
+    const current = [...tasks.values()].at(-1) || last;
+    const box = document.getElementById("project-status"), label = document.getElementById("import-status");
+    label.textContent = current.text; label.classList.toggle("is-error", !!current.failed);
+    box.setAttribute("aria-busy", String(tasks.size > 0));
+    const bar = document.getElementById("project-progress");
+    bar.hidden = !tasks.size;
+    if (Number.isFinite(current.progress)) bar.value = current.progress;
+    else bar.removeAttribute("value");
+  }
+  return {
+    set(text, failed = false) { last = { text, failed }; render(); },
+    begin(text) {
+      const key = Symbol(); tasks.set(key, { text }); render();
+      return {
+        update(text, progress) { if (tasks.has(key)) { tasks.set(key, { text, progress }); render(); } },
+        end(text = "处理完成", failed = false) { tasks.delete(key); last = { text, failed }; render(); },
+      };
+    },
+  };
+})();
+
 async function apiFetch(url, options = {}) {
+  const { statusText, onUploadProgress, ...fetchOptions } = options;
   const request = async () => {
-    const res = await fetch(url, {
-      headers: options.body instanceof FormData ? {} : { "Content-Type": "application/json" }, ...options,
-    });
-    if (!res.ok) {
-      let detail = res.statusText;
-      try { detail = (await res.json()).detail || detail; } catch (_) {}
-      throw new Error(detail);
-    }
-    return res.json();
+    const text = statusText || (url.includes("/params") ? "正在更新参数与下游分支…" : "正在处理…");
+    const task = ProjectStatus.begin(text);
+    try {
+      let result;
+      if (onUploadProgress && options.body instanceof FormData) {
+        result = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open(options.method || "POST", url);
+          xhr.responseType = "json";
+          xhr.upload.onprogress = event => {
+            const percent = event.lengthComputable ? event.loaded / event.total * 100 : undefined;
+            task.update(Number.isFinite(percent) ? percent < 100 ? `正在上传文件 ${percent.toFixed(0)}%` : "上传已发送，正在暂存和校验文件…" : text, percent < 100 ? percent : undefined);
+            onUploadProgress(event);
+          };
+          xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(xhr.response) : reject(new Error(xhr.response?.detail || xhr.statusText || "上传失败"));
+          xhr.onerror = () => reject(new Error("上传连接失败"));
+          xhr.onabort = () => reject(new Error("上传已取消"));
+          xhr.send(options.body);
+        });
+      } else {
+        const res = await fetch(url, {
+          headers: options.body instanceof FormData ? {} : { "Content-Type": "application/json" }, ...fetchOptions,
+        });
+        if (!res.ok) {
+          let detail = res.statusText;
+          try { detail = (await res.json()).detail || detail; } catch (_) {}
+          throw new Error(detail);
+        }
+        result = await res.json();
+      }
+      task.end(); return result;
+    } catch (error) { task.end("处理失败：" + error.message, true); throw error; }
   };
   if (options.method && options.method !== "GET") {
     const operation = API_WRITE_QUEUE.catch(() => {}).then(request);
@@ -88,27 +139,12 @@ async function bootstrap() {
     CATEGORIES = data.categories || {};
     const badge = document.getElementById("pi-status-badge");
     badge.textContent = data.pi_env?.pi_cli_found ? "Pi CLI 已连接" : "受限沙盒模具模式";
-    populateDatasets(data.datasets, data.state?.active_dataset?.group_key);
     populateRecipes(data.recipes);
+    ImportUI.restoreQueue(data.import_queue);
     applyState(data.state);
   } catch (err) {
     showToast("初始化失败: " + err.message, 4000);
   }
-}
-
-function populateDatasets(datasets, activeKey) {
-  const sel = document.getElementById("dataset-select");
-  sel.innerHTML = "";
-  sel.appendChild(new Option("— 请选择已导入数据 —", ""));
-  (datasets || []).forEach((d) => {
-    const opt = document.createElement("option");
-    opt.value = d.group_key;
-    const haadfTag = d.modality === "HAADF" ? "单 HAADF" : d.haadf_file ? "+HAADF" : "单 EELS";
-    opt.textContent = `${d.acq_mode} #${d.acq_id} (${d.modality} ${haadfTag})`;
-    if (d.group_key === activeKey) opt.selected = true;
-    sel.appendChild(opt);
-  });
-  if (!activeKey) sel.value = "";
 }
 
 function populateRecipes(recipes) {
@@ -162,6 +198,7 @@ function renderActiveNode() {
   syncTreeActions();
   const root = document.getElementById("active-node-root");
   const previousCard = root.querySelector(".block-card");
+  const zoomedPlot = previousCard?.querySelector(".spectrum-view")?.dataset.zoom;
   const inspector = document.getElementById("node-inspector");
   const sameNode = previousCard?.id === `card-${ACTIVE_NODE_ID}`;
   const scrollTop = sameNode ? inspector.querySelector(".params-panel")?.scrollTop || 0 : 0;
@@ -170,7 +207,7 @@ function renderActiveNode() {
   const storage = document.getElementById("control-storage");
   storage.appendChild(document.getElementById("dataset-controls"));
   root.replaceChildren();
-  inspector.replaceChildren();
+  inspector.replaceChildren(document.getElementById("project-status"));
   if (!node) {
     const panel = element("div", "params-panel");
     panel.appendChild(document.getElementById("dataset-controls"));
@@ -182,6 +219,7 @@ function renderActiveNode() {
   const { preview, controls } = buildBlockCardDOM(node);
   root.appendChild(preview);
   inspector.appendChild(controls);
+  if (sameNode && zoomedPlot) preview.querySelector(".spectrum-view")?.openZoom(zoomedPlot);
   const draft = FIT_WINDOW_UPDATES.get(node.node_id)?.windows;
   if (draft) showFitWindowDraft(node.node_id, draft);
   if (node.is_root) ImportUI.sync(node.node_id, node.dataset, node.params_values);
@@ -404,6 +442,10 @@ function buildBranchDOM(node, childrenMap) {
     button.appendChild(status);
   }
   button.addEventListener("click", () => selectActiveNode(node.node_id));
+  button.addEventListener("dblclick", () => showBlockInfo(node.node_id));
+  button.addEventListener("keydown", event => {
+    if (event.key === "F1") { event.preventDefault(); showBlockInfo(node.node_id); }
+  });
   const plus = document.createElement("button");
   plus.type = "button";
   plus.className = "node-add";
@@ -495,22 +537,14 @@ function buildBlockCardDOM(node) {
   panel.setAttribute("aria-label", "当前节点参数");
   const head = element("div", "inspector-heading");
   head.appendChild(element("h3", "block-title", blockLabel(node)));
-  const axes = element("span", "axes-pill", `[${(node.axes || []).join(",")}]`);
-  axes.title = `形状: ${(node.shape || []).join(" × ")}`;
   shell.append(head, panel);
-  const description = element("details", "block-description");
-  const about = element("summary", "", "简介 · 指标 ");
-  about.appendChild(axes);
-  description.append(about, element("p", "", node.summary || node.title));
-  panel.appendChild(description);
+  head.querySelector("h3").title = `双击树中的积木查看说明（键盘 F1） · [${(node.axes || []).join(",")}] · ${(node.shape || []).join(" × ")}`;
   const warn = element("div", "status-strip", node.status_reason || "");
   warn.hidden = node.status !== "needs_review" || !node.status_reason;
   panel.appendChild(warn);
 
   if (node.is_root) {
     const datasetControls = document.getElementById("dataset-controls");
-    const key = node.dataset?.group_key || APP_STATE.active_dataset?.group_key;
-    if (key) datasetControls.querySelector("#dataset-select").value = key;
     panel.appendChild(datasetControls);
   }
   if (node.spectrum_preview) card.appendChild(SpectrumView.create(node,
@@ -541,7 +575,9 @@ function buildBlockCardDOM(node) {
   }
   const metrics = element("div", "metrics-bar");
   Object.entries(node.metrics || {}).forEach(([key, value]) => metrics.appendChild(element("span", "metric-tag", `${key}: ${value}`)));
-  description.appendChild(metrics);
+  const metricsSection = element("details", "node-metrics");
+  metricsSection.append(element("summary", "panel-title", "指标"), metrics);
+  panel.appendChild(metricsSection);
   const actions = element("div", "block-actions");
   if (node.block_id !== "export_sink") {
     const plus = element("button", "btn btn-snap-plus", "＋");
@@ -687,7 +723,6 @@ function buildParamControlDOM(nodeId, spec, value) {
         try {
           const data = new FormData(); Array.from(upload.files).forEach(file => data.append("files", file));
           const result = await apiFetch("/api/upload-files", { method: "POST", body: data });
-          populateDatasets(result.datasets, result.state?.active_dataset?.group_key);
           applyState(result.state, nodeId);
           const matches = result.datasets.filter(item => result.saved.includes(item.eels_file));
           if (matches.length === 1) await patchNodeParam(nodeId, { [spec.name]: matches[0].group_key, ref_node_id: "" }, false);
@@ -1203,6 +1238,17 @@ async function promoteTempBlock() {
   }
 }
 
+function showBlockInfo(nodeId) {
+  const node = APP_STATE?.nodes.find(n => n.node_id === nodeId);
+  if (!node) return;
+  document.getElementById("block-info-title").textContent = blockLabel(node);
+  document.getElementById("block-info-summary").textContent = node.summary || node.title;
+  document.getElementById("block-info-axes").textContent = `轴: ${(node.axes || []).join(", ")} · 形状: ${(node.shape || []).join(" × ")}`;
+  document.getElementById("block-info-metrics").replaceChildren(...Object.entries(node.metrics || {}).map(([key, value]) => element("span", "metric-tag", `${key}: ${value}`)));
+  const dialog = document.getElementById("block-info-dialog");
+  if (!dialog.open) dialog.showModal();
+}
+
 function openLightbox(url, caption, source = document.activeElement) {
   LIGHTBOX_SOURCE = source;
   document.getElementById("lightbox-img").src = url;
@@ -1228,7 +1274,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.fonts.ready.then(scheduleTreeLayout);
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
-    if (document.getElementById("delete-dialog").open) return; // native dialog cancel handles focus
+    if (document.getElementById("delete-dialog").open || document.getElementById("block-info-dialog").open) return; // native dialog handles Escape/focus
     if (document.getElementById("lightbox-modal").classList.contains("open")) closeLightbox();
     else ["drawer-modal", "smith-modal"].forEach(id => document.getElementById(id).classList.remove("open"));
     document.querySelector(".agent-composer").open = false;
@@ -1244,22 +1290,8 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) { showToast("添加终点失败: " + error.message, 4000); }
     finally { button.disabled = false; }
   });
-  document.getElementById("dataset-select").addEventListener("change", async (e) => {
-    const nodeId = ACTIVE_NODE_ID;
-    try {
-      const res = await apiFetch(nodeId ? "/api/select-dataset" : "/api/roots", {
-        method: "POST",
-        body: JSON.stringify({ group_key: e.target.value, ...(nodeId ? { node_id: nodeId } : {}) }),
-      });
-      applyState(res.state, nodeId || res.added_node_id);
-      showToast("已切换所选起点的数据并更新依赖分支");
-    } catch (err) {
-      renderActiveNode();
-      showToast(err.message);
-    }
-  });
-
-  ImportUI.init({ api: apiFetch, datasets: populateDatasets, state: applyState });
+  ImportUI.init({ api: apiFetch, state: applyState, status: ProjectStatus.set });
+  document.getElementById("btn-close-block-info").onclick = () => document.getElementById("block-info-dialog").close();
   document.getElementById("btn-delete-selected").onclick = () => deleteNode(ACTIVE_NODE_ID);
   document.getElementById("btn-clear-tree").onclick = clearTree;
 
@@ -1329,6 +1361,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-play").onclick = async () => {
     const button = document.getElementById("btn-play");
     button.disabled = true;
+    const task = ProjectStatus.begin("正在执行各终点导出…");
     try {
       showToast("正在执行各终点导出…");
       for (const [key, send] of Array.from(PENDING_LIGHT_UPDATES)) {
@@ -1344,8 +1377,9 @@ document.addEventListener("DOMContentLoaded", () => {
       link.href = url; link.download = "EELS_Outputs.zip";
       document.body.appendChild(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
+      task.end("已生成导出包，警告见 outputs.json。");
       showToast("已生成导出包；各终点分目录保存，警告见 outputs.json。", 4500);
-    } catch (err) { showToast(err.message, 4500); }
+    } catch (err) { task.end("导出失败：" + err.message, true); showToast(err.message, 4500); }
     finally { button.disabled = false; }
   };
 });

@@ -18,7 +18,7 @@ def selected_axes(pkt: DataPacket, params: dict[str, Any]) -> list[str]:
         legacy = params.get("axes_mode", "all_spatial")
         return spatial[:1] if legacy == "dim0_only" else spatial[1:2] if legacy == "dim1_only" and len(spatial) > 1 else spatial
     if not isinstance(chosen, list) or any(ax not in pkt.axes for ax in chosen):
-        raise ValueError(f"积分轴必须从当前输入 {pkt.axes} 中多选")
+        raise ValueError(f"降维轴必须从当前输入 {pkt.axes} 中多选")
     return list(dict.fromkeys(chosen))
 
 
@@ -90,7 +90,7 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
         fig = make_spectra_figure(
             values, pkt.series or {"积分结果": pkt.data},
             slot_id="integrated_eels_1d" if axis == "E" else "integrated_profile_1d",
-            title=f"EELS 积分 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
+            title=f"降维 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
             e_range=(values[0] + lo * (values[-1] - values[0]), values[0] + hi * (values[-1] - values[0])),
             weight_mode=str(params.get("weight_mode", "none")) if axis == "E" else "none", log_y=bool(params.get("log_y", False)),
         )
@@ -118,14 +118,14 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
 register_block(
     BlockDefinition(
         block_id="eels_spatial_integrate",
-        title="EELS 积分 (指定维度)",
+        title="降维",
         category="integrate",
         summary="沿选定空间/动量轴 (如维度 1,2 全积分，或仅单轴线扫/选定 q 区间) 求平均谱或总和谱",
         produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
         requires_all_axes=["E"],
         requires_min_spatial_dims=0,
         params=[
-            ParamSpec("axes", "积分轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
+            ParamSpec("axes", "降维轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
             ParamSpec(
                 name="agg_mode",
                 label="有效像素聚合口径",
@@ -164,8 +164,11 @@ register_block(
 # --- Block 2: Fractional Energy Window Integral Map (Instant Light Slider!) ---
 
 def _compute_window_map(pkt: DataPacket, _params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
-    # Keep the full 3D cube cached in this node so dragging the energy window slider is 100% instant!
-    return pkt.copy_with(provenance=pkt.provenance + ["energy_window_mapper"])
+    # The guide does not depend on display-only window/cmap changes.
+    axes = tuple(i for i, ax in enumerate(pkt.axes) if ax != "E")
+    guide = np.nanmean(pkt.data, axis=axes)
+    return pkt.copy_with(meta={**pkt.meta, "window_map_guide": guide},
+                         provenance=pkt.provenance + ["energy_window_mapper"])
 
 
 def _render_window_map(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
@@ -182,7 +185,7 @@ def _render_window_map(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     hi_e = min(float(e_vals[-1]), center_e + half_w)
 
     integrator = WindowIntegral.prepare(e_vals, (lo_e, hi_e))
-    mapped_2d = integrator.apply(pkt.data)
+    mapped_2d = integrator.apply(np.moveaxis(pkt.data, pkt.axes.index("E"), -1))
     if mapped_2d.ndim > 2:
         mapped_2d = np.nanmean(mapped_2d, axis=0)
 
@@ -202,7 +205,7 @@ def _render_window_map(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         cmap=cmap,
         norm_mode=norm_mode,
     )
-    mean_spec = np.nanmean(pkt.data, axis=tuple(range(pkt.data.ndim - 1)))
+    mean_spec = pkt.meta["window_map_guide"]
     fig_win = make_spectra_figure(
         e_vals,
         {"全域平均谱": mean_spec},

@@ -11,6 +11,7 @@ from ..kernels.fitting_kk import (
     fit_powerlaw_background,
     fourier_log_deconv,
 )
+from ..kernels.spectral import _spectrum_tiles
 from ..packet import DataPacket
 from ..fit_windows import display_params, energy_mev, parse_windows, pooled_spectrum, window_params
 from ..fit_display import display_range
@@ -183,11 +184,21 @@ register_block(
 
 def _scale_pearson_background(values, bg_1d, fit_mask):
     """The same finite-support local scale for formal packets and previews."""
-    valid = np.isfinite(values) & np.isfinite(bg_1d) & fit_mask
-    numerator = np.where(valid, values * bg_1d, 0.).sum(axis=-1)
-    denominator = np.where(valid, bg_1d ** 2, 0.).sum(axis=-1)
-    scale = np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
-    return np.where(np.isfinite(values), scale[..., None] * bg_1d, np.nan)
+    use = fit_mask & np.isfinite(bg_1d)
+    weights = bg_1d[use]
+    squares = weights ** 2
+    out = np.empty(values.shape, dtype=np.float64)
+    for tile in _spectrum_tiles(values.shape):
+        part = values[tile]
+        # Keep the same energy-contiguous reduction for both cube and local preview.
+        selected = np.ascontiguousarray(part[..., use])
+        valid = np.isfinite(selected)
+        numerator = np.sum(np.multiply(selected, weights, out=np.zeros_like(selected, dtype=float), where=valid), axis=-1)
+        denominator = np.sum(np.where(valid, squares, 0.), axis=-1)
+        scale = np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
+        np.multiply(scale[..., None], bg_1d, out=out[tile])
+        np.copyto(out[tile], np.nan, where=~np.isfinite(part))
+    return out
 
 
 def _preview_pearson_bg(raw, trace, params, pooled=None):

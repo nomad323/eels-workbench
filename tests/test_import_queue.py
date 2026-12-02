@@ -1,0 +1,153 @@
+"""Directory metadata matching and session cache contracts; no batch execution."""
+import asyncio
+import importlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from fastapi import HTTPException
+
+from workbench.engine import WorkbenchEngine
+from workbench.import_queue import DirectoryImportQueue, upload_relative_path
+
+
+class DirectoryQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.cache = DirectoryImportQueue(self.root)
+
+    def stage(self, parent, *names):
+        path = self.root / "directories" / parent
+        path.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (path / name).write_bytes(b"metadata-only fixture; decoding is forbidden")
+        self.cache.add_directories([parent])
+
+    def test_all_numbers_are_cached_without_opening_arrays_or_running_a_workflow(self):
+        for number in (130, 129):
+            self.stage("run", f"Sequence Synchronized EELS {number}.npy", f"Sequence Synchronized HAADF {number}.dm4")
+        self.stage("run", "Sequence Synchronized EELS 129.json")
+        with patch("numpy.load", side_effect=AssertionError("must not load arrays")):
+            result = self.cache.summary("paired")
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["ready_count"], 2)
+        self.assertFalse(result["execution_supported"])
+        self.assertEqual([g["acq_id"] for g in result["groups"]], ["129", "130"])
+        for group in result["groups"]:
+            self.assertEqual(group["status"], "waiting_batch")
+            self.assertEqual(group["batch_status"], "pending")
+            self.assertNotIn("directory", group)
+        self.assertTrue(result["groups"][1]["selection"]["warnings"])
+        with patch("workbench.import_queue.available_files", side_effect=AssertionError("unchanged cache must not rescan")):
+            self.assertEqual(result, self.cache.summary("paired"))
+
+    def test_subdirectories_and_prefixes_do_not_cross_pair_same_number(self):
+        self.stage("run/one", "Sequence Synchronized EELS 129.npy")
+        self.stage("run/two", "Sequence Synchronized HAADF 129.dm4")
+        self.stage("run/one", "other_Sequence Synchronized HAADF 129.dm4")
+        groups = self.cache.summary("paired")["groups"]
+        self.assertEqual(len(groups), 3)
+        self.assertTrue(all(not g["selection"]["complete"] for g in groups))
+        self.assertEqual(len({g["group_id"] for g in groups}), 3)
+        for group in groups:
+            files = [name for name in group["selection"]["files"].values() if name]
+            self.assertLessEqual(len(files), 1)
+
+    def test_ambiguous_formats_wait_quietly_and_explicit_roles_survive_refresh(self):
+        self.stage("run", "Sequence Synchronized EELS 129.npy", "Sequence Synchronized EELS 129.dm4",
+                   "Sequence Synchronized HAADF 129.dm4")
+        group, = self.cache.summary("paired")["groups"]
+        self.assertFalse(group["selection"]["complete"])
+        self.assertEqual(group["selection"]["files"]["eels"], "")
+        self.cache.resolve(group["group_id"], {"eels": "Sequence Synchronized EELS 129.dm4"})
+        refreshed, = self.cache.summary("paired")["groups"]
+        self.assertTrue(refreshed["selection"]["complete"])
+        self.assertEqual(refreshed["selection"]["files"]["eels"], "Sequence Synchronized EELS 129.dm4")
+        with self.assertRaises(ValueError):
+            self.cache.resolve(group["group_id"], {"eels": "not-in-group.npy"})
+
+    def test_later_json_supplements_a_group_and_manual_arbitrary_names_are_supported(self):
+        self.stage("run", "Sequence Synchronized EELS 129.npy")
+        group, = self.cache.summary("eels")["groups"]
+        self.assertTrue(group["selection"]["complete"])
+        self.assertTrue(group["selection"]["warnings"])
+        self.stage("run", "Sequence Synchronized EELS 129.json")
+        group, = self.cache.summary("eels")["groups"]
+        self.assertEqual(group["selection"]["files"]["eels_json"], "Sequence Synchronized EELS 129.json")
+        self.assertFalse(group["selection"]["warnings"])
+        self.stage("manual", "arbitrary.npy", "calibration.json")
+        manual = next(g for g in self.cache.summary("eels")["groups"] if g["relative_directory"] == "manual")
+        self.assertFalse(manual["selection"]["complete"])
+        result = self.cache.resolve(manual["group_id"], {"eels": "arbitrary.npy", "eels_json": "calibration.json"})
+        self.assertTrue(result["complete"])
+
+    def test_unknown_directories_are_not_scanned_and_group_ids_can_rebind_on_reupload(self):
+        self.stage("run", "Sequence Synchronized EELS 129.npy")
+        key = self.cache.summary("eels")["groups"][0]["group_id"]
+        restored = DirectoryImportQueue(self.root)
+        self.assertEqual(restored.summary("eels")["total"], 0)
+        restored.add_directories(["run"])
+        self.assertEqual(restored.summary("eels")["groups"][0]["group_id"], key)
+        with self.assertRaises(ValueError):
+            restored.get("forged-id")
+
+    def test_relative_paths_cannot_escape_the_session(self):
+        for value in ("../escape.npy", "/tmp/escape.npy", "root/../escape.npy", "root//f.npy", "C:/f.npy", "root\\f.npy", "root/./f.npy"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                upload_relative_path(value)
+        self.assertEqual(upload_relative_path("root/sub/file.npy"), Path("root/sub/file.npy"))
+
+    def test_server_stages_all_groups_without_loading_then_applies_only_one_and_cleans_up(self):
+        module = importlib.import_module("workbench.server")
+        engine = WorkbenchEngine(self.root)
+        buffer = io.BytesIO(); np.save(buffer, np.ones((2, 3, 8)))
+        class Upload:
+            def __init__(self, name, data):
+                self.filename, self.data, self.offset = name, data, 0
+            async def read(self, size):
+                if not 0 < size <= 1024 * 1024:
+                    raise AssertionError("unbounded read")
+                result = self.data[self.offset:self.offset + size]; self.offset += len(result); return result
+        async def exercise():
+            async with module.lifespan(module.app):
+                paths = [f"run/Sequence Synchronized EELS {n}.npy" for n in (129, 130)]
+                with patch("numpy.load", side_effect=AssertionError("queue must not decode")):
+                    result = await module.api_upload_directory([Upload(name, buffer.getvalue()) for name in paths], combination="eels")
+                self.assertEqual(result["queue"]["total"], 2)
+                self.assertFalse(engine.nodes)
+                self.assertFalse(engine.datasets)  # pending batch inputs do not leak into Play's sources
+                self.assertFalse(engine.cached_packets)
+                first = result["queue"]["groups"][0]
+                with self.assertRaises(HTTPException) as error:
+                    module.api_apply_import(module.ImportSelectionReq(combination="eels", group_id=first["group_id"], allow_uncalibrated=False))
+                self.assertEqual(error.exception.status_code, 400)
+                self.assertFalse(engine.nodes)
+                applied = module.api_apply_import(module.ImportSelectionReq(combination="eels", group_id=first["group_id"]))
+                self.assertEqual(len(applied["state"]["nodes"]), 1)
+                self.assertEqual(engine.cached_packets[applied["node_id"]].coords["E"].unit, "ch")
+                self.assertEqual(len(engine.datasets), 1)
+                boot = module.api_bootstrap()
+                self.assertEqual(boot["import_queue"]["total"], 2)
+                self.assertFalse((module.DATA_DIR / ".workbench-imports.json").exists())
+                original = module.DATA_DIR / "directories" / paths[0]
+                with self.assertRaises(HTTPException) as error:
+                    await module.api_upload_directory([Upload(paths[0], b"different")], combination="eels")
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertEqual(original.read_bytes(), buffer.getvalue())
+                with self.assertRaises(HTTPException) as error:
+                    await module.api_upload_directory([Upload("../escape.npy", b"bad")], combination="eels")
+                self.assertEqual(error.exception.status_code, 400)
+                directory = module.DATA_DIR
+            self.assertIsNone(module.IMPORT_QUEUE)
+            self.assertFalse(directory.exists())
+        with patch.multiple(module, engine=engine, IMPORT_QUEUE=None):
+            asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

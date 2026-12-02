@@ -33,9 +33,11 @@ class WorkflowHTTPTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         data = ensure_demo_datasets(root / "sample_data")
+        cls.data_dir = data
         cls.engine = WorkbenchEngine(root)
+        cls.engine.register_datasets(scan_synchronized_directory(data))
         cls.engine.set_dataset(scan_synchronized_directory(data)[0])
-        cls.overrides = patch.multiple(cls.module, engine=cls.engine, DATA_DIR=data, ROOT_DIR=root)
+        cls.overrides = patch.multiple(cls.module, engine=cls.engine, ROOT_DIR=root)
         cls.overrides.start()
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
@@ -102,7 +104,7 @@ class WorkflowHTTPTests(unittest.TestCase):
     def test_momentum_import_endpoint_returns_local_eq_map_without_mutating_workflow(self):
         with tempfile.TemporaryDirectory() as folder:
             isolated = WorkbenchEngine(folder)
-            item = next(item for item in scan_synchronized_directory(self.module.DATA_DIR) if item.modality == 'EELS Image')
+            item = next(item for item in scan_synchronized_directory(self.data_dir) if item.modality == 'EELS Image')
             # Import only: this synthetic demo's HAADF intentionally has a different grid.
             isolated._create_node('ingest_synchronized', None, explicit_id='momentum')
             isolated.set_dataset(item)
@@ -125,6 +127,70 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertNotEqual(first['eq_map']['data_url'], second['eq_map']['data_url'])
                 self.assertEqual(isolated.export_recipe_dict(), before)
                 self.assertIs(isolated.cached_packets['momentum'], packet)
+
+    def test_directory_upload_caches_all_numbers_and_applies_only_explicit_group_over_http(self):
+        from tests.test_import_data import synthetic_dm4
+        def multipart(endpoint, files, fields):
+            boundary = 'workbench-directory-queue-boundary'
+            parts = []
+            for name, value in fields.items():
+                parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+            for name, payload in files.items():
+                parts.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode(), payload, b'\r\n'])
+            parts.append(f'--{boundary}--\r\n'.encode())
+            req = Request(self.origin + endpoint, data=b''.join(parts), method='POST',
+                          headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+            with urlopen(req, timeout=30) as response:
+                return json.loads(response.read())
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'session'; folder.mkdir()
+            isolated = WorkbenchEngine(temporary)
+            buffer = io.BytesIO(); np.save(buffer, np.ones((2, 3, 8)))
+            haadf = Path(temporary) / 'synthetic.dm4'
+            synthetic_dm4(haadf, np.arange(6.).reshape(2, 3), units=['nm', 'nm'])
+            files = {}
+            for number in (129, 130):
+                files[f'run/Sequence Synchronized EELS {number}.npy'] = buffer.getvalue()
+                files[f'run/Sequence Synchronized HAADF {number}.dm4'] = haadf.read_bytes()
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, IMPORT_QUEUE=None):
+                with patch('numpy.load', side_effect=AssertionError('directory staging must not decode')):
+                    result = multipart('/api/imports/upload-directory', files, {'combination': 'paired'})
+                groups = result['queue']['groups']
+                self.assertEqual(result['queue']['total'], 2)
+                self.assertEqual(result['queue']['ready_count'], 2)
+                self.assertFalse(result['queue']['execution_supported'])
+                self.assertFalse(isolated.nodes); self.assertFalse(isolated.datasets)
+                self.assertEqual(self.request('/api/imports/queue')['groups'], groups)
+                self.assertEqual(self.request('/api/bootstrap')['import_queue']['total'], 2)
+                first = groups[0]
+                selected = {'combination': 'paired', 'group_id': first['group_id']}
+                self.assertTrue(self.request('/api/imports/resolve', selected)['complete'])
+                applied = self.request('/api/imports/apply', selected)
+                root = applied['node_id']
+                packet = isolated.cached_packets[root]
+                self.assertEqual(packet.coords['E'].unit, 'ch')
+                self.assertTrue(packet.warnings)
+                self.assertEqual(len(isolated.datasets), 1)
+                self.assertEqual(len(applied['state']['nodes']), 1)
+                # Single-role supplements are isolated to the selected cache group.
+                extra = 'manual calibration.json'
+                multipart('/api/upload-files', {extra: b'{"dispersion": 0.01, "energy_unit": "eV"}'}, {'group_id': first['group_id']})
+                selected['files'] = {'eels_json': extra}
+                selection = self.request('/api/imports/resolve', selected)
+                self.assertEqual(selection['files']['eels_json'], extra)
+                self.assertEqual(self.request('/api/imports/queue')['groups'][0]['selection']['files']['eels_json'], extra)
+                # Applying a second ID replaces the current root, not a new root or batch.
+                second = self.request('/api/imports/apply', {'group_id': groups[1]['group_id'], 'node_id': root})
+                self.assertEqual(second['node_id'], root)
+                self.assertEqual(len(second['state']['nodes']), 1)
+                self.assertEqual(self.request('/api/imports/queue')['ready_count'], 2)
+                with self.assertRaises(HTTPError) as error:
+                    multipart('/api/imports/upload-directory', {'../escape.npy': b'bad'}, {'combination': 'paired'})
+                self.assertEqual(error.exception.code, 400); error.exception.close()
+                with self.assertRaises(HTTPError) as error:
+                    self.request('/api/imports/apply', {'group_id': 'forged'})
+                self.assertEqual(error.exception.code, 400); error.exception.close()
+                self.assertFalse((folder / '.workbench-imports.json').exists())
 
     def test_import_assembly_dm4_clear_and_read_only_fit_preview_over_real_http(self):
         from tests.test_import_data import synthetic_dm4
@@ -152,10 +218,10 @@ class WorkflowHTTPTests(unittest.TestCase):
                     {'scale': .5, 'offset': 0, 'units': 'nm'}, {'scale': .5, 'offset': 0, 'units': 'nm'},
                     {'scale': 1, 'offset': -100, 'units': 'meV'}]}).encode()
                 upload({ejson: meta})
-                selection = {'combination': 'paired', 'file_format': 'npy', 'anchor': ejson}
+                selection = {'combination': 'paired', 'anchor': ejson}
                 missing = self.request('/api/imports/resolve', selection)
                 self.assertFalse(missing['complete'])
-                self.assertEqual(set(missing['missing']), {'eels', 'haadf', 'haadf_json'})
+                self.assertEqual(set(missing['missing']), {'eels', 'haadf'})  # JSON is optional by default.
                 energy = np.arange(-100., 101.)
                 cube = np.broadcast_to(np.exp(7 - .0001 * energy ** 2), (2, 3, len(energy))).copy()
                 upload({eels: npy(cube), haadf: npy(np.arange(6.).reshape(2, 3)), hjson: b'{}'})
@@ -191,14 +257,50 @@ class WorkflowHTTPTests(unittest.TestCase):
                 source = Path(temporary) / 'synthetic.dm4'
                 synthetic_dm4(source, np.arange(24.).reshape(3, 8))
                 upload({'arbitrary-name.dm4': source.read_bytes()})
-                dm4 = self.request('/api/imports/apply', {'combination': 'eels', 'file_format': 'dm4',
-                    'anchor': 'arbitrary-name.dm4'})
+                dm4 = self.request('/api/imports/apply', {'combination': 'eels', 'anchor': 'arbitrary-name.dm4'})
                 packet = isolated.cached_packets[dm4['node_id']]
                 self.assertEqual(packet.coords['E'].unit, 'eV')
                 self.assertAlmostEqual(packet.coords['E'].offset, -12.5e-6)
-                self.assertTrue(any(item.eels_path.name == 'arbitrary-name.dm4' for item in read_imports(folder)))
+                self.assertEqual(read_imports(folder), [])
+                self.assertFalse((folder / '.workbench-imports.json').exists())
+                self.assertEqual(isolated.datasets[dm4['state']['active_dataset']['group_key']].eels_path.name, 'arbitrary-name.dm4')
                 boot = self.request('/api/bootstrap')
                 self.assertIn(dm4['state']['active_dataset']['group_key'], [d['group_key'] for d in boot['datasets']])
+
+    def test_mixed_format_imports_without_global_format_over_real_http(self):
+        from tests.test_import_data import synthetic_dm4
+        from workbench.import_data import read_imports
+        for dm4_role in ('eels', 'haadf'):
+            with self.subTest(dm4_role=dm4_role), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                isolated = WorkbenchEngine(folder)
+                names = {role: f'Acquire Synchronized {role.upper()} 994.' + ('dm4' if role == dm4_role else 'npy')
+                         for role in ('eels', 'haadf')}
+                for role, name in names.items():
+                    array = np.ones((2, 3, 32)) if role == 'eels' else np.arange(6.).reshape(2, 3)
+                    if role == dm4_role:
+                        synthetic_dm4(folder / name, array, units=['nm', 'nm'] if role == 'haadf' else None)
+                    else:
+                        np.save(folder / name, array)
+                        (folder / Path(name).with_suffix('.json')).write_text(json.dumps({'dispersion': .01, 'energy_unit': 'eV'}))
+                with patch.multiple(self.module, engine=isolated, DATA_DIR=folder):
+                    selection = {'combination': 'paired', 'anchor': names['haadf']}
+                    resolved = self.request('/api/imports/resolve', selection)
+                    self.assertTrue(resolved['complete'])
+                    self.assertNotIn(dm4_role + '_json', resolved['files'])
+                    applied = self.request('/api/imports/apply', selection)
+                    node = next(n for n in applied['state']['nodes'] if n['node_id'] == applied['node_id'])
+                    formats = {role: 'dm4' if role == dm4_role else 'npy' for role in names}
+                    self.assertEqual(node['dataset']['file_formats'], formats)
+                    self.assertEqual(applied['selection']['file_formats'], formats)
+                    packet = isolated.cached_packets[node['node_id']]
+                    self.assertEqual(packet.data.shape, (2, 3, 32))
+                    np.testing.assert_array_equal(packet.haadf, np.arange(6.).reshape(2, 3))
+                    self.assertEqual(packet.coords['E'].scale, 1e-6 if dm4_role == 'eels' else .01)
+                    self.assertEqual(read_imports(folder), [])
+                    self.assertFalse((folder / '.workbench-imports.json').exists())
+                    self.assertEqual(isolated.datasets[node['dataset']['group_key']].to_summary()['file_formats'], formats)
+                    self.assertTrue((folder / names[dm4_role]).is_file())
 
     def test_pearson_drag_preview_and_committed_curve_agree_over_real_http(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -252,6 +354,7 @@ class WorkflowHTTPTests(unittest.TestCase):
                 Path(str(stem) + ".json").write_text(json.dumps({"spatial_calibrations": [
                     {"offset": offset, "scale": 1., "units": "meV"}]}))
             items = {item.acq_id: item for item in scan_synchronized_directory(folder)}
+            self.engine.register_datasets(items.values())  # Explicit session sources, never a historical disk catalog.
             self.request("/api/recipes/load", {"recipe": {"nodes": [
                 {"node_id": "main", "block_id": "ingest_synchronized", "parent_id": None}]}})
             self.request("/api/select-dataset", {"node_id": "main", "group_key": items["810"].group_key})
@@ -309,9 +412,29 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.engine.set_dataset(original)
             self.engine.load_recipe_dict(recipe)
 
+    def test_bootstrap_has_no_history_catalog_and_api_data_is_not_browser_cached(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source = folder / 'Sequence Synchronized EELS 999.npy'
+            np.save(source, np.ones(32))
+            manifest = folder / '.workbench-imports.json'; manifest.write_text('[]')
+            isolated = WorkbenchEngine(folder)
+            with patch.object(self.module, 'engine', isolated):
+                # A legacy directory query must not re-enable disk discovery or history.
+                with urlopen(self.origin + '/api/bootstrap?directory=' + str(folder), timeout=30) as response:
+                    self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                    boot = json.loads(response.read())
+                self.assertEqual(boot['data_storage'], 'temporary_session')
+                self.assertEqual(boot['datasets'], [])
+                self.assertEqual(boot['state']['nodes'], [])
+                self.assertTrue(source.is_file())
+                self.assertEqual(manifest.read_text(), '[]')
+                self.assertFalse(isolated.datasets)
+
     def test_upload_is_idempotent_and_never_overwrites_different_existing_input(self):
-        path = self.module.DATA_DIR / "Sequence Synchronized EELS 131.json"
-        before = path.read_bytes()
+        source = self.data_dir / "Sequence Synchronized EELS 131.json"
+        path = self.module.DATA_DIR / source.name
+        before = source.read_bytes()
         def upload(content):
             boundary = "eels-test-synthetic-boundary"
             body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{path.name}\"\r\n"
@@ -327,6 +450,9 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertIn("未覆盖", error.exception.read().decode())
         error.exception.close()
         self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertNotEqual(path.parent, source.parent)
+        self.assertFalse((path.parent / '.workbench-imports.json').exists())
 
     def test_independent_source_root_selection_comparison_and_export_provenance(self):
         recipe = self.engine.export_recipe_dict()

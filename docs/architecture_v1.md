@@ -58,6 +58,8 @@ flowchart LR
 Scratch 之所以拼不错，是因为“六边形布尔块”塞不进“圆形数字孔”。同理，所有积木之间只传递统一的 **`DataPacket` 对象**，彻底消灭“维度 0 还是维度 1 是空间轴”的歧义。
 
 ### 1. 入口正则配对与标定降级规则（Ingest Pairing Rule）
+
+当前网站不保存历史导入，不提供“选择已导入数据”。用户选择文件后仅在本次服务会话的系统临时目录处理，不扫描持久数据目录、不写 `.workbench-imports.json`；正常退出清理工作副本与内存，新会话须重新上传。配方/显式导出不携带原始数组；已有原始文件不删除。以下配对规则仅作用于本次上传或用户授权范围。
 根据实际机台统一命名规范，所有原始文件均归属以下三大标准模态（前缀支持 `Acquire` 单次采集或 `Sequence` 序列采集，后缀支持 `.npy`、`.json`、`.dm4`）：
 * **类别 A（同步积分谱像）**：`(Acquire|Sequence) Synchronized EELS <ID>.(npy|json|dm4)`（如 `Sequence Synchronized EELS 131.npy`）-> 轴语义 `[y, x, E]`（或含序列维 `[t, y, x, E]` / 线扫 `[x, E]`）。
 * **类别 B（同步二维相机帧 / 4D 动量谱像）**：`(Acquire|Sequence) Synchronized EELS Image <ID>.(npy|json|dm4)`（如 `Sequence Synchronized EELS Image 137.npy`、`Acquire Synchronized EELS Image 42.npy`）-> 保留探测器非色散维 `q`，轴语义 `[z, q, E]` 或 `[y, x, q, E]`。
@@ -69,7 +71,7 @@ Scratch 之所以拼不错，是因为“六边形布尔块”塞不进“圆形
 ```
 按以下优先级自动组装（单组导入与整文件夹批量扫描通用）：
 1. **同名 `.json` 自动挂载**：读取 `.npy` 时自动绑定同目录同名 `.json`（提取各维 `offset`、`scale`/`dispersion`、`units` 及采集元数据）。
-2. **同前缀 + 同 `<ID>` 自动成组**：自动将同目录同 `<mode>` 与 `<id>` 的 `EELS`（或 `EELS Image`）与 `HAADF` 捆绑为一个实验单元；`.dm4` 直读同理。
+2. **同前缀 + 同 `<ID>` 自动成组**：自动将同目录同 `<mode>` 与 `<id>` 的 `EELS`（或 `EELS Image`）与 `HAADF` 捆绑为一个实验单元；两路各自识别格式，可混用 NPY+JSON 和 DM4。导入页无需预选格式，JSON 也可作为起点查找同名唯一 NPY/DM4；DM4 使用内置标尺、不要求 JSON。导入自动匹配遇到多个数据候选时要求手选，不静默挑选或覆盖手动指定。
 3. **无标尺优雅退化**：若未匹配到同名 `.json` 且用户选择跳过上传，坐标单位自动降级为通道/像素模式（`unit: "ch"` / `"px"`），不阻断下游积木。
 4. **预留零损失峰关联槽位（`lowloss_ref`）**：原生预留可选 `lowloss_ref` 槽位，供后续高能移芯能级谱关联同区低损零峰校准使用。
 

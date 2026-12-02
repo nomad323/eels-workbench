@@ -74,60 +74,75 @@ class VacuumFFT:
 
 def fit_vacuum(e, y, windows, *, template_e, template_y, mode, settings, fft=None):
     """One spectrum, WLS, positive count scale, fixed (not fitted) extra floor."""
-    e, y = np.asarray(e, float), np.asarray(y, float)
-    mask = np.zeros(e.shape, bool)
-    counts = []
-    for lo, hi in windows:
-        part = (e > lo) & (e < hi) & np.isfinite(y)
-        counts.append(int(part.sum()))
-        mask |= part
+    return prepare_vacuum(e, windows, template_e=template_e, template_y=template_y, mode=mode, settings=settings, fft=fft)(y)
+
+
+def prepare_vacuum(e, windows, *, template_e, template_y, mode, settings, fft=None):
+    """Reuse fit windows and measured-template support across independent spectra."""
+    e = np.asarray(e, float)
+    windows = np.asarray(windows, float)
+    parts = (e > windows[:, :1]) & (e < windows[:, 1:])
+    union = parts.any(axis=0)
+    raw_e = template_e[np.isfinite(template_y)]
+    shift_limit = float(settings["max_model_shift_mev"])
+    envelope = (raw_e.min(), raw_e.max())
+    common = (e >= envelope[0] + shift_limit) & (e <= envelope[1] - shift_limit)
+    if mode == "direct":
+        common &= np.isfinite(strict_interp(template_e, template_y, e - shift_limit)) & np.isfinite(strict_interp(template_e, template_y, e + shift_limit))
+    elif mode == "voigt" and fft is None:
+        fft = VacuumFFT(template_e, template_y, settings["padding_factor"])
+
+    def fit(y):
+        return _fit_vacuum(e, np.asarray(y, float), parts, union, common, envelope,
+                           template_e, template_y, mode, settings, shift_limit, fft)
+    return fit
+
+
+def _fit_vacuum(e, y, parts, union, common, envelope, template_e, template_y, mode, settings, shift_limit, fft):
+    finite = np.isfinite(y)
+    mask = union & finite
+    counts = np.count_nonzero(parts & finite, axis=1).tolist()
     npars = 4 if mode == "voigt" else 2
     diag = dict(success=False, background=None, parameters=None, boundary=False,
                 mse=np.nan, r2=np.nan, fit_channels=0, fit_mask=mask, window_channels=counts, reason="", warnings=[])
     if min(counts) < settings["min_window_channels"] or mask.sum() < npars + settings["extra_fit_channels"]:
         return {**diag, "reason": "insufficient fit-window support"}
-    finite_template = np.isfinite(template_y)
-    raw_e = template_e[finite_template]
     # Never fit outside any query's measured template envelope, including bounded shifts.
-    shift_limit = float(settings["max_model_shift_mev"])
-    mask &= (e >= raw_e.min() + shift_limit) & (e <= raw_e.max() - shift_limit)
-    if mode == "direct":
-        mask &= np.isfinite(strict_interp(template_e, template_y, e - shift_limit)) & np.isfinite(strict_interp(template_e, template_y, e + shift_limit))
+    mask &= common
     if mask.sum() < npars + settings["extra_fit_channels"]:
         return {**diag, "reason": "insufficient common measured template support", "fit_mask": mask}
     floor = settings["fixed_baseline"]
-    observed_for_weight = np.abs(y[mask]) if mode == "direct" else y[mask]
+    xx, yy = e[mask], y[mask]
+    observed_for_weight = np.abs(yy) if mode == "direct" else yy
     sigma = np.sqrt(np.maximum(observed_for_weight, settings["noise_floor_counts"]))
-    unit = max(float(np.nanmax(abs(y[mask] - floor))), settings["noise_floor_counts"])
+    unit = max(float(np.nanmax(abs(yy - floor))), settings["noise_floor_counts"])
     if mode == "voigt":
-        if fft is None:
-            fft = VacuumFFT(template_e, template_y, settings["padding_factor"])
         low = [0., -shift_limit, 0., 0.]
         high = [settings["amplitude_upper_normalized"], shift_limit, settings["max_sigma_mev"] ** 2, settings["max_gamma_mev"]]
-        model = lambda p: p[0] * unit * fft.evaluate(e, p[1], p[2], p[3]) + floor
+        model = lambda p, energy: p[0] * unit * fft.evaluate(energy, p[1], p[2], p[3]) + floor
         initial = [1., 0., min(settings["initial_sigma_mev"], settings["max_sigma_mev"]) ** 2,
                    min(settings["initial_gamma_mev"], settings["max_gamma_mev"])]
     elif mode == "direct":
         low = [0., -shift_limit]
         high = [settings["amplitude_upper_normalized"], shift_limit]
-        model = lambda p: p[0] * unit * strict_interp(template_e, template_y, e - p[1]) + floor
+        model = lambda p, energy: p[0] * unit * strict_interp(template_e, template_y, energy - p[1]) + floor
         initial = [1., 0.]
     else:
         raise ValueError("未知真空拟合模式")
-    base = (model(np.asarray(initial)) - floor)[mask]
+    base = model(np.asarray(initial), xx) - floor
     den = np.sum((base / sigma) ** 2)
     if not np.isfinite(den) or den <= 0:
         return {**diag, "reason": "zero/nonfinite vacuum model support"}
-    initial[0] = float(np.clip(np.sum(base * (y[mask] - floor) / sigma ** 2) / den, 0., high[0]))
+    initial[0] = float(np.clip(np.sum(base * (yy - floor) / sigma ** 2) / den, 0., high[0]))
     try:
-        fit = least_squares(lambda p: (model(p)[mask] - y[mask]) / sigma, initial, bounds=(low, high),
+        fit = least_squares(lambda p: (model(p, xx) - yy) / sigma, initial, bounds=(low, high),
                             max_nfev=settings["max_nfev"], x_scale="jac")
     except (ValueError, FloatingPointError) as exc:
         return {**diag, "reason": f"{type(exc).__name__}: {exc}"}
     if not fit.success or not np.isfinite(fit.x).all() or fit.x[0] <= 0:
         return {**diag, "reason": "solver did not converge to a positive finite vacuum scale"}
-    background = model(fit.x)
-    support = np.isfinite(y) & np.isfinite(background) & (e - fit.x[1] >= raw_e.min()) & (e - fit.x[1] <= raw_e.max())
+    background = model(fit.x, e)
+    support = finite & np.isfinite(background) & (e - fit.x[1] >= envelope[0]) & (e - fit.x[1] <= envelope[1])
     background[~support] = np.nan
     use = mask & support
     if use.sum() < npars + settings["extra_fit_channels"]:
@@ -145,4 +160,4 @@ def fit_vacuum(e, y, windows, *, template_e, template_y, mode, settings, fft=Non
         boundary[2:] = (np.asarray(high)[2:] - fit.x[2:]) < settings["boundary_fraction"] * np.asarray(high)[2:]
     return {**diag, "success": True, "background": background, "parameters": parameters,
             "boundary": bool(boundary.any()), "mse": score, "r2": float(1 - score * use.sum() / total) if total > 0 else np.nan,
-            "fit_channels": int(use.sum()), "fit_mask": use, "window_channels": [int(((e > lo) & (e < hi) & use).sum()) for lo, hi in windows]}
+            "fit_channels": int(use.sum()), "fit_mask": use, "window_channels": np.count_nonzero(parts & use, axis=1).tolist()}
