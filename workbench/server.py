@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -25,6 +27,7 @@ from .exporter import (
     build_interactive_html_report,
 )
 from .kernels.npy_io import scan_synchronized_directory
+from .import_data import available_files, item_from_selection, read_imports, remember_import, resolve_import
 from .workflow_export import build_workflow_exports
 from .pi_bridge import (
     compose_workflow_for_goal,
@@ -43,13 +46,10 @@ load_persisted_custom_blocks(ROOT_DIR)
 ensure_demo_datasets(DATA_DIR)
 
 engine = WorkbenchEngine(ROOT_DIR)
-_initial_items = scan_synchronized_directory(DATA_DIR)
+_initial_items = scan_synchronized_directory(DATA_DIR) + read_imports(DATA_DIR)
 engine.register_datasets(_initial_items)
-if _initial_items:
-    engine.set_dataset(_initial_items[0])
-    # Save default seed as a built-in example recipe too
-    if not engine.list_recipes():
-        engine.save_recipe("默认双分支对比线 (对齐+全谱+自动分区)", "导入 -> HAADF逐行对齐 -> 分支1整体EELS积分 + 分支2自动分区 -> 跨分支叠谱对比")
+# Startup only catalogs names. Never load the first experimental acquisition or
+# manufacture a demo workflow before the owner explicitly selects/imports data.
 
 
 app = FastAPI(title="STEM-EELS Scratch Workbench", version="0.1.0")
@@ -69,6 +69,23 @@ class AddRootReq(BaseModel):
     group_key: str | None = None
     directory: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ImportSelectionReq(BaseModel):
+    combination: str = "paired"
+    file_format: str = "npy"
+    anchor: str = ""
+    anchor_role: str = ""
+    files: dict[str, str] = Field(default_factory=dict)
+    allow_uncalibrated: bool = False
+    node_id: str | None = None
+    new_root: bool = False
+    dm4_dataset: int = Field(default=0, ge=0, strict=True)
+    haadf_dm4_dataset: int = Field(default=0, ge=0, strict=True)
+
+
+class ClearWorkflowReq(BaseModel):
+    confirm: bool = False
 
 
 class AddEndpointReq(BaseModel):
@@ -131,6 +148,14 @@ class AgentComposeReq(BaseModel):
 
 # --- Routes ---
 
+def dataset_catalog(directory=None):
+    items = {item.group_key: item for item in scan_synchronized_directory(directory or DATA_DIR)}
+    if directory is None:
+        items.update({item.group_key: item for item in read_imports(DATA_DIR)})
+        items.update(engine.datasets)
+    return list(items.values())
+
+
 @app.get("/", response_class=HTMLResponse)
 def index_page() -> str:
     return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
@@ -139,7 +164,7 @@ def index_page() -> str:
 @app.get("/api/bootstrap")
 def api_bootstrap(directory: str | None = None) -> dict[str, Any]:
     target_dir = Path(directory) if directory else DATA_DIR
-    datasets = scan_synchronized_directory(target_dir)
+    datasets = dataset_catalog(directory)
     return {
         "data_dir": str(target_dir),
         "datasets": [d.to_summary() for d in datasets],
@@ -153,7 +178,7 @@ def api_bootstrap(directory: str | None = None) -> dict[str, Any]:
 @app.post("/api/select-dataset")
 def api_select_dataset(req: DatasetSelectReq) -> dict[str, Any]:
     target_dir = Path(req.directory) if req.directory else DATA_DIR
-    datasets = scan_synchronized_directory(target_dir)
+    datasets = dataset_catalog(req.directory)
     match = next((d for d in datasets if d.group_key == req.group_key), None)
     if match is None:
         raise HTTPException(status_code=404, detail=f"未找到数据集: {req.group_key}")
@@ -167,26 +192,91 @@ def api_select_dataset(req: DatasetSelectReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _same_file_bytes(first, second):
+    with Path(first).open("rb") as left, Path(second).open("rb") as right:
+        while True:
+            a, b = left.read(1024 * 1024), right.read(1024 * 1024)
+            if a != b:
+                return False
+            if not a:
+                return True
+
+
 @app.post("/api/upload-files")
-async def api_upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+async def api_upload_files(files: list[UploadFile] = File(...), stage: bool = Form(True)) -> dict[str, Any]:
     saved = []
     for f in files:
         fname = Path(f.filename or "").name
         if not fname or Path(fname).suffix.lower() not in (".npy", ".json", ".dm4"):
             continue
         dest = DATA_DIR / fname
-        content = await f.read()
-        if dest.exists():
-            if dest.read_bytes() != content:
-                raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {fname}；本批此前已导入: {saved}")
-        else:
-            dest.write_bytes(content)
+        if dest.is_symlink():
+            raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {fname}")
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=DATA_DIR, prefix=".upload-", suffix=".tmp", delete=False) as stream:
+                temp_path = Path(stream.name)
+                while chunk := await f.read(1024 * 1024):
+                    stream.write(chunk)
+            try:
+                # Atomic publish without replacement, including concurrent uploads.
+                os.link(temp_path, dest)
+            except FileExistsError:
+                if dest.is_symlink() or not dest.is_file() or not _same_file_bytes(temp_path, dest):
+                    raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {fname}；本批此前已导入: {saved}")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"上传失败: {fname}: {exc}；本批已暂存: {saved}") from exc
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         saved.append(fname)
     datasets = scan_synchronized_directory(DATA_DIR)
     engine.register_datasets(datasets)
-    if datasets and engine.active_dataset is None:
-        engine.set_dataset(datasets[0])
-    return {"saved": saved, "datasets": [d.to_summary() for d in datasets], "state": engine.serialize_state()}
+    # The legacy stage argument remains accepted, but uploading never implicitly
+    # reads an acquisition or manufactures a processing tree.
+    return {"saved": saved, "staged": True, "available": available_files(DATA_DIR),
+            "datasets": [d.to_summary() for d in dataset_catalog()], "state": engine.serialize_state()}
+
+
+@app.post("/api/imports/resolve")
+def api_resolve_import(req: ImportSelectionReq) -> dict[str, Any]:
+    try:
+        return resolve_import(DATA_DIR, **req.model_dump(exclude={"node_id", "new_root", "dm4_dataset", "haadf_dm4_dataset"}))
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/imports/apply")
+def api_apply_import(req: ImportSelectionReq) -> dict[str, Any]:
+    try:
+        selection = resolve_import(DATA_DIR, **req.model_dump(exclude={"node_id", "new_root", "dm4_dataset", "haadf_dm4_dataset"}))
+        item = item_from_selection(DATA_DIR, selection)
+        indices = {"dm4_dataset": req.dm4_dataset, "haadf_dm4_dataset": req.haadf_dm4_dataset}
+        with engine._transaction():
+            engine.register_datasets([item])
+            if req.new_root or not engine.nodes:
+                node = engine.add_root_block("ingest_synchronized", item, indices)
+            else:
+                node_id = req.node_id or next((n.node_id for n in engine.nodes.values()
+                                              if BLOCK_REGISTRY[n.block_id].is_root), None)
+                if not node_id:
+                    raise ValueError("请选择导入起点，或选择新建起点")
+                engine.nodes[node_id].params.update(indices)
+                engine.set_root_dataset(node_id, item)
+                node = engine.nodes[node_id]
+            remember_import(DATA_DIR, item)
+        return {"state": engine.serialize_state(), "node_id": node.node_id, "selection": selection,
+                "datasets": [d.to_summary() for d in dataset_catalog()]}
+    except (ValueError, KeyError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/workflow/clear")
+def api_clear_workflow(req: ClearWorkflowReq) -> dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="清空积木树需要明确确认")
+    engine.clear_workflow()
+    return {"state": engine.serialize_state()}
 
 
 @app.get("/api/root-catalog")
@@ -197,7 +287,7 @@ def api_root_catalog() -> dict[str, Any]:
 @app.post("/api/roots")
 def api_add_root(req: AddRootReq) -> dict[str, Any]:
     try:
-        items = scan_synchronized_directory(Path(req.directory) if req.directory else DATA_DIR)
+        items = dataset_catalog(req.directory)
         item = next((d for d in items if d.group_key == req.group_key), None) if req.group_key else engine.active_dataset
         if item is None:
             raise ValueError("请先上传或选择待导入的数据集")
@@ -258,6 +348,20 @@ def api_update_params(node_id: str, req: UpdateParamsReq) -> dict[str, Any]:
         update_info = engine.update_node_params(node_id, req.params)
         return {"update": update_info, "state": engine.serialize_state()}
     except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/nodes/{node_id}/spectrum")
+def api_spectrum_preview(node_id: str, indices: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if "indices" in indices or "primary_windows" in indices:
+            if set(indices) - {"indices", "primary_windows"}:
+                raise ValueError("临时预览仅接受位置和主拟合区间")
+            return engine.spectrum_preview(node_id, indices.get("indices", {}), indices.get("primary_windows"))
+        return engine.spectrum_preview(node_id, indices)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="节点或上游数据不存在") from exc
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

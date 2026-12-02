@@ -12,7 +12,7 @@
     return String(value).split(/[,，;；\n]+/).filter(Boolean).map(item => { const m = item.match(re); return m ? [Number(m[1]), Number(m[2])] : [null, null]; });
   }
   const format = windows => (windows || []).map(([lo, hi]) => `${lo}–${hi}`).join(', ');
-  function intervals({ value, label, id, onCommit }) {
+  function intervals({ value, label, id, onCommit, step = 1 }) {
     const box = text('div', 'interval-control'); box.id = id;
     box.setAttribute('role', 'group'); box.setAttribute('aria-label', label);
     const rows = text('div', 'interval-rows'); box.appendChild(rows);
@@ -37,13 +37,28 @@
         input.placeholder = side ? '终点' : '起点'; input.value = pair[side] == null ? '' : String(pair[side]);
         input.setAttribute('aria-label', `${label} 第${rows.childElementCount + 1}段${side ? '终点' : '起点'}`);
         input.addEventListener('blur', submit);
-        input.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } });
+        let armed = false;
+        input.addEventListener('keydown', event => {
+          if (event.key === 'Enter') { event.preventDefault(); armed = true; submit(); }
+          if (armed && ['ArrowUp', 'ArrowDown'].includes(event.key) && input.value !== '') {
+            event.preventDefault();
+            input.value = String(Number((Number(input.value) + (event.key === 'ArrowUp' ? 1 : -1) * (step || 1)).toPrecision(12)));
+            submit();
+          }
+        });
         item.appendChild(input); if (!side) item.appendChild(text('span', '', '–'));
       }
       const remove = text('button', 'btn interval-remove', '×'); remove.type = 'button'; remove.setAttribute('aria-label', `删除${label}区间`);
       remove.onclick = () => { item.remove(); submit(); };
       item.appendChild(remove); rows.appendChild(item);
     }
+    box.setValues = values => {
+      const parsed = parse(values), current = [...rows.querySelectorAll('.interval-pair')];
+      if (box.contains(document.activeElement)) return; // preserve typed drafts, focus and key-repeat
+      if (current.length !== parsed.length) { rows.replaceChildren(); parsed.forEach(add); }
+      else current.forEach((row, i) => row.querySelectorAll('input').forEach((input, side) => { input.value = parsed[i][side]; }));
+      committed = JSON.stringify(parsed);
+    };
     const initial = parse(value); initial.forEach(add);
     const addButton = text('button', 'btn interval-add', '＋ 区间'); addButton.type = 'button';
     addButton.onclick = () => { add(); rows.lastChild.querySelector('input').focus(); };

@@ -1,0 +1,180 @@
+"""Trusted-file import assembly and NPY/DM4 loading, independent of UI naming.
+
+Automatic matching only considers files already uploaded into the data directory.
+No browser-supplied arbitrary filesystem paths are opened. Original files are
+never overwritten or converted in place.
+"""
+from dataclasses import asdict
+import json
+from pathlib import Path
+import re
+import uuid
+
+import numpy as np
+
+from .kernels.npy_io import PairedAcquisitionItem, SYNC_FILE_RE, load_npy_safe
+
+COMBINATIONS = {'eels': ('eels',), 'haadf': ('haadf',), 'paired': ('eels', 'haadf')}
+MANIFEST = '.workbench-imports.json'
+
+
+def load_signal(path, modality, dataset_index=0):
+    path = Path(path)
+    if path.suffix.lower() == '.npy':
+        data = load_npy_safe(path, mmap=True)
+        if data.dtype.kind not in 'biuf':
+            raise ValueError('EELS/HAADF 导入需要实数数组，不能静默丢弃复数虚部')
+        return data, None
+    if path.suffix.lower() != '.dm4':
+        raise ValueError('仅支持 NPY 或 DM4 数据')
+    if isinstance(dataset_index, bool) or not isinstance(dataset_index, int) or dataset_index < 0:
+        raise ValueError('DM4 数据集索引须为非负整数')
+    try:
+        from ncempy.io.dm import fileDM
+    except ImportError as exc:
+        raise ValueError('DM4 解码器未安装：请在当前项目环境安装 requirements.txt 中的 ncempy') from exc
+    try:
+        with fileDM(str(path), verbose=False) as reader:
+            result = reader.getDataset(dataset_index)
+        data = np.asarray(result['data'])
+        sizes, units, origins = result['pixelSize'], result['pixelUnit'], result['pixelOrigin']
+        if data.dtype.kind not in 'biuf' or data.ndim < 1 or len(sizes) != data.ndim or len(origins) != data.ndim:
+            raise ValueError('DM4 数据或维度标尺不受支持')
+        # Same coordinate convention as ncempy.dmReader, without its four-decimal rounding.
+        calibrations = [dict(scale=float(sizes[i]), offset=-float(origins[i]) * float(sizes[i]),
+                             units=str(units[i]).strip()) for i in range(data.ndim)]
+        permutation = list(range(data.ndim))
+        if modality.upper() != 'HAADF':
+            energy = [i for i, c in enumerate(calibrations) if c['units'] in ('eV', 'meV')]
+            if len(energy) > 1:
+                raise ValueError('DM4 存在多个能量轴，请明确选择数据集')
+            if not energy and calibrations[-1]['units'] in ('nm', 'pm', 'Å', 'um', 'µm', 'mm', 'm', 's', 'ms', 'frame'):
+                raise ValueError('所选 DM4 未找到能量轴，请检查 EELS/HAADF 组合或 DM4 数据集索引')
+            if energy and energy[0] != data.ndim - 1:
+                permutation.remove(energy[0]); permutation.append(energy[0])
+                data = data.transpose(permutation)
+                calibrations = [calibrations[i] for i in permutation]
+        return data.astype(np.float64, copy=True), dict(dimensional_calibrations=calibrations,
+                    calibration_source='DM4 embedded coordinates: (index-pixelOrigin)*pixelSize (ncempy.fileDM)' , dm4_axis_permutation=permutation)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError, AssertionError, UnicodeError, OverflowError) as exc:
+        raise ValueError(f'DM4 解码失败（未按 NPY 读取）：{exc}') from exc
+
+
+def _name(value):
+    if not isinstance(value, str) or not value or '/' in value or '\\' in value or value in ('.', '..'):
+        raise ValueError('只能选择已上传文件的文件名，不能提交任意路径')
+    return value
+
+
+def available_files(directory):
+    return sorted(p.name for p in Path(directory).iterdir()
+                  if p.is_file() and not p.is_symlink() and p.suffix.lower() in ('.npy', '.json', '.dm4'))
+
+
+def resolve_import(directory, *, combination, file_format, anchor='', anchor_role='', files=None, allow_uncalibrated=False):
+    if combination not in COMBINATIONS or file_format not in ('npy', 'dm4'):
+        raise ValueError('请选择 单 EELS / 单 HAADF / EELS+HAADF，以及 NPY / DM4')
+    available = available_files(directory)
+    lookup = {}
+    for name in available:
+        lookup.setdefault(name.casefold(), []).append(name)
+    roles = [r for base in COMBINATIONS[combination] for r in ([base, base + '_json'] if file_format == 'npy' else [base])]
+    chosen = {}
+    for role, value in (files or {}).items():
+        if role not in roles:
+            raise ValueError('文件角色不符合当前组合/格式')
+        if not value:
+            continue
+        name = _name(value)
+        expected = '.json' if role.endswith('_json') else '.' + file_format
+        if name not in available or Path(name).suffix.lower() != expected:
+            raise ValueError(f'{role} 文件不存在或格式不符：{name}')
+        chosen[role] = name
+    def match(role, name):
+        candidates = lookup.get(name.casefold(), [])
+        if role not in chosen and len(candidates) == 1:
+            chosen[role] = candidates[0]
+    if anchor:
+        anchor = _name(anchor)
+        if anchor not in available:
+            raise ValueError('起始文件尚未上传')
+        sync = SYNC_FILE_RE.match(anchor)
+        base = anchor_role.removesuffix('_json') if anchor_role else (
+            'haadf' if combination == 'haadf' or sync and sync['kind'].upper() == 'HAADF' else 'eels')
+        role = base + ('_json' if Path(anchor).suffix.lower() == '.json' else '')
+        if role not in roles:
+            raise ValueError('起始文件与所选组合或格式不符')
+        match(role, anchor)
+        if sync and combination == 'paired':
+            other = 'eels' if base == 'haadf' else 'haadf'
+            kinds = ['EELS', 'EELS Image'] if other == 'eels' else ['HAADF']
+            candidates = []
+            for name in available:
+                parsed = SYNC_FILE_RE.match(name)
+                if parsed and (parsed['prefix'] or '').casefold() == (sync['prefix'] or '').casefold() and parsed['mode'].casefold() == sync['mode'].casefold() and parsed['acq_id'] == sync['acq_id'] and re.sub(r'\s+', ' ', parsed['kind']).upper() in [k.upper() for k in kinds] and parsed['ext'].lower() == file_format:
+                    candidates.append(name)
+            if len(candidates) == 1:
+                match(other, candidates[0])
+    # Exactly one same-stem pass; explicit manual assignments are never replaced.
+    for base in COMBINATIONS[combination]:
+        if base in chosen:
+            if file_format == 'npy':
+                match(base + '_json', str(Path(chosen[base]).with_suffix('.json')))
+        elif base + '_json' in chosen:
+            match(base, str(Path(chosen[base + '_json']).with_suffix('.' + file_format)))
+    missing = [r for r in roles if r not in chosen and not (allow_uncalibrated and r.endswith('_json'))]
+    return dict(files={r: chosen.get(r, '') for r in roles}, missing=missing, complete=not missing,
+                available=available, combination=combination, file_format=file_format, match_attempted=True,
+                warnings=['未提供 JSON 的 NPY 仅按 ch/px 标尺导入，不作为物理能量标尺']
+                         if allow_uncalibrated and any(r.endswith('_json') and r not in chosen for r in roles) else [])
+
+
+def item_from_selection(directory, selection):
+    if not selection['complete']:
+        raise ValueError('请补传或手动选择缺失文件：' + ', '.join(selection['missing']))
+    folder = Path(directory)
+    files = selection['files']
+    primary = 'haadf' if selection['combination'] == 'haadf' else 'eels'
+    path = folder / files[primary]
+    match = SYNC_FILE_RE.match(path.name)
+    modality = 'HAADF' if primary == 'haadf' else ('EELS Image' if match and re.sub(r'\s+', ' ', match['kind']).upper() == 'EELS IMAGE' else 'EELS')
+    identity = json.dumps([str(folder.resolve()), selection['combination'], selection['file_format'], files], sort_keys=True)
+    return PairedAcquisitionItem(group_key='import_' + uuid.uuid5(uuid.NAMESPACE_URL, identity).hex,
+        acq_mode=match['mode'].capitalize() if match else 'Import', acq_id=match['acq_id'] if match else path.stem,
+        modality=modality, eels_path=path,
+        eels_json=folder / files[primary + '_json'] if files.get(primary + '_json') else None,
+        haadf_path=folder / files['haadf'] if files.get('haadf') else None,
+        haadf_json=folder / files['haadf_json'] if files.get('haadf_json') else None)
+
+
+def read_imports(directory):
+    path = Path(directory) / MANIFEST
+    if not path.exists():
+        return []
+    result = []
+    for entry in json.loads(path.read_text(encoding='utf-8')):
+        kwargs = dict(entry)
+        for key in ('eels_path', 'eels_json', 'haadf_path', 'haadf_json'):
+            kwargs[key] = Path(directory) / _name(kwargs[key]) if kwargs.get(key) else None
+        kwargs['extra_files'] = []
+        result.append(PairedAcquisitionItem(**kwargs))
+    return result
+
+
+def remember_import(directory, item):
+    path = Path(directory) / MANIFEST
+    entries = {i.group_key: i for i in read_imports(directory)}
+    entries[item.group_key] = item
+    payload = []
+    for value in entries.values():
+        entry = asdict(value)
+        for key in ('eels_path', 'eels_json', 'haadf_path', 'haadf_json'):
+            entry[key] = Path(entry[key]).name if entry[key] else None
+        entry['extra_files'] = []
+        payload.append(entry)
+    temp = path.with_suffix('.tmp')
+    try:
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)

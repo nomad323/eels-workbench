@@ -8,10 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 import uuid
+import numpy as np
 from threading import RLock
 
 from .block_spec import BLOCK_REGISTRY, BlockResult
-from .kernels.npy_io import PairedAcquisitionItem, to_jsonable
+from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
 
 
@@ -72,7 +73,9 @@ class WorkbenchEngine:
 
     def _dependencies(self, node):
         if node.block_id == "export_sink":
-            return [nid for nid in self.node_order if self.nodes[nid].block_id != "export_sink"]
+            producers = [nid for nid in self.node_order if self.nodes[nid].block_id != "export_sink"]
+            upstream = {dep for nid in producers for dep in self._dependencies(self.nodes[nid])}
+            return [nid for nid in producers if nid not in upstream]
         refs = node.params.get("ref_node_ids", [])
         if not isinstance(refs, list):
             raise ValueError("对比输入必须是节点列表")
@@ -90,6 +93,11 @@ class WorkbenchEngine:
         self.cached_results.clear()
         self.dirty_nodes.clear()
         self._claim_checks.clear()
+
+    def clear_workflow(self):
+        """Explicit UI clear: remove graph/caches, never source files or saved recipes."""
+        with self._transaction():
+            self._clear()
 
     def set_dataset(self, item: PairedAcquisitionItem):
         with self._transaction():
@@ -133,7 +141,7 @@ class WorkbenchEngine:
             self.register_datasets([item])
             params = dict(override_params or {})
             params["dataset_key"] = item.group_key if self.nodes else ""
-            if self.active_dataset is None:
+            if self.active_dataset is None or not self.nodes:
                 self.active_dataset = item
             node = self._create_node(block_id, None, params)
             self.execute_dirty()
@@ -163,9 +171,11 @@ class WorkbenchEngine:
                 for nid, source in self.nodes.items():
                     if BLOCK_REGISTRY[source.block_id].is_root and not source.params.get("dataset_key"):
                         self.dirty_nodes |= {nid} | self._descendants_of(nid)
-                self.execute_dirty()
+                self.execute_dirty(soft_incompatible=True)
             else:
-                self.update_node_params(node_id, {"dataset_key": item.group_key})
+                node.params["dataset_key"] = item.group_key
+                self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
+                self.execute_dirty(soft_incompatible=True)
 
     def _protected_root(self, node_id):
         return next((nid for nid in self.node_order if self.nodes[nid].parent_id is None), None) == node_id
@@ -194,10 +204,10 @@ class WorkbenchEngine:
         params = BLOCK_REGISTRY[block_id].default_params()
         if override_params:
             params.update(deepcopy(override_params))
-            if block_id in ("pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum") and "window_mode" not in override_params:
+            if block_id in ("powerlaw_background", "pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum") and "window_mode" not in override_params:
                 if "primary_windows" in override_params or "alternate_windows" in override_params:
                     params["window_mode"] = "manual"
-                elif block_id == "pearson_background" and any("win_" in k for k in override_params):
+                elif block_id in ("pearson_background", "powerlaw_background") and any("win_" in k or k == "use_advisor_hint" for k in override_params):
                     params["window_mode"] = "legacy"
             if block_id == "zlp_energy_align" and "alignment_mode" not in override_params and not override_params.get("ref_node_id"):
                 params["alignment_mode"] = "local"  # old authored search parameters remain authoritative
@@ -297,10 +307,12 @@ class WorkbenchEngine:
         if node_id not in self.nodes:
             return
         node = self.nodes[node_id]
-        if self._protected_root(node_id) or (node.block_id == "partition_area" and not self._extra_area(node)):
-            raise ValueError("主导入和当前有效 area 不可删除；额外起点可连同依赖确认删除")
+        if node.block_id == "partition_area" and not self._extra_area(node):
+            raise ValueError("当前有效 area 不可单独删除，请删除其分区父块或整个分支")
         # A global endpoint survives deletion of any producer. Its settings/figure refs stay authored.
         removed = {nid for nid in self._descendants_of(node_id) if self.nodes[nid].block_id != "export_sink"} | {node_id}
+        if not any(nid not in removed and n.block_id != "export_sink" for nid, n in self.nodes.items()):
+            removed.update(self.nodes)  # confirmed final-source deletion also removes orphan terminals
         for nid in removed:
             self.nodes.pop(nid, None)
             self.cached_packets.pop(nid, None)
@@ -309,6 +321,8 @@ class WorkbenchEngine:
             self.dirty_nodes.discard(nid)
         self.node_order = [nid for nid in self.node_order if nid not in removed]
         anchor = next((nid for nid in self.node_order if BLOCK_REGISTRY[self.nodes[nid].block_id].is_root), None)
+        if anchor is not None:
+            self.active_dataset = self._dataset_for(self.nodes[anchor], self.active_dataset)
         for terminal in self.nodes.values():
             if terminal.block_id == "export_sink" and terminal.parent_id not in self.nodes:
                 terminal.parent_id = anchor
@@ -332,12 +346,77 @@ class WorkbenchEngine:
             pkt = self.cached_packets.get(node_id)
             if not changed and node_id in self.cached_results and node_id not in self.dirty_nodes:
                 return {"mode": "cached_noop", "recomputed_nodes": []}
-            if not heavy and pkt is not None and not pkt.meta.get("unavailable"):
+            if not heavy and pkt is not None:
+                if pkt.meta.get("unavailable"):
+                    # View-only changes cannot repair scientific unavailability.
+                    # Keep the paused result; never propagate a display toggle downstream.
+                    return {"mode": "light_unavailable", "recomputed_nodes": []}
                 figures, metrics, status, reason = BLOCK_REGISTRY[node.block_id].render_fn(pkt, node.params, self._build_context(node=node))
                 self.cached_results[node_id] = BlockResult(pkt, figures, metrics, status, reason)
                 return {"mode": "light_fast", "recomputed_nodes": [node_id]}
             self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
             return {"mode": "heavy_subtree", "recomputed_nodes": self.execute_dirty()}
+
+    def spectrum_preview(self, node_id, indices=None, primary_windows=None):
+        from .spectrum_preview import local_curve, select_indices, spectrum_preview, supports_preview
+        with self._lock:
+            node = self.nodes[node_id]
+            definition = BLOCK_REGISTRY[node.block_id]
+            if not supports_preview(definition):
+                raise ValueError("此积木不支持局部谱预览")
+            packet = self.cached_packets[node_id]
+            raw = self.cached_packets[node.parent_id] if node.parent_id else packet
+            selected = select_indices(packet, indices or {})
+            params = deepcopy(node.params)
+            base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id), params=params,
+                                    momentum_map=definition.block_id == "ingest_synchronized")
+            pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
+            scope_note = "；Pearson 使用上游均谱拟合形状，再按当前位置缩放（与正式计算一致）" if pooled_pearson else ""
+            base["fit_scope"] = "local_qe_map" if "eq_map" in base else "pooled_shape_local_scale" if pooled_pearson else "local_trace"
+            base["note"] += scope_note
+            # Only a successfully computed current packet owns this pooled input.
+            # A paused packet may merely inherit another upstream fit's metadata.
+            pooled = packet.meta.get("pearson_raw_1d") if pooled_pearson and not packet.meta.get("unavailable") else None
+            if primary_windows is None:
+                return base
+            if not node.parent_id or not any(p.name == "primary_windows" for p in definition.params):
+                raise ValueError("此积木不支持临时拟合窗")
+            if not isinstance(primary_windows, list):
+                raise ValueError("临时拟合区间须为起点/终点列表")
+            trace = raw.copy_with(data=local_curve(raw, raw.data, selected), axes=["E"],
+                                  haadf=None, masks={}, series={}, background=None,
+                                  meta={key: raw.meta[key] for key in ("source_role",) if key in raw.meta})
+            ctx = {"paired_item": self._dataset_for(node, self.active_dataset),
+                   "node_packets": dict(self.cached_packets), "input_ids": self._dependencies(node)}
+            # Reuse the already reviewed/prepared vacuum template, not a new
+            # full-cube alignment/aggregation on every pointer event.
+            if node.block_id == "zlp_vacuum":
+                template = packet.meta.get("toolbox_zlp", {}).get("template", {})
+                if "energy_mev" in template and "shape" in template:
+                    e = np.asarray(template["energy_mev"])
+                    ctx["vacuum_packet"] = DataPacket(sample_id=template.get("sample_id", "vacuum-preview"), axes=["E"],
+                        data=np.asarray(template["shape"]), coords={"E": AxisCoord(float(e[1]-e[0]), float(e[0]), "meV")},
+                        meta={"zlp_axis_rezeroed": True})
+                    params.update(ref_node_id="", template_align=False)
+        # Fit only the necessary 1D inputs outside the graph lock. Pooled Pearson
+        # must use the same pooled shape/local scale as its formal full-packet fit.
+        # No official params, caches, science arrays or descendants are changed.
+        params.update(primary_windows=primary_windows or "", window_mode="manual")
+        try:
+            if pooled_pearson:
+                from .blocks.spectral_blocks import _preview_pearson_bg
+                output = _preview_pearson_bg(raw, trace, params, pooled=pooled)
+            else:
+                output = definition.compute_fn(trace, params, ctx)
+            preview = spectrum_preview(output, trace, {}, params=params)
+            for key in ("curves", "display", "extrapolated"):
+                base[key] = preview[key]
+            base["note"] = preview["note"] + scope_note + "；局部临时预拟合，尚未更新科学节点和下游"
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            base["curves"] = {"原始谱": base["curves"]["原始谱"]}
+            base["note"] = "局部临时预拟合失败（正式节点未变）：" + str(exc)
+        base["preview_only"] = True
+        return base
 
     def toggle_figure_check(self, node_id, slot_id, checked, slide_page=1):
         with self._lock:
@@ -374,7 +453,7 @@ class WorkbenchEngine:
         return {"paired_item": dataset_override or self.active_dataset, "node_packets": self.cached_packets,
                 "input_ids": self._dependencies(node) if node is not None else []}
 
-    def _evaluate(self, node, packets, dataset):
+    def _evaluate(self, node, packets, dataset, soft_incompatible=False):
         defn = BLOCK_REGISTRY[node.block_id]
         parent = packets.get(node.parent_id) if node.parent_id else None
         if node.block_id == "export_sink":
@@ -386,6 +465,10 @@ class WorkbenchEngine:
             return BlockResult(output, [], {}, "needs_review", reason)
         ok, reason = defn.check_compatibility(parent)
         if not ok:
+            if soft_incompatible and parent is not None:
+                reason = f"数据源变化后此块不兼容，已暂停（未删除设置）: {reason}"
+                output = parent.copy_with(meta={**parent.meta, "unavailable": True}, warnings=parent.warnings + [reason])
+                return BlockResult(output, [], {}, "needs_review", reason)
             raise ValueError(f"{defn.title}: {reason}")
         ctx = {"paired_item": self._dataset_for(node, dataset), "node_packets": packets, "input_ids": self._dependencies(node)}
         if node.block_id == "ingest_zlp_reference":
@@ -398,6 +481,12 @@ class WorkbenchEngine:
                 raise ValueError(f"真空数据源尚未导入: {key}")
             ctx["vacuum_packet"] = _compute_ingest(None, BLOCK_REGISTRY["ingest_synchronized"].default_params(),
                                                    {"paired_item": self.datasets[key]})
+        # Raw NPY imports may stay read-only/native-dtype mapped for cheap local
+        # inspection. Explicit science nodes retain the previous float64 inputs.
+        if parent is not None and not defn.is_root and node.block_id != "export_sink" and (
+                parent.data.dtype != np.float64 or parent.haadf is not None and parent.haadf.dtype != np.float64):
+            parent = parent.copy_with(data=np.asarray(parent.data, dtype=np.float64),
+                                      haadf=np.asarray(parent.haadf, dtype=np.float64) if parent.haadf is not None else None)
         output = defn.compute_fn(parent, node.params, ctx)
         figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
         return BlockResult(output, figures, metrics, status, reason)
@@ -407,7 +496,7 @@ class WorkbenchEngine:
             if not any(n.parent_id == nid and n.block_id == "partition_area" and n.params.get("area_index") == index for n in self.nodes.values()):
                 self._create_node("partition_area", nid, {"area_index": index}, explicit_id=f"{nid}_area_{index}")
 
-    def execute_dirty(self):
+    def execute_dirty(self, soft_incompatible=False):
         if self.active_dataset is None:
             return []
         recomputed = []
@@ -417,7 +506,7 @@ class WorkbenchEngine:
                 return recomputed
             for nid in pending:
                 node = self.nodes[nid]
-                result = self._evaluate(node, self.cached_packets, self.active_dataset)
+                result = self._evaluate(node, self.cached_packets, self.active_dataset, soft_incompatible=soft_incompatible)
                 self._claim_checks.pop(nid, None)
                 self.cached_packets[nid] = result.packet
                 self.cached_results[nid] = result
@@ -460,6 +549,11 @@ class WorkbenchEngine:
             schema = []
             for spec in cat["params"]:
                 spec = dict(spec)
+                if defn.is_root and result:
+                    if "E" not in result.packet.axes and spec["name"] in ("spectrum_scale", "override_dispersion"):
+                        spec["kind"] = "hidden"
+                    if result.packet.meta.get("source_format") != "dm4" and spec["name"] in ("dm4_dataset", "haadf_dm4_dataset"):
+                        spec["kind"] = "hidden"
                 if spec["kind"] in ("node_ref", "node_refs"):
                     spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
                         (node.block_id != "zlp_energy_align" or
@@ -498,12 +592,14 @@ class WorkbenchEngine:
                 "dataset": self._dataset_for(node, self.active_dataset).to_summary()
                            if defn.is_root and self.active_dataset else None,
                 "params_schema": schema, "params_values": to_jsonable(values),
+                "spectrum_preview": bool(result and "E" in result.packet.axes and
+                                         (defn.block_id == "ingest_synchronized" or defn.category in ("zlp", "spectral"))),
                 "window_editor": to_jsonable(result.packet.meta.get("window_editor"))
                                  if result and any(p.name == "primary_windows" for p in defn.params) else None,
                 "axes": result.packet.axes if result else [], "shape": list(result.packet.data.shape) if result else [],
                 "status": result.status if result else "pending", "status_reason": result.status_reason if result else "",
                 "unavailable": bool(result and result.packet.meta.get("unavailable")),
-                "can_delete": not self._protected_root(nid) and (node.block_id != "partition_area" or self._extra_area(node)),
+                "can_delete": node.block_id != "partition_area" or self._extra_area(node),
                 "delete_count": sum(self.nodes[other].block_id != "export_sink" for other in self._descendants_of(nid)) + 1 if self._extra_area(node) else 0,
                 "metrics": to_jsonable(result.metrics) if result else {}, "figures": figures,
                 "claim_check": self._claim_check(nid, result.packet) if result else {},
@@ -556,12 +652,17 @@ class WorkbenchEngine:
                     page = node.checked_figures.pop("haadf_align_comparison")
                     node.checked_figures.setdefault("aligned_haadf_clean", page)
                     node.checked_figures.setdefault("haadf_shift_trace", page)
+                if node.block_id == "ingest_synchronized" and "raw_mean_eels" in node.checked_figures:
+                    page = node.checked_figures.pop("raw_mean_eels")
+                    node.checked_figures.setdefault("raw_local_eels", page)
                 if node.block_id == "export_sink":
                     keys = []
                     for key in node.params.get("figure_keys", []):
                         source, _, slot = key.partition("::")
                         if source in self.nodes and self.nodes[source].block_id == "haadf_row_align" and slot == "haadf_align_comparison":
                             keys += [f"{source}::aligned_haadf_clean", f"{source}::haadf_shift_trace"]
+                        elif source in self.nodes and self.nodes[source].block_id == "ingest_synchronized" and slot == "raw_mean_eels":
+                            keys.append(f"{source}::raw_local_eels")
                         else:
                             keys.append(key)
                     node.params["figure_keys"] = list(dict.fromkeys(keys))

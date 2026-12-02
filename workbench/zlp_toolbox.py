@@ -10,13 +10,14 @@ import numpy as np
 
 from .block_spec import ParamSpec
 from .fit_windows import parse_windows, resolve_windows, window_params
+from .fit_display import display_range
 from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, fit_profile, validate_settings
 from .plotting import make_image_figure, make_spectra_figure
 
 SOURCE = "AlGaN/scripts/eels_toolbox_background.py::profile (approved pure-array extraction)"
 VERSION = "toolbox-background-array-port-v1"
-TITLES = {"toolbox-pearson": "Toolbox Pearson", "exppoly2": "ExpPoly 2", "exppoly3": "ExpPoly 3",
-          "exppoly4": "ExpPoly 4", "power": "ZLP Power", "exp2": "双指数 Exp2",
+TITLES = {"toolbox-pearson": "Toolbox Pearson", "exppoly2": "C·e^(ax+bx²)", "exppoly3": "C·e^(ax+bx²+cx³)",
+          "exppoly4": "C·e^(ax+bx²+cx³+dx⁴)", "power": "C·x^p", "exp2": "双指数 Exp2",
           "vacuum-direct": "真空零峰", "vacuum-voigt": "真空零峰 * Voigt"}
 
 
@@ -240,7 +241,7 @@ def render_background(pkt, params, _ctx):
     if not any(np.isfinite(values).any() for values in curves.values()):
         return [], metrics, "needs_review", reason + "; 当前预览位置无有效残差支持，请明确选择其他位置索引"
     figures = [make_spectra_figure(e, curves, slot_id="zlp_toolbox_residual", title=title + " · 净残差" + suffix,
-                                   e_label=pkt.axis_label("E"))]
+                                   e_label=pkt.axis_label("E"), e_range=display_range(pkt, params))]
     if image is not None and np.isfinite(image).any():
         figures.append(make_image_figure(image, slot_id="zlp_toolbox_residual_map", title=title + " · 残差图" + suffix,
                                          x_vals=e, y_vals=pkt.axis_values(display_axis), x_label=pkt.axis_label("E"),
@@ -252,9 +253,9 @@ def render_background(pkt, params, _ctx):
         windows = [(lo / report["energy_to_mev"], hi / report["energy_to_mev"], "#3B82F6") for lo, hi in report["primary_windows_mev"]]
         figures.append(make_spectra_figure(e, {"原始谱": raw, "主窗背景": bg, **({"替代窗背景": alt} if report.get("independent_alternate", True) else {})},
                                           slot_id="zlp_toolbox_fit", title=title + " · 拟合诊断" + suffix,
-                                          e_label=pkt.axis_label("E"), shaded_windows=windows))
+                                          e_label=pkt.axis_label("E"), shaded_windows=windows, e_range=display_range(pkt, params)))
     if params.get("show_sensitivity", False) and report.get("independent_alternate", True):
         delta = _preview(pkt, info["window_delta"], int(pos))[0]
         figures.append(make_spectra_figure(e, {"替代背景 − 主背景 (非误差条)": delta}, slot_id="zlp_toolbox_window_delta",
-                                          title=title + " · 窗口敏感性" + suffix, e_label=pkt.axis_label("E")))
+                                          title=title + " · 窗口敏感性" + suffix, e_label=pkt.axis_label("E"), e_range=display_range(pkt, params)))
     return figures, metrics, "needs_review" if pkt.warnings else "ok", reason

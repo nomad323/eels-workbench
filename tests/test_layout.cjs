@@ -14,6 +14,8 @@ const assets = {
   '/static/js/app.js': 'static/js/app.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
   '/static/js/fit-windows.js': 'static/js/fit-windows.js',
+  '/static/js/spectrum-view.js': 'static/js/spectrum-view.js',
+  '/static/js/import-ui.js': 'static/js/import-ui.js',
 };
 
 before(async () => {
@@ -88,6 +90,8 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       result = { state, categories: {}, recipes: [], pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
     } else if (url.startsWith('/api/catalog/')) {
       result = { blocks: [{ block_id: 'zlp_energy_align', title: '零损失峰定位与能量校准', summary: '逐 q 点归零', compatible: true, category: 'geometry', category_label: '几何', produces_desc: '零峰校准' }] };
+    } else if (url === '/api/workflow/clear') {
+      state.nodes=[];syncCart();result={state};
     } else if (url === '/api/play') {
       await route.fulfill({ contentType: 'application/zip', body: 'UI download fixture, not a scientific output' });
       return;
@@ -109,9 +113,31 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
         block_id: body.block_id, summary: 'EELS：零峰校准；色散信号：逐动量点归零。' };
       state.nodes.push(added);
       result = { state, added_node_id: added.node_id };
+    } else if (url.endsWith('/spectrum')) {
+      const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
+      const indices = { y: body.indices?.y ?? body.y ?? 18, x: body.indices?.x ?? body.x ?? 24 };
+      const x = Array.from({length:201}, (_, i) => i - 100);
+      result = { indices, preview_only:Object.hasOwn(body,'primary_windows'), axes: [{name:'y',size:36,value:indices.y},{name:'x',size:48,value:indices.x}],
+        x, energy_unit:'meV', note:'局部 EELS（未做空间积分）',
+        curves: { '原始谱':x.map(e => 100 + indices.y * 10 + indices.x + Math.abs(e)),
+                  '拟合谱':x.map(e => 101 + indices.y * 10 + indices.x + Math.abs(e)), '残差':x.map(() => -1) },
+        haadf: { data_url:figure('haadf').data_url, width:48,height:36,x_axis:'x',y_axis:'y' } };
+      if (node.block_id === 'ingest_synchronized' && node.axes.includes('q')) {
+        const axes = node.axes.filter(a => !['q', 'E'].includes(a));
+        const selected = Object.fromEntries(axes.map(a => [a, body[a] ?? Math.floor(node.shape[node.axes.indexOf(a)] / 2)]));
+        result = {indices:selected, axes:axes.map(a => ({name:a, size:node.shape[node.axes.indexOf(a)], value:selected[a]})),
+          note:'局部 E–q 图（保留完整 q / E 轴，未做空间或动量积分）',
+          eq_map:{data_url:figure('eq-' + JSON.stringify(selected)).data_url,
+            width:node.shape[node.axes.indexOf('E')], height:node.shape[node.axes.indexOf('q')],
+            x_coord:{offset:-100,scale:1,unit:'meV'}, y_coord:{offset:-.3,scale:.1,unit:'1/Å'},
+            x_label:'能量损失 ΔE (meV)', y_label:'动量通道 q (1/Å)', color_limits:[0,5],
+            color_stops:[[.267,.005,.329],[.993,.906,.144]], color_label:'asinh scaled'},
+          haadf:axes.includes('x') && axes.includes('y') ? result.haadf : null};
+      }
     } else if (url.endsWith('/params')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
       Object.assign(node.params_values, body.params);
+      if (node.window_editor && Object.hasOwn(body.params, 'primary_windows')) node.window_editor.primary = body.params.primary_windows || [];
       node.metrics['更新版本']++;
       const revision = node.metrics['更新版本'];
       node.figures = node.figures.map(f => ({ ...f, ...figure(f.slot_id, f.slot_id === 'row' ? node.params_values.inspect_row : revision), checked: f.checked, slide_page: f.slide_page }));
@@ -135,8 +161,9 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
           if (!removed.has(n.node_id) && inputs.some(id => removed.has(id))) { removed.add(n.node_id); changed = true; }
         });
       }
+      if(!state.nodes.some(n=>n.block_id!=='export_sink'&&!removed.has(n.node_id)))state.nodes.forEach(n=>removed.add(n.node_id));
       state.nodes = state.nodes.filter(n => !removed.has(n.node_id));
-      state.nodes.filter(n => n.block_id === "export_sink" && removed.has(n.parent_id)).forEach(n => { n.parent_id = state.nodes[0].node_id; });
+      state.nodes.filter(n => n.block_id === "export_sink" && removed.has(n.parent_id)).forEach(n => { n.parent_id = state.nodes[0]?.node_id || null; });
       syncCart();
       result = { state };
     } else if (url === '/api/select-dataset') {
@@ -150,7 +177,8 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
   });
   await page.goto(origin);
   await page.locator('.block-card').waitFor({ timeout: 10000 }).catch(async error => {
-    throw new Error(`${error.message}; toast: ${await page.locator('#toast').textContent()}`);
+    const stack = await page.evaluate(() => { try { renderActiveNode(); return ''; } catch (err) { return err.stack; } });
+    throw new Error(`${error.message}; toast: ${await page.locator('#toast').textContent()}; render: ${stack}`);
   });
   assert.equal(await page.locator('#node-inspector').isVisible(), true);
   assert.equal(await page.locator('.block-description[open]').count(), 0);
@@ -397,9 +425,9 @@ test('drawer has merged image/background groups, zero/far sections, ordered oper
   assert.deepEqual(await page.locator('.drawer-section-title').allTextContents(), ['零峰','远端']);
   const body = page.locator('#drawer-modal .modal-body');
   assert.equal(await body.evaluate(el => el.scrollHeight > el.clientHeight), true);
-  const far = page.locator('.drawer-add').filter({hasText:'Power-law BG'});
+  const far = page.locator('.drawer-add').filter({hasText:'C·E^(−r)'});
   await far.scrollIntoViewIfNeeded(); assert.equal(await far.isVisible(), true);
-  assert.equal(await page.locator('.drawer-add').last().textContent(), 'Power-law BG');
+  assert.equal(await page.locator('.drawer-add').last().textContent(), 'C·E^(−r)');
   await page.locator('#drawer-cat-tabs').getByRole('button', {name:'物理量计算',exact:true}).click();
   assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['Fourier / KK']);
   assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
@@ -408,7 +436,7 @@ test('drawer has merged image/background groups, zero/far sections, ordered oper
   assert.equal(await page.locator('#smith-promote-cat option[value="integrate"], #smith-promote-cat option[value="partition"]').count(), 0);
 });
 
-test('multiple independent roots stack vertically and every producer connects right to a global endpoint after resize', async t => {
+test('multiple roots stack vertically and only branch-frontier blocks connect to the right endpoint after resize', async t => {
   const {page} = await openFixture(t, undefined, state => {
     state.nodes[4].block_id = 'cross_branch_compare';
     state.nodes[4].params_values.ref_node_ids = ['integrate'];
@@ -427,7 +455,7 @@ test('multiple independent roots stack vertically and every producer connects ri
     assert.ok(boxes.source_two.y > boxes.root.y + boxes.root.height);
     assert.ok(boxes.source_three.y > boxes.source_two.y + boxes.source_two.height);
     for(const [id,box] of Object.entries(boxes)) if(id !== 'end') assert.ok(boxes.end.x >= box.x + box.width + 90);
-    assert.equal(await page.locator('.collector .edge-line').count(), 7);
+    assert.equal(await page.locator('.collector .edge-line').count(), 3);
     assert.equal(await page.locator('.collector .edge-hit').count(), 0);
     assert.equal(await page.locator('.tree-main .workflow-node[data-node-id="end"]').count(), 0);
     assert.equal(await page.locator('.workflow-endpoint strong').textContent(), '终点');
@@ -524,7 +552,7 @@ test('toolbox fit windows are explicit and advanced solver controls stay folded 
   await windows.locator('input').nth(1).fill('-30');
   assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
   await windows.locator('input').nth(1).press('Enter');
-  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0] === -80);
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows?.[0]?.[0] === -80);
   await windows.getByRole('button', { name: '＋ 区间' }).click();
   await windows.locator('input').nth(2).fill('60');
   await windows.locator('input').nth(3).fill('145');
@@ -573,43 +601,26 @@ test('legacy JSON window arrays from a recipe display as editable numeric ranges
   assert.ok(values.every(value => !value.includes('[')));
 });
 
-test('integrated-spectrum picker submits multiple human-readable ranges only after apply and can select alternate support', async t => {
-  const { page, requests } = await openFixture(t, undefined, state => {
-    const node = state.nodes[1]; node.block_id = 'zlp_exppoly2';
-    node.params_schema = [{ name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'windows' },
-                          { name: 'alternate_windows', label: '替代拟合窗 (meV)', kind: 'windows' }];
-    node.params_values = { primary_windows: '', alternate_windows: '' };
-    node.window_editor = { mode: 'manual', x: [-100,-50,0,50,100], y: [10,20,5000,20,10],
-                           primary: [[-30,30]], alternate: [], first_derivative: [1,2,0,-2,-1],
-                           second_derivative: [0,1,-2,1,0] };
+test('background inspector has numeric windows but no mini images; plots remain in the main view', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    const node = state.nodes[1];
+    node.params_schema.push({name:'alternate_windows',label:'替代拟合窗 (meV)',kind:'windows'});
+    node.params_values.alternate_windows='';
+    node.window_editor.first_derivative=[1,2,0,-2,-1];
   });
-  const svg = page.getByRole('img', { name: '积分谱选窗图' });
-  assert.equal(await svg.locator('path').count(), 3);
-  const click = async value => {
-    await svg.scrollIntoViewIfNeeded();
-    const point = await svg.evaluate((el, e) => {
-      const p = el.createSVGPoint(); p.x = 14 + (e + 100) / 200 * 252; p.y = 60;
-      const screen = p.matrixTransform(el.getScreenCTM()); return { x: screen.x, y: screen.y };
-    }, value);
-    await page.mouse.click(point.x, point.y);
-  };
-  for (const e of [-80,-40,40,80]) await click(e);
-  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
-  const label = await page.locator('.window-pending').textContent();
-  assert.ok(!label.includes('['));
-  await page.screenshot({ path: '/tmp/eels-integrated-window-picker.png' });
-  await page.getByRole('button', { name: '使用所选区间' }).click();
-  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows.length === 2);
-  const actual = await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows.flat());
-  [-80,-40,40,80].forEach((expected, i) => assert.ok(Math.abs(actual[i] - expected) < 1., String(actual[i])));
-  await page.getByLabel('图选区间用途').selectOption('alternate_windows');
-  await click(-70); await click(-45);
-  await page.getByRole('button', { name: '重选', exact: true }).click();
-  assert.equal(await page.locator('.window-pending').textContent(), '尚未选择新范围');
-  await click(45); await click(70);
-  await page.getByRole('button', { name: '使用所选区间' }).click();
-  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.alternate_windows.length === 1);
-  assert.ok(Math.abs((await page.evaluate(() => APP_STATE.nodes[1].params_values.alternate_windows[0][0])) - 45) < 1.);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  assert.equal(await page.locator('#node-inspector img, #node-inspector svg, #node-inspector canvas').count(),0);
+  assert.equal(await page.locator('.fit-window-editor, .window-pick-plot').count(),0);
+  assert.equal(await page.locator('.local-spectrum-plot').count(),1);
+  assert.equal(await page.getByRole('group',{name:'主拟合窗 (meV)',exact:true}).locator('input').count(),4);
+  const alternate=page.getByRole('group',{name:'替代拟合窗 (meV)',exact:true});
+  await alternate.getByRole('button',{name:'＋ 区间'}).click();
+  await alternate.locator('input').nth(0).fill('40');
+  await alternate.locator('input').nth(1).fill('70');
+  await alternate.locator('input').nth(1).press('Enter');
+  await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.alternate_windows?.[0]?.[0]===40);
+  assert.equal(await page.locator('#node-inspector svg').count(),0);
 });
 
 test('default and automatic selection explicitly clear manual overrides; invalid interval pairs do not submit', async t => {
@@ -985,4 +996,321 @@ test('nodes without figures or parameters still have usable actions and review w
   assert.equal(await page.locator('.status-strip').isVisible(), true);
   assert.match(await page.locator('.status-strip').textContent(), /测试警告/);
   assert.equal(await page.locator('.btn-snap-plus').isVisible(), true);
+});
+
+function linkedSpectrum(state) {
+  const n = state.nodes[1]; n.block_id = 'zlp_exppoly2'; n.spectrum_preview = true;
+  n.params_schema = [{name:'primary_windows',label:'主拟合窗 (meV)',kind:'windows'}];
+  n.params_values = {primary_windows:[[-60,-20],[20,60]],window_mode:'manual'};
+  n.window_editor = {mode:'manual',primary:[[-60,-20],[20,60]],alternate:[],x:[-100,-99,0,99,100],y:[1,2,50,2,1]};
+}
+async function svgPoint(locator, x, y) {
+  return locator.evaluate((svg, p) => { const point = svg.createSVGPoint(); point.x=p.x; point.y=p.y;
+    const transformed = point.matrixTransform(svg.getScreenCTM()); return {x:transformed.x,y:transformed.y}; }, {x,y});
+}
+
+test('HAADF marker selects a local spectrum while point requests never mutate scientific parameters', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('.haadf-marker').waitFor();
+  const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});
+  const from = await svgPoint(image,24.5,18.5), to = await svgPoint(image,8.5,5.5);
+  const before = await page.locator('[data-curve="原始谱"]').getAttribute('d');
+  await page.mouse.move(from.x,from.y); await page.mouse.down();
+  await page.mouse.move(to.x,to.y,{steps:8}); await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+  assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /8.5,5.5/);
+  assert.notEqual(await page.locator('[data-curve="原始谱"]').getAttribute('d'),before);
+  assert.equal(requests.filter(([m,url]) => m==='PATCH' && url.endsWith('/params')).length,0);
+  assert.equal(await page.locator('[data-curve]').count(),3);
+  assert.equal(await page.locator('.haadf-point-view').isVisible(),true);
+  await page.screenshot({path:'/tmp/eels-linked-haadf-spectrum.png'});
+});
+
+test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexed curves', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[0], {spectrum_preview:true, axes:['y','x','q','E'], shape:[36,48,7,201]});
+  }, 'root');
+  const map = page.getByRole('img', {name:'局部 E–q 强度图'});
+  await map.locator('.eq-map-raster').waitFor();
+  assert.equal(await page.locator('.local-eq-map').count(), 1);
+  assert.equal(await page.locator('[data-curve], .fit-window-band').count(), 0);
+  assert.equal(await page.locator('.spectrum-position-controls input[data-axis="q"]').count(), 0);
+  assert.equal(await page.locator('.spectrum-position-controls input').count(), 2);
+  assert.match(await map.locator('.plot-x-label').textContent(), /meV/);
+  assert.match(await map.locator('.plot-y-label').textContent(), /q.*1\/Å/);
+  assert.equal(await map.locator('.eq-map-colorbar').count(), 1);
+  const before = await map.locator('.eq-map-raster').getAttribute('href');
+  const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});
+  const at = await svgPoint(image, 8.5, 5.5);
+  await page.mouse.click(at.x, at.y);
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+  assert.notEqual(await map.locator('.eq-map-raster').getAttribute('href'), before);
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  await page.screenshot({path:'/tmp/eels-import-eq-map.png'});
+});
+
+test('q-E-only import displays its map without HAADF or redundant index controls', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[0], {spectrum_preview:true, axes:['q','E'], shape:[1,1]});
+  }, 'root');
+  await page.locator('.eq-map-raster').waitFor();
+  assert.equal(await page.locator('.haadf-point-view').isVisible(), false);
+  assert.equal(await page.locator('.linked-spectrum-plots.without-haadf').count(), 1);
+  assert.equal(await page.locator('.spectrum-position-controls input, [data-curve]').count(), 0);
+  assert.equal(await page.locator('.plot-x-tick').count(), 1);
+  assert.equal(await page.locator('.plot-y-tick').count(), 1);
+});
+
+test('absolute windows translate, resize, and keep numeric focus through Enter and repeated arrow updates', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('.haadf-marker').waitFor();
+  const input = page.getByLabel('主拟合窗 (meV) 第1段起点');
+  const handle = await input.elementHandle();
+  await input.fill('-65'); await input.press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]===-65);
+  await input.press('ArrowUp'); await input.press('ArrowUp'); await input.press('ArrowUp');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]===-62);
+  assert.equal(await page.evaluate(el=>el.isConnected && document.activeElement===el,handle),true);
+  const svg=page.getByRole('img',{name:'局部 EELS、拟合谱和残差及绝对能量拟合窗'});
+  const at = e=>48+(e+100)/200*570;
+  const from=await svgPoint(svg,at(-40),190),to=await svgPoint(svg,at(-30),190);
+  await page.mouse.move(from.x,from.y); await page.mouse.down(); await page.mouse.move(to.x,to.y,{steps:10}); await page.mouse.up();
+  await page.waitForFunction(() => Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][0]+52)<.1);
+  let values=await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0]);
+  assert.ok(Math.abs(values[1]+10)<.1);
+  assert.ok(Math.abs(Number(await input.inputValue())+52)<.1);
+  const start=await svgPoint(svg,at(values[1]),120),end=await svgPoint(svg,at(0),120);
+  await page.mouse.move(start.x,start.y);await page.mouse.down();await page.mouse.move(end.x,end.y,{steps:6});await page.mouse.up();
+  await page.waitForFunction(()=>Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][1])<.1);
+  assert.equal(await page.locator('[data-curve]').count(),3);
+  assert.equal(await page.locator('.fit-window-band').count(),2);
+});
+
+test('dragging only requests local previews; descendants update once after release and two seconds idle', async t => {
+  const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
+  const previews=[];page.on('request',req=>{if(req.url().endsWith('/spectrum'))previews.push(req.postDataJSON());});
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const svg=page.locator('.local-spectrum-plot'),at=e=>48+(e+100)/200*570;
+  const from=await svgPoint(svg,at(-40),190),to=await svgPoint(svg,at(-30),190);
+  await page.mouse.move(from.x,from.y);await page.mouse.down();await page.mouse.move(to.x,to.y,{steps:8});
+  await page.waitForTimeout(2200);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  assert.ok(previews.some(body=>Array.isArray(body.primary_windows)));
+  assert.equal(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0]),-60);
+  await page.mouse.up();await page.waitForTimeout(900);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  await page.waitForFunction(()=>Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][0]+50)<.1);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
+});
+
+async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const svg = page.locator('.local-spectrum-plot'), at = e => 48 + (e + 100) / 200 * 570;
+  const from = await svgPoint(svg, at(fromEnergy), 190), to = await svgPoint(svg, at(toEnergy), 190);
+  await page.mouse.move(from.x, from.y); await page.mouse.down();
+  await page.mouse.move(to.x, to.y, {steps: 8}); await page.mouse.up();
+}
+async function assertFitDraft(page, start) {
+  assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) - start) < .1);
+  assert.ok(Math.abs(Number(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue()) - start) < .1);
+  assert.match(await page.locator('.plot-title').textContent(), /预拟合/);
+}
+
+test('fit draft survives an older response while its commit is queued and a newer drag during the commit', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    state.nodes[1].params_values.primary_windows = '';
+    state.nodes[1].params_values.window_mode = 'split';
+    state.nodes[1].window_editor.mode = 'split';
+  });
+  const original = await page.evaluate(() => structuredClone(APP_STATE));
+  const patches = [];
+  await page.route('**/api/nodes/align/params', route => { patches.push(route); });
+  // Hold an earlier display update, so the fit commit waits in API_WRITE_QUEUE.
+  const displayRequest = page.waitForRequest(req => req.method() === 'PATCH');
+  await page.evaluate(() => { void patchNodeParam('align', {spectrum_scale:'asinh'}, true); });
+  await displayRequest;
+  await dragFitWindow(page);
+  await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
+  assert.equal(patches.length, 1);
+  const fitRequest = page.waitForRequest(req => req.method() === 'PATCH' && req.postDataJSON().params.window_mode === 'manual');
+  await patches[0].fulfill({json:{state:original}});
+  await fitRequest;
+  await assertFitDraft(page, -50);
+
+  // Newer input must not disappear when the older fit acknowledgement arrives.
+  await dragFitWindow(page, -30, -25);
+  const first = structuredClone(original), firstPatch = patches[1].request().postDataJSON().params;
+  Object.assign(first.nodes[1].params_values, firstPatch);
+  first.nodes[1].window_editor.primary = firstPatch.primary_windows;
+  await patches[1].fulfill({json:{state:first}});
+  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.get('align')?.running);
+  await assertFitDraft(page, -45);
+  await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
+  assert.equal(patches.length, 3);
+  const latest = patches[2].request().postDataJSON().params;
+  assert.ok(Math.abs(latest.primary_windows[0][0] + 45) < .1);
+  Object.assign(first.nodes[1].params_values, latest);
+  first.nodes[1].window_editor.primary = latest.primary_windows;
+  await patches[2].fulfill({json:{state:first}});
+  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'manual');
+  assert.ok(Math.abs(Number(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue()) + 45) < .1);
+  await page.waitForFunction(() => !document.querySelector('.plot-title').textContent.includes('预拟合'));
+  assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) + 45) < .1);
+});
+
+test('fit draft survives a full node redraw before the idle deadline', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await dragFitWindow(page);
+  await page.evaluate(() => applyState(structuredClone(APP_STATE)));
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  await assertFitDraft(page, -50);
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
+  assert.ok(Math.abs(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]) + 50) < .1);
+});
+
+test('failed fit commit retains the plotted and numeric draft for retry instead of restoring defaults', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic fit failure'}}), {times:1});
+  await dragFitWindow(page);
+  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed);
+  await assertFitDraft(page, -50);
+  assert.match(await page.locator('#toast').textContent(), /synthetic fit failure/);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), -60);
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  await page.waitForFunction(() => ACTIVE_NODE_ID === 'integrate');
+  assert.ok(Math.abs(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]) + 50) < .1);
+});
+
+test('fit handle keyboard changes commit after idle instead of staying in pointer-drag mode', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const handle = page.locator('[data-window="0"][data-side="0"]');
+  await handle.focus(); await handle.press('ArrowRight');
+  await page.waitForTimeout(2300);
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 1);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), -59);
+});
+
+test('switching nodes flushes the latest pending fit window without waiting for the idle timer or committing twice', async t => {
+  const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const input=page.getByLabel('主拟合窗 (meV) 第1段起点');await input.fill('-65');await input.press('Enter');
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  await page.waitForFunction(()=>document.querySelector('.workflow-node[aria-current="step"]').dataset.nodeId==='integrate');
+  assert.equal(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0]),-65);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
+  await page.waitForTimeout(2100);assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
+});
+
+test('tree clear is confirmed, preserves upload controls, and does not reset a demo tree', async t => {
+  const {page,requests}=await openFixture(t);
+  await page.locator('#btn-clear-tree').click();
+  assert.equal(await page.locator('#delete-affected li').count(),5);
+  await page.locator('#btn-cancel-delete').click();assert.equal(await page.locator('.workflow-node').count(),5);
+  await page.locator('#btn-clear-tree').click();await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(()=>APP_STATE.nodes.length===0);
+  assert.equal(await page.locator('#dataset-controls').isVisible(),true);
+  assert.equal(await page.locator('#btn-clear-tree').isDisabled(),true);
+  assert.equal(await page.locator('#btn-delete-selected').isDisabled(),true);
+  assert.equal(requests.filter(([m,url])=>m==='POST'&&url==='/api/workflow/clear').length,1);
+  assert.equal(requests.some(([,url])=>url.includes('reset')),false);
+});
+
+test('tree delete-selected can remove the primary import with its confirmed dependents', async t => {
+  const {page,requests}=await openFixture(t,undefined,()=>{},'root');
+  await page.locator('#btn-delete-selected').click();
+  assert.equal(await page.locator('#delete-affected li').count(),5);
+  await page.locator('#btn-confirm-delete').click();await page.waitForFunction(()=>APP_STATE.nodes.length===0);
+  assert.equal(requests.filter(([m,url])=>m==='DELETE'&&url==='/api/nodes/root').length,1);
+  assert.equal(await page.locator('#dataset-controls').isVisible(),true);
+});
+
+test('import exposes combinations/formats, stages JSON, requests a missing NPY, and applies the chosen root', async t => {
+  const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
+  const eels='Sequence Synchronized EELS 999.npy',json=eels.replace('.npy','.json');let files=[],applied;
+  await page.route('**/api/upload-files',async route=>{
+    const body=route.request().postDataBuffer().toString('utf8');
+    for(const name of [eels,json])if(body.includes(name)&&!files.includes(name))files.push(name);
+    await route.fulfill({json:{saved:files,available:files,datasets:[{group_key:'demo',acq_mode:'Sequence',acq_id:1,modality:'EELS'}]}});
+  });
+  await page.route('**/api/imports/resolve',async route=>{
+    const body=route.request().postDataJSON();assert.equal(body.combination,'eels');assert.equal(body.file_format,'npy');
+    const selected={eels:files.includes(eels)?eels:'',eels_json:files.includes(json)?json:''};
+    await route.fulfill({json:{files:selected,available:files,missing:selected.eels?[]:['eels'],complete:!!selected.eels,match_attempted:true,warnings:[]}});
+  });
+  await page.route('**/api/imports/apply',async route=>{
+    applied=route.request().postDataJSON();const state=await page.evaluate(()=>structuredClone(APP_STATE));
+    const dataset={group_key:'uploaded',acq_mode:'Import',acq_id:999,modality:'EELS',combination:'eels',file_format:'npy',files:applied.files};
+    state.nodes[0].dataset=dataset;state.active_dataset=dataset;
+    await route.fulfill({json:{state,node_id:'root',datasets:[dataset]}});
+  });
+  assert.deepEqual(await page.locator('#import-combination option').evaluateAll(options=>options.map(o=>o.value)),['eels','haadf','paired']);
+  await page.getByLabel('导入组合',{exact:true}).selectOption('eels');
+  await page.locator('#file-upload-input').setInputFiles({name:json,mimeType:'application/json',buffer:Buffer.from('{}')});
+  await page.waitForFunction(()=>document.querySelector('#import-status').textContent.includes('未找到'));
+  assert.equal(await page.locator('#btn-apply-import').isDisabled(),true);
+  assert.equal(await page.evaluate(()=>APP_STATE.nodes[0].dataset.group_key),'demo');
+  // UI-only bytes; actual NPY and DM4 decoding is covered by Python/HTTP fixtures.
+  await page.getByLabel('补传EELS 数据',{exact:true}).setInputFiles({name:eels,mimeType:'application/octet-stream',buffer:Buffer.from('UI fixture, not scientific NPY')});
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  await page.locator('#btn-apply-import').click();await page.waitForFunction(()=>APP_STATE.nodes[0].dataset.group_key==='uploaded');
+  assert.equal(applied.node_id,'root');assert.deepEqual(applied.files,{eels,eels_json:json});
+  await page.getByLabel('导入组合',{exact:true}).selectOption('haadf');await page.getByLabel('文件格式',{exact:true}).selectOption('dm4');
+  assert.equal(await page.locator('#file-upload-input').getAttribute('accept'),'.dm4');
+  assert.equal(await page.locator('#import-file-roles select').count(),1);
+  assert.equal(await page.getByLabel('缺少 JSON 时允许按 ch/px 导入').isVisible(),false);
+});
+
+test('linked plots have scientific frames, ticks and labels; calibrated high-loss energy displays in eV', async t => {
+  const {page}=await openFixture(t,undefined,linkedSpectrum);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  await page.route('**/api/nodes/align/spectrum',async route=>{
+    await route.fulfill({json:{indices:{y:18,x:24},axes:[{name:'y',size:36,value:18},{name:'x',size:48,value:24}],
+      x:[400000,500000,600000],energy_unit:'meV',curves:{'原始谱':[100,80,60],'拟合谱':[99,81,59],'残差':[1,-1,1]},
+      display:{x_factor:.001,energy_unit:'eV',x_label:'能量损失 ΔE (eV)',y_label:'Intensity (counts)',residual_label:'Residual (counts)',scale:'linear',lo:400000,hi:600000},
+      note:'calibrated UI fixture',haadf:{data_url:figure('haadf').data_url,width:48,height:36,x_axis:'x',y_axis:'y',
+      x_coord:{offset:4,scale:.2,unit:'nm'},y_coord:{offset:2,scale:.5,unit:'nm'},x_label:'空间 X (nm)',y_label:'空间 Y (nm)'}}});
+  });
+  await page.evaluate(()=>document.querySelector('.spectrum-view').refresh());
+  await page.waitForFunction(()=>document.querySelector('.plot-x-label')?.textContent.includes('(eV)'));
+  assert.equal(await page.locator('.plot-frame').count(),3);
+  assert.ok((await page.locator('.plot-x-tick').allTextContents()).includes('400'));
+  assert.ok((await page.locator('.plot-y-tick').count())>3);
+  assert.ok((await page.locator('.haadf-point-view').textContent()).includes('(nm)'));
+  assert.equal((await page.locator('.plot-y-label').allTextContents()).some(value=>value.includes('asinh')),false);
+  await page.screenshot({path:'/tmp/eels-linked-axes.png'});
+});
+
+test('authorized folder matching uploads only the four necessary companions, never unrelated files', async t => {
+  const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
+  const folder=await fs.mkdtemp(path.join(require('node:os').tmpdir(),'eels-import-ui-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const eels='Sequence Synchronized EELS 993.npy',haadf='Sequence Synchronized HAADF 993.npy';
+  const ejson=eels.replace('.npy','.json'),hjson=haadf.replace('.npy','.json');
+  const required=[eels,ejson,haadf,hjson],unrelated='unrelated-private-file.npy';
+  // File-picker fixtures only; actual numerical decoding is verified by Python/HTTP tests.
+  await Promise.all([...required,unrelated].map(name=>fs.writeFile(path.join(folder,name),'UI file-picker fixture')));
+  const uploads=[];
+  await page.route('**/api/upload-files',async route=>{
+    const body=route.request().postDataBuffer().toString('utf8');
+    uploads.push([...body.matchAll(/filename="([^"]+)"/g)].map(match=>match[1]));
+    await route.fulfill({json:{saved:uploads.at(-1),available:uploads.at(-1),datasets:[]}});
+  });
+  await page.route('**/api/imports/resolve',async route=>{
+    const request=route.request().postDataJSON();assert.equal(request.combination,'paired');
+    await route.fulfill({json:{files:{eels,eels_json:ejson,haadf,haadf_json:hjson},available:required,
+      missing:[],complete:true,match_attempted:true,warnings:[]}});
+  });
+  await page.locator('#import-folder-input').setInputFiles(folder);
+  assert.equal(uploads.length,0); // authorization alone does not disclose the folder contents
+  await page.locator('#file-upload-input').setInputFiles(path.join(folder,ejson));
+  await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
+  assert.equal(uploads.length,1);
+  assert.deepEqual(uploads[0].slice().sort(),required.slice().sort());
+  assert.equal(uploads[0].includes(unrelated),false);
+  assert.equal(await page.evaluate(()=>APP_STATE.nodes[0].dataset.group_key),'demo');
 });

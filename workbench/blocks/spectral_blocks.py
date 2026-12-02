@@ -7,23 +7,44 @@ import numpy as np
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import (
     FiniteCellKK,
-    WindowIntegral,
     fit_pearson_background_1d,
     fit_powerlaw_background,
     fourier_log_deconv,
 )
 from ..packet import DataPacket
-from ..fit_windows import window_params
+from ..fit_windows import display_params, energy_mev, parse_windows, pooled_spectrum, window_params
+from ..fit_display import display_range
 from ..plotting import make_image_figure, make_spectra_figure
 
 
 def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
+    if pkt.meta.get("source_role") == "alignment_reference":
+        raise ValueError("零峰绑定仅用于能量对齐，不参与背景拟合")
     e_vals = pkt.axis_values("E")
     span = float(e_vals[-1] - e_vals[0])
 
     # Automatically honor upstream AI Intuition Advisor hint if use_advisor_hint=True!
     use_hint = bool(params.get("use_advisor_hint", True))
-    if use_hint and "bg_window" in pkt.advisor_hints:
+    primary = parse_windows(params.get("primary_windows"))
+    absolute = params.get("window_mode", "legacy") != "legacy" or primary is not None
+    if absolute:
+        e_mev, factor = energy_mev(pkt)
+        if primary is None and params.get("window_mode") == "manual":
+            reason = "请添加至少一个绝对能量拟合区间"
+            editor = dict(x=e_mev, y=pooled_spectrum(pkt), mode="manual", primary=[], alternate=[], energy_unit="meV")
+            return pkt.copy_with(background=None, series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor},
+                                 warnings=pkt.warnings + [reason])
+        if primary is None:
+            # Split the declared legacy starting support; expose absolute bounds,
+            # not a new unreviewed experimental pre-edge window.
+            ends = [float(e_mev[0] + float(params.get(key, default)) / 100. * (e_mev[-1] - e_mev[0]))
+                    for key, default in (("win_lo_pct", 32.), ("win_hi_pct", 46.))]
+            a, b = sorted(ends)
+            midpoint = (a + b) / 2
+            primary = [[a, midpoint], [midpoint, b]]
+        windows = [(a / factor, b / factor) for a, b in primary]
+        lo_e, hi_e = min(a for a, _ in windows), max(b for _, b in windows)
+    elif use_hint and "bg_window" in pkt.advisor_hints:
         lo_e, hi_e = pkt.advisor_hints["bg_window"]
     else:
         w_lo_pct = float(params.get("win_lo_pct", 32.0)) / 100.0
@@ -31,18 +52,20 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
         lo_e = float(e_vals[0] + w_lo_pct * span)
         hi_e = float(e_vals[0] + max(w_lo_pct + 0.04, w_hi_pct) * span)
 
-    bg, net, fit_info = fit_powerlaw_background(e_vals, pkt.data, (lo_e, hi_e))
+    kwargs = {"bg_windows": windows} if absolute else {}
+    moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
+    bg, net, fit_info = fit_powerlaw_background(e_vals, moved, (lo_e, hi_e), **kwargs)
+    bg, net = (np.moveaxis(a, -1, pkt.axes.index("E")) for a in (bg, net))
 
     # Also subtract background on named 1D series if present
     net_series = {}
     for name, curve in pkt.series.items():
-        _, s_net, _ = fit_powerlaw_background(e_vals, curve, (lo_e, hi_e))
+        _, s_net, _ = fit_powerlaw_background(e_vals, curve, (lo_e, hi_e), **kwargs)
         net_series[f"{name} (净信号)"] = s_net
 
-    sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    raw_mean = np.nanmean(pkt.data, axis=sp) if sp else pkt.data
-    bg_mean = np.nanmean(bg, axis=sp) if sp else bg
-    net_mean = np.nanmean(net, axis=sp) if sp else net
+    raw_mean = pooled_spectrum(pkt)
+    bg_mean = pooled_spectrum(pkt.copy_with(data=bg))
+    net_mean = pooled_spectrum(pkt.copy_with(data=net))
 
     meta = dict(pkt.meta)
     meta.update(
@@ -52,7 +75,21 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
         pl_net_mean=net_mean,
         pl_info=fit_info,
     )
+    factor = 1000. if pkt.coords.get("E") and pkt.coords["E"].unit == "eV" else 1.
+    coord = pkt.coords.get("E")
+    meta["window_editor"] = dict(x=e_vals * factor, y=raw_mean, mode="manual",
+                                 primary=primary if absolute else [[lo_e * factor, hi_e * factor]], alternate=[],
+                                 energy_unit="meV" if coord and coord.unit in ("eV", "meV") else "ch")
     warnings = list(pkt.warnings)
+    meta["unavailable"] = not bool(np.isfinite(net).any())
+    if meta["unavailable"]:
+        warnings.append("所选窗口无足够局部有效支持；拟合/残差保留 NaN，请调整绝对能量区间")
+    if absolute:
+        attempted = np.any(np.isfinite(moved), axis=-1)
+        success = np.any(np.isfinite(np.moveaxis(bg, pkt.axes.index("E"), -1)), axis=-1)
+        failed = int(np.count_nonzero(attempted & ~success))
+        if failed:
+            warnings.append(f"Power-law 有 {failed} 条局部谱缺少足够正值拟合支持；背景/残差保留 NaN")
     if fit_info["negative_post_edge_fraction"] > 0.08:
         warnings.append(f"扣背景后边后负值像素占比偏高 ({100*fit_info['negative_post_edge_fraction']:.1f}%)，建议微调前置背景窗")
 
@@ -67,6 +104,8 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
 
 
 def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
+    if pkt.meta.get("unavailable"):
+        return [], {}, "needs_review", "; ".join(pkt.warnings)
     e_vals = pkt.axis_values("E")
     lo_e, hi_e = pkt.meta.get("pl_window", (float(e_vals[0]), float(e_vals[-1]) * 0.3))
     raw_m = pkt.meta.get("pl_raw_mean", pkt.data)
@@ -74,6 +113,8 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
     net_m = pkt.meta.get("pl_net_mean", pkt.data)
     info = pkt.meta.get("pl_info", {})
     unit = pkt.coords["E"].unit if "E" in pkt.coords else "ch"
+    factor = 1000. if unit == "eV" else 1.
+    windows = pkt.meta.get("window_editor", {}).get("primary", [[lo_e * factor, hi_e * factor]])
 
     figs = [
         make_spectra_figure(
@@ -81,8 +122,9 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
             {"原始谱": raw_m, "Power-Law 背景拟合": bg_m, "扣除后净边谱 (Net)": net_m},
             slot_id="powerlaw_fit_diagnostic",
             title=f"幂律背景拟合与净谱提取 [{lo_e:.1f}~{hi_e:.1f} {unit}]",
+            e_range=display_range(pkt, params),
             e_label=pkt.axis_label("E"),
-            shaded_windows=[(lo_e, hi_e, "#F59E0B")],
+            shaded_windows=[(a / factor, b / factor, "#F59E0B") for a, b in windows],
         )
     ]
 
@@ -94,36 +136,20 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
                 slot_id="powerlaw_net_series",
                 title=f"各分区扣背景净谱对比 ({pkt.sample_id})",
                 e_label=pkt.axis_label("E"),
-                e_range=(lo_e, float(e_vals[-1])),
-            )
-        )
-    elif len(pkt.spatial_axes) >= 2:
-        sig_width = float(params.get("signal_win_pct", 18.0)) / 100.0 * float(e_vals[-1] - e_vals[0])
-        sig_hi = min(float(e_vals[-1]), hi_e + max(sig_width, float(np.median(np.diff(e_vals))) * 3))
-        net_map = WindowIntegral.prepare(e_vals, (hi_e, sig_hi)).apply(pkt.data)
-        if net_map.ndim > 2:
-            net_map = np.nanmean(net_map, axis=0)
-        figs.append(
-            make_image_figure(
-                net_map,
-                slot_id="powerlaw_net_element_map",
-                title=f"净信号积分元素分布图 [{hi_e:.1f}~{sig_hi:.1f} {unit}]",
-                cmap=str(params.get("map_cmap", "inferno")),
-                x_label=pkt.axis_label(pkt.spatial_axes[-1]),
-                y_label=pkt.axis_label(pkt.spatial_axes[-2]),
+                e_range=display_range(pkt, params),
             )
         )
 
-    # A 1D input has no map/region output: provide its net spectrum without forcing a before/after overlay.
-    if not pkt.series and len(pkt.spatial_axes) < 2:
+    # Energy-window mapping is a separate downstream block, not part of BG subtraction.
+    if not pkt.series:
         figs.append(make_spectra_figure(
             e_vals, {"净 EELS": net_m}, slot_id="powerlaw_net_spectrum",
-            title=f"Power-law BG · EELS ({pkt.sample_id})", e_label=pkt.axis_label("E"),
+            title=f"Power-law BG · EELS ({pkt.sample_id})", e_label=pkt.axis_label("E"), e_range=display_range(pkt, params),
         ))
 
     neg_f = info.get("negative_post_edge_fraction", 0.0)
-    status = "needs_review" if neg_f > 0.08 else "ok"
-    reason = f"边后负值率 {100*neg_f:.1f}% > 8%" if status == "needs_review" else ""
+    status = "needs_review" if pkt.warnings or neg_f > 0.08 else "ok"
+    reason = "; ".join(pkt.warnings) or (f"边后负值率 {100*neg_f:.1f}% > 8%" if neg_f > 0.08 else "")
     metrics = {
         "拟合窗口": f"[{lo_e:.2f}, {hi_e:.2f}] {unit}",
         "幂律指数 r 中位数": round(float(info.get("median_exponent_r", 0.0)), 3),
@@ -135,28 +161,17 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
 register_block(
     BlockDefinition(
         block_id="powerlaw_background",
-        title="幂律 Power-Law 扣背景与成图",
+        title="C·E^(−r)",
         category="spectral",
-        summary="B(E)=A·E^(−r)，E>0。拟合 core-loss 前置背景并提取净电离边谱及元素衬度图；不是 Pearson 或专用零峰拟合；若上游接有 AI 直觉参谋块，可自动采纳推荐窗口",
-        produces_desc="输出净残差谱/立方体 + 拟合诊断图 + 净信号元素分布图",
+        summary="B(E)=C·E^(−r)，E>0。拟合 core-loss 前置背景并保留有符号净谱；用绝对能量多区间选窗，成图请另接能窗成图积木；兼容旧百分比/AI 推荐窗。",
+        produces_desc="输出净残差谱/立方体 + 拟合诊断图（不集成能窗成图）",
         requires_all_axes=["E"],
-        params=[
-            ParamSpec("use_advisor_hint", "优先采纳上游 AI 参谋推荐窗口", kind="checkbox", tier="heavy", default=True),
-            ParamSpec("win_lo_pct", "手动背景窗起点 (%)", kind="slider", tier="heavy", default=32.0, min_val=2.0, max_val=85.0, step=1.0),
-            ParamSpec("win_hi_pct", "手动背景窗终点 (%)", kind="slider", tier="heavy", default=46.0, min_val=6.0, max_val=92.0, step=1.0),
-            ParamSpec("signal_win_pct", "边后积分成图宽度 (% 实时)", kind="slider", tier="light", default=18.0, min_val=3.0, max_val=50.0, step=1.0),
-            ParamSpec(
-                name="map_cmap",
-                label="元素分布色卡 (实时)",
-                kind="select",
-                tier="light",
-                default="inferno",
-                options=[
-                    {"value": "inferno", "label": "Inferno"},
-                    {"value": "viridis", "label": "Viridis"},
-                    {"value": "magma", "label": "Magma"},
-                ],
-            ),
+        params=display_params() + [
+            ParamSpec("window_mode", "窗口坐标", kind="hidden", default="split"),
+            ParamSpec("primary_windows", "主拟合窗 (meV)", kind="windows", default=""),
+            ParamSpec("use_advisor_hint", "旧配方：采纳 AI 推荐窗", kind="hidden", default=True),
+            ParamSpec("win_lo_pct", "旧背景窗起点 (%)", kind="hidden", default=32.0),
+            ParamSpec("win_hi_pct", "旧背景窗终点 (%)", kind="hidden", default=46.0),
         ],
         compute_fn=_compute_powerlaw,
         render_fn=_render_powerlaw,
@@ -165,6 +180,37 @@ register_block(
 
 
 # --- Block 2: Pearson VII Elastic Envelope Subtraction (from eels_core/models.py + robust.py) ---
+
+def _scale_pearson_background(values, bg_1d, fit_mask):
+    """The same finite-support local scale for formal packets and previews."""
+    valid = np.isfinite(values) & np.isfinite(bg_1d) & fit_mask
+    numerator = np.where(valid, values * bg_1d, 0.).sum(axis=-1)
+    denominator = np.where(valid, bg_1d ** 2, 0.).sum(axis=-1)
+    scale = np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
+    return np.where(np.isfinite(values), scale[..., None] * bg_1d, np.nan)
+
+
+def _preview_pearson_bg(raw, trace, params, pooled=None):
+    """Fit the formal pooled shape, but scale only the selected trace.
+
+    A 1D input keeps the original unscaled 1D fit. No full background/residual
+    cube is allocated and no scientific packet or descendant is modified.
+    """
+    if raw.data.ndim == 1:
+        return _compute_pearson_bg(trace, params, {})
+    if pooled is None:
+        axes = tuple(i for i, a in enumerate(raw.axes) if a != "E")
+        pooled = np.nanmean(raw.data, axis=axes, dtype=np.float64)
+    model = _compute_pearson_bg(trace.copy_with(data=pooled), params, {})
+    if model.meta.get("unavailable"):
+        return model.copy_with(data=trace.data, background=None)
+    energy = trace.axis_values("E")
+    fit_mask = np.zeros(len(energy), bool)
+    for lo, hi in model.meta["pearson_windows"]:
+        fit_mask |= (energy >= lo) & (energy <= hi)
+    background = _scale_pearson_background(trace.data, model.background, fit_mask)
+    return model.copy_with(data=trace.data - background, background=background)
+
 
 def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     if pkt.meta.get("source_role") == "alignment_reference":
@@ -189,7 +235,7 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     neg_penalty = float(params.get("neg_penalty", 4.0))
 
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    y_pool = np.nanmean(pkt.data, axis=sp) if sp else pkt.data
+    y_pool = np.nanmean(pkt.data, axis=sp, dtype=np.float64) if sp else pkt.data
     bg_1d, res_1d, info = fit_pearson_background_1d(
         e_vals,
         y_pool,
@@ -201,15 +247,9 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     fit_mask = np.zeros(len(e_vals), bool)
     for lo, hi in windows:
         fit_mask |= (e_vals >= lo) & (e_vals <= hi)
-    def scaled_background(values):
-        valid = np.isfinite(values) & np.isfinite(bg_1d) & fit_mask
-        numerator = np.where(valid, values * bg_1d, 0.).sum(axis=-1)
-        denominator = np.where(valid, bg_1d ** 2, 0.).sum(axis=-1)
-        scale = np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
-        return np.where(np.isfinite(values), scale[..., None] * bg_1d, np.nan)
     if pkt.data.ndim > 1:
         moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
-        bg_full = np.moveaxis(scaled_background(moved), -1, pkt.axes.index("E"))
+        bg_full = np.moveaxis(_scale_pearson_background(moved, bg_1d, fit_mask), -1, pkt.axes.index("E"))
         res_full = pkt.data - bg_full
     else:
         bg_full, res_full = bg_1d, res_1d
@@ -217,7 +257,7 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     for name, curve in pkt.series.items():
         if np.shape(curve) != e_vals.shape:
             raise ValueError("附带谱与 E 轴不匹配")
-        series[name] = curve - scaled_background(np.asarray(curve))
+        series[name] = curve - _scale_pearson_background(np.asarray(curve), bg_1d, fit_mask)
 
     meta = dict(pkt.meta)
     if alternate is not None:
@@ -271,6 +311,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
              **({"替代窗背景": pkt.meta["pearson_alternate_bg_1d"]} if "pearson_alternate_bg_1d" in pkt.meta else {})},
             slot_id="pearson_envelope_fit",
             title=f"Pearson VII 弹性尾包络拟合 ({pkt.sample_id})",
+            e_range=display_range(pkt, params),
             e_label=pkt.axis_label("E"),
             shaded_windows=[(w[0], w[1], "#3B82F6") for w in wins],
             log_y=False,
@@ -280,6 +321,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
             {"有符号科学残差 (Residual)": res_1d},
             slot_id="pearson_signed_residual_1d",
             title=f"扣除弹性尾后净残差谱 ({pkt.sample_id})",
+            e_range=display_range(pkt, params),
             e_label=pkt.axis_label("E"),
             weight_mode=weight_mode,
         ),

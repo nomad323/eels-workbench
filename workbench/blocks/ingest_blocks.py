@@ -7,8 +7,11 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
-from ..kernels.npy_io import AxisCoord, load_npy_safe, parse_sidecar_calibrations
+from ..kernels.npy_io import AxisCoord, parse_sidecar_calibrations
 from ..packet import DataPacket
+from ..import_data import load_signal
+from ..fit_windows import display_params
+from ..spectrum_preview import local_curve, select_indices
 from ..plotting import RenderedFigure, make_image_figure, make_spectra_figure
 
 
@@ -33,16 +36,38 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     if paired_item is None:
         raise ValueError("未指定待导入的数据集，请在顶部数据集选择器中选定一组数据")
 
-    eels_arr = load_npy_safe(paired_item.eels_path)
-    eels_meta = None
+    notes = []
+    eels_arr, eels_meta = load_signal(paired_item.eels_path, paired_item.modality, params.get("dm4_dataset", 0))
     if paired_item.eels_json and Path(paired_item.eels_json).is_file():
-        eels_meta = json.loads(Path(paired_item.eels_json).read_text(encoding="utf-8"))
+        if Path(paired_item.eels_path).suffix.lower() == ".npy":
+            eels_meta = json.loads(Path(paired_item.eels_json).read_text(encoding="utf-8"))
+        else:
+            notes.append("DM4 使用内置标尺，未用同名 JSON 覆盖其坐标")
 
     axes, coords, extra = parse_sidecar_calibrations(eels_meta, eels_arr.ndim, paired_item.modality)
+    if len(axes) != eels_arr.ndim or not eels_arr.size:
+        raise ValueError("所选组合的数据维度不受支持或数组为空，请检查 EELS/HAADF 类型和文件")
+    extra["source_format"] = Path(paired_item.eels_path).suffix.lower().lstrip(".")
+    if eels_meta and eels_meta.get("dm4_axis_permutation") is not None:
+        extra["dm4_axis_permutation"] = eels_meta["dm4_axis_permutation"]
+        extra["calibration_source"] = eels_meta["calibration_source"]
 
-    haadf_arr = None
+    haadf_arr, hcoords, haxes = None, {}, []
     if paired_item.haadf_path and Path(paired_item.haadf_path).is_file():
-        haadf_arr = load_npy_safe(paired_item.haadf_path)
+        if paired_item.haadf_path == paired_item.eels_path:
+            haadf_arr, hmeta = eels_arr, eels_meta
+        else:
+            haadf_arr, hmeta = load_signal(paired_item.haadf_path, "HAADF", params.get("haadf_dm4_dataset", 0))
+        if paired_item.haadf_json and Path(paired_item.haadf_json).is_file():
+            if Path(paired_item.haadf_path).suffix.lower() == ".npy":
+                hmeta = json.loads(Path(paired_item.haadf_json).read_text(encoding="utf-8"))
+            elif paired_item.haadf_path != paired_item.eels_path:
+                notes.append("HAADF DM4 使用内置标尺，未用同名 JSON 覆盖其坐标")
+        haxes, hcoords, _ = parse_sidecar_calibrations(hmeta, haadf_arr.ndim, "HAADF")
+        if len(haxes) != haadf_arr.ndim:
+            raise ValueError("HAADF 维度不受支持，请选择正确的图像数据集")
+        if any(c.unit in ("eV", "meV") for c in hcoords.values()):
+            raise ValueError("所选 HAADF 文件含能量轴，请检查文件角色或 DM4 数据集索引")
 
     # Optional explicit row selection along axis 0 (matching eels-process --rows rule)
     row_idx = _parse_rows_spec(params.get("rows", "all"), eels_arr.shape[0])
@@ -56,6 +81,9 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
             )
         if haadf_arr is not None and haadf_arr.ndim >= 1 and haadf_arr.shape[0] >= int(np.max(row_idx)) + 1:
             haadf_arr = haadf_arr[row_idx]
+            if haxes:
+                hc = hcoords[haxes[0]]
+                hcoords[haxes[0]] = AxisCoord(hc.scale, hc.offset + float(row_idx[0]) * hc.scale, hc.unit)
 
     # Manual calibration override if user typed non-zero override dispersion
     override_disp = float(params.get("override_dispersion", 0.0) or 0.0)
@@ -64,11 +92,26 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
         if coords["E"].unit == "ch":
             coords["E"].unit = "eV"
 
-    warnings = []
+    warnings = notes
     if not extra.get("calibrated", False) and override_disp <= 0:
         warnings.append("未检测到同名 .json 物理标尺，当前以通道/像素 (ch/px) 模式运行")
 
-    kind = "eels_4d" if "q" in axes else ("eels_cube" if eels_arr.ndim >= 3 else "spectrum_1d")
+    if haadf_arr is not None:
+        extra["haadf_native_coordinates"] = [hcoords[a].to_dict() for a in haxes]
+        spatial = [a for a in axes if a not in ("E", "q")]
+        if tuple(eels_arr.shape[axes.index(a)] for a in spatial) == haadf_arr.shape:
+            extra["haadf_coordinates"] = {a: hcoords[haxes[i]].to_dict() for i, a in enumerate(spatial)}
+            extra["source_spatial_coordinates"] = {a: coords[a].to_dict() for a in spatial}
+            for a in spatial:
+                hc, ec = extra["haadf_coordinates"][a], coords[a]
+                if hc["unit"] not in ("px", "ch", "frame") and ec.unit not in ("px", "ch", "frame") and (
+                    hc["unit"] != ec.unit or not np.isclose(hc["scale"], ec.scale) or not np.isclose(hc["offset"], ec.offset)):
+                    warnings.append("HAADF/EELS 空间标尺不一致；当前仅按像素索引联动，需复核物理配准")
+                    break
+        elif "E" in axes:
+            warnings.append("HAADF 与 EELS 命名网格不匹配，不能伪同步联动")
+
+    kind = "image_2d" if paired_item.modality == "HAADF" else ("eels_4d" if "q" in axes else ("eels_cube" if eels_arr.ndim >= 3 else "spectrum_1d"))
     return DataPacket(
         sample_id=f"{paired_item.acq_mode}_{paired_item.acq_id}",
         acq_mode=paired_item.acq_mode,
@@ -89,35 +132,46 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
     cmap = str(params.get("haadf_cmap", "magma"))
     pct = float(params.get("percentile", 99.5))
 
-    if pkt.haadf is not None and pkt.haadf.ndim >= 2:
+    if pkt.haadf is not None and pkt.haadf.ndim >= 1:
         spatial = [ax for ax in pkt.axes if ax not in ("E", "q")]
         y_ax, x_ax = (spatial[-2:] if len(spatial) >= 2 else ("y", spatial[0] if spatial else "x"))
-        image = pkt.haadf if pkt.haadf.ndim == 2 else np.nanmean(pkt.haadf, axis=tuple(range(pkt.haadf.ndim - 2)))
+        image = pkt.haadf[tuple(n // 2 for n in pkt.haadf.shape[:-2])]
+        if image.ndim == 1:
+            image = image[None, :]
         yv = pkt.axis_values(y_ax) if y_ax in pkt.axes and image.shape[0] == pkt.data.shape[pkt.axes.index(y_ax)] else None
         xv = pkt.axis_values(x_ax) if x_ax in pkt.axes and image.shape[1] == pkt.data.shape[pkt.axes.index(x_ax)] else None
+        x_label = pkt.axis_label(x_ax) if x_ax in pkt.coords else "X (px)"
+        y_label = pkt.axis_label(y_ax) if y_ax in pkt.coords else "Y (px)"
+        native = pkt.meta.get("haadf_native_coordinates", [])
+        if native:
+            xc = native[-1]; yc = native[-2] if len(native) >= 2 else dict(offset=0., scale=1., unit="px")
+            xv = xc["offset"] + np.arange(image.shape[1]) * xc["scale"]
+            yv = yc["offset"] + np.arange(image.shape[0]) * yc["scale"]
+            x_label, y_label = f"空间 X ({xc['unit']})", f"空间 Y ({yc['unit']})"
         figs.append(
             make_image_figure(
                 image,
                 slot_id="raw_haadf",
-                title=f"同谱 HAADF ({pkt.sample_id})",
+                title=f"{'HAADF' if pkt.modality == 'HAADF' else '同谱 HAADF'} ({pkt.sample_id})",
                 x_vals=xv,
                 y_vals=yv,
-                x_label=pkt.axis_label(x_ax) if x_ax in pkt.coords else "X (px)",
-                y_label=pkt.axis_label(y_ax) if y_ax in pkt.coords else "Y (px)",
+                x_label=x_label,
+                y_label=y_label,
                 cmap=cmap,
                 percentile=pct,
             )
         )
 
+    indices = {a: i for a, i in select_indices(pkt, {}).items() if a != "q"}
     if "q" in pkt.axes and "E" in pkt.axes:
-        # 4D / EELS Image: render mean E-q dispersion preview!
-        sum_axes = tuple(i for i, a in enumerate(pkt.axes) if a not in ("q", "E"))
-        eq_map = np.nanmean(pkt.data, axis=sum_axes) if sum_axes else pkt.data
+        selection = tuple(indices[a] if a in indices else slice(None) for a in pkt.axes)
+        remaining = [a for a in pkt.axes if a not in indices]
+        eq_map = np.moveaxis(pkt.data[selection], (remaining.index("q"), remaining.index("E")), (0, 1))
         figs.append(
             make_image_figure(
                 eq_map,
                 slot_id="raw_eq_preview",
-                title=f"原始动量-能量谱像均值 ({pkt.sample_id})",
+                title=f"局部动量-能量谱像 ({pkt.sample_id} · {indices})",
                 x_vals=pkt.axis_values("E"),
                 y_vals=pkt.axis_values("q"),
                 x_label=pkt.axis_label("E"),
@@ -129,14 +183,13 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
         )
     elif "E" in pkt.axes:
         e_vals = pkt.axis_values("E")
-        sp_axes = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-        mean_spec = np.nanmean(pkt.data, axis=sp_axes) if sp_axes else pkt.data
+        point_spec = local_curve(pkt, pkt.data, indices)
         figs.append(
             make_spectra_figure(
                 e_vals,
-                {"原始全域平均 EELS": mean_spec},
-                slot_id="raw_mean_eels",
-                title=f"原始全域平均 EELS ({pkt.sample_id})",
+                {"局部原始 EELS": point_spec},
+                slot_id="raw_local_eels",
+                title=f"局部原始 EELS ({pkt.sample_id} · {indices})",
                 e_label=pkt.axis_label("E"),
             )
         )
@@ -145,7 +198,8 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
     reason = "; ".join(pkt.warnings)
     metrics = {
         "维度与形状": f"{pkt.axes} = {list(pkt.data.shape)}",
-        "配对 HAADF": "已同步关联" if pkt.haadf is not None else "无",
+        "配对 HAADF": "单 HAADF" if pkt.modality == "HAADF" else "已同步关联" if pkt.haadf is not None else "无",
+        "源存储": f"只读映射 ({pkt.data.dtype})" if isinstance(pkt.data, np.memmap) else str(pkt.data.dtype),
         "能量标尺": f"Δ={pkt.coords['E'].scale:g} {pkt.coords['E'].unit}, 起点={pkt.coords['E'].offset:g}" if "E" in pkt.coords else "N/A",
     }
     return figs, metrics, status, reason
@@ -159,7 +213,9 @@ register_block(
         summary="按三类统一命名正则自动配对 EELS / EELS Image + 同号 HAADF + 同名 .json 标尺",
         produces_desc="输出命名语义轴数据包 [y,x,E] 或 [z,q,E]",
         is_root=True,
-        params=[
+        params=display_params(fitting=False) + [
+            ParamSpec("dm4_dataset", "主文件 DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
+            ParamSpec("haadf_dm4_dataset", "配对 HAADF DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
             ParamSpec("dataset_key", "固定数据源", kind="hidden", default="",
                       description="空值随主数据集重放；额外起点固定引用已导入的数据键，不从配方读取任意文件路径。"),
             ParamSpec(

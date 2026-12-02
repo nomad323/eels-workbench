@@ -1,0 +1,273 @@
+/* Read-only HAADF point selection and absolute-energy draggable fit supports.
+ * Scientific fits come from the backend; no client-side surrogate fitting.
+ */
+(function (root) {
+  const positions = new Map();
+  const el = (tag, cls, value = '') => { const n = document.createElement(tag); n.className = cls; n.textContent = value; return n; };
+  const ns = 'http://www.w3.org/2000/svg';
+  const sv = (tag, attrs = {}) => { const n = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
+  const clone = value => (value || []).map(pair => pair.slice());
+  const nice = value => Number(value.toPrecision(8));
+  const number = value => value === 0 ? '0' : Math.abs(value) >= 1e4 || Math.abs(value) < .001 ? value.toExponential(1) : String(Number(value.toPrecision(5)));
+  function ticks(lo, hi, count = 5) {
+    const rough = (hi - lo) / count, power = 10 ** Math.floor(Math.log10(rough));
+    const step = [1, 2, 5, 10].find(v => v * power >= rough) * power;
+    const values = [];
+    for (let value = Math.ceil(lo / step) * step; value <= hi + step / 100; value += step) if (values.length < 12) values.push(value);
+    return values;
+  }
+  function create(node, onWindows) {
+    const box = el('section', 'spectrum-view');
+    const guide = el('p', 'spectrum-guide', node.block_id === 'ingest_synchronized' ?
+      node.axes?.includes('q') ? '拖动 HAADF 标志查看局部 E–q 图；保留完整 q 轴，可选择位置和帧，不做积分。' :
+      '拖动 HAADF 标志查看局部 EELS；各非能量轴可直接选索引，不显示积分谱。' :
+      '拖动 HAADF 标志查看局部谱；拖动区间或两侧边界调整拟合支持。');
+    const controls = el('div', 'spectrum-position-controls');
+    const plots = el('div', 'linked-spectrum-plots');
+    const imageBox = el('div', 'haadf-point-view');
+    const image = sv('svg', { role: 'img', 'aria-label': 'HAADF 局部谱位置图' });
+    imageBox.appendChild(image);
+    const spectrum = sv('svg', { viewBox: '0 0 640 360', role: 'img', 'aria-label': '局部 EELS、拟合谱和残差及绝对能量拟合窗' });
+    spectrum.classList.add('local-spectrum-plot');
+    plots.append(imageBox, spectrum);
+    const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
+    box.append(guide, controls, plots, status);
+    const positionKey = JSON.stringify([node.node_id, node.dataset?.group_key, node.shape]);
+    let data, indices = positions.get(positionKey) || {}, windows = clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
+    let drag = null, pointDrag = false, sequence = 0, timer, controller, axisSignature = '';
+    function point(event, target) {
+      const p = target.createSVGPoint(); p.x = event.clientX; p.y = event.clientY;
+      return p.matrixTransform(target.getScreenCTM().inverse());
+    }
+    function mark() {
+      const marker = image.querySelector('.haadf-marker'), h = data?.haadf;
+      if (!marker || !h) return;
+      marker.setAttribute('transform', `translate(${indices[h.x_axis] + .5},${(h.y_axis ? indices[h.y_axis] + .5 : .5) * (h.view_height || h.height) / h.height})`);
+      marker.setAttribute('aria-valuetext', Object.entries(indices).map(([a, i]) => `${a}=${i}`).join(', '));
+    }
+    function selectPoint(event) {
+      if (!data?.haadf) return;
+      const p = point(event, image), h = data.haadf;
+      indices[h.x_axis] = Math.max(0, Math.min(h.width - 1, Math.floor(p.x)));
+      if (h.y_axis) indices[h.y_axis] = Math.max(0, Math.min(h.height - 1, Math.floor(p.y * h.height / (h.view_height || h.height))));
+      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reload(70);
+    }
+    image.addEventListener('pointerdown', event => { if (event.button !== 0 || !data?.haadf) return; event.preventDefault(); pointDrag = true; image.setPointerCapture(event.pointerId); selectPoint(event); });
+    image.addEventListener('pointermove', event => { if (pointDrag) selectPoint(event); });
+    image.addEventListener('pointerup', () => { pointDrag = false; reload(); });
+    image.addEventListener('pointercancel', () => { pointDrag = false; reload(); });
+    image.addEventListener('keydown', event => {
+      const h = data?.haadf; if (!h || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const horizontal = ['ArrowLeft', 'ArrowRight'].includes(event.key), axis = horizontal ? h.x_axis : h.y_axis;
+      if (!axis) return;
+      indices[axis] = Math.max(0, Math.min((horizontal ? h.width : h.height) - 1, indices[axis] + (['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : -1)));
+      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reload(70);
+    });
+    function syncIndices() { controls.querySelectorAll('input').forEach(input => { if (input !== document.activeElement) input.value = indices[input.dataset.axis]; }); }
+    function drawImage() {
+      const h = data.haadf; imageBox.hidden = !h; plots.classList.toggle('without-haadf', !h);
+      if (!h) return;
+      const w = h.width, height = Math.max(h.height, w * .2), font = Math.max(w, height) / 30;
+      h.view_height = height;
+      image.setAttribute('viewBox', `${-font * 4.5} ${-font * 2.7} ${w + font * 10} ${height + font * 8}`);
+      const raster = sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' });
+      image.replaceChildren(raster);
+      const label = (x, y, value, attrs = {}) => { const n = sv('text', {x,y,'font-size':font,'text-anchor':'middle',fill:'#3f3f46',...attrs}); n.textContent=value; image.appendChild(n); };
+      image.appendChild(sv('rect',{x:0,y:0,width:w,height,fill:'none',stroke:'#18181b','stroke-width':font/14,'pointer-events':'none',class:'plot-frame'}));
+      label(w / 2, -font, 'HAADF', {'font-weight':'bold'});
+      for (const index of [...new Set([0, Math.floor((w - 1) / 2), w - 1])]) {
+        const x = index + .5, c = h.x_coord || {offset:0,scale:1};
+        image.appendChild(sv('path',{d:`M${x},${height}v${font/3}`,stroke:'#52525b','stroke-width':font/16}));
+        label(x,height+font*1.5,number(c.offset+index*c.scale));
+      }
+      for (const index of [...new Set([0, Math.floor((h.height - 1) / 2), h.height - 1])]) {
+        const y = (index + .5) * height / h.height, c = h.y_coord || {offset:0,scale:1};
+        label(-font/2,y+font/3,number(c.offset+index*c.scale),{'text-anchor':'end'});
+      }
+      label(w/2,height+font*3.4,h.x_label || `${h.x_axis} (px)`);
+      label(-font*3.4,height/2,h.y_label || `${h.y_axis || '行'} (px)`,{transform:`rotate(-90 ${-font*3.4} ${height/2})`});
+      if(h.color_stops?.length){
+        const id='haadf-color-'+node.node_id, defs=sv('defs'), gradient=sv('linearGradient',{id,x1:0,y1:1,x2:0,y2:0});
+        h.color_stops.forEach((rgb,i)=>gradient.appendChild(sv('stop',{offset:i/(h.color_stops.length-1),'stop-color':`rgb(${rgb.map(v=>Math.round(v*255)).join(',')})`})));
+        defs.appendChild(gradient);image.appendChild(defs);
+        image.appendChild(sv('rect',{x:w+font,y:0,width:font/2,height,fill:`url(#${id})`,stroke:'#52525b','stroke-width':font/16}));
+        label(w+font*2,0,number(h.color_limits[1]),{'text-anchor':'start'});label(w+font*2,height,number(h.color_limits[0]),{'text-anchor':'start'});
+      }
+      const marker = sv('g', { class: 'haadf-marker', tabindex: '0', role: 'slider', 'aria-label': '拖动标志选择局部 EELS', 'aria-valuemin': 0, 'aria-valuemax': w * h.height - 1 });
+      const r = Math.max(w, height) / 42;
+      marker.append(sv('circle', { r, fill: 'none', stroke: '#fff', 'stroke-width': r / 3 }),
+        sv('path', { d: `M${-r * 1.6},0H${r * 1.6}M0,${-r * 1.6}V${r * 1.6}`, stroke: '#f43f5e', 'stroke-width': r / 4 }));
+      image.appendChild(marker); mark();
+    }
+    function drawControls() {
+      const signature = JSON.stringify(data.axes.map(a => [a.name, a.size]));
+      if (signature !== axisSignature) {
+        controls.replaceChildren(); axisSignature = signature;
+        for (const axis of data.axes) {
+          const label = el('label', '', axis.name + ' '), input = el('input', 'param-number');
+          input.type = 'number'; input.min = 0; input.max = axis.size - 1; input.step = 1; input.required = true; input.dataset.axis = axis.name;
+          input.setAttribute('aria-label', `局部谱 ${axis.name} 索引`);
+          const change = () => { if (!input.validity.valid || input.value === '') return; indices[axis.name] = Number(input.value); positions.set(positionKey, { ...indices }); reload(); };
+          input.addEventListener('change', change); input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); change(); } });
+          label.appendChild(input); controls.appendChild(label);
+        }
+      }
+      syncIndices();
+    }
+    function domain() {
+      const x = data.x.filter(Number.isFinite), min = Math.min(...x), max = Math.max(...x);
+      const lo = data.display?.lo ?? min, hi = data.display?.hi ?? max;
+      return hi > lo ? [lo, hi] : [min, max];
+    }
+    function drawMomentumMap() {
+      const h = data.eq_map, left = 72, top = 33, width = 480, height = 257;
+      spectrum.replaceChildren();
+      const label = (x, y, value, attrs = {}) => {
+        const n = sv('text', {x, y, fill:'#3f3f46', 'text-anchor':'middle', ...attrs});
+        n.textContent = value; spectrum.appendChild(n);
+      };
+      label(left + width / 2, 17, '局部 E–q 强度图', {'font-weight':'bold', class:'plot-title'});
+      spectrum.appendChild(sv('image', {href:h.data_url, x:left, y:top, width, height,
+        preserveAspectRatio:'none', 'image-rendering':'pixelated', class:'eq-map-raster'}));
+      spectrum.appendChild(sv('rect', {x:left, y:top, width, height, fill:'none', stroke:'#18181b', 'stroke-width':.8, class:'plot-frame'}));
+      const axisTicks = (size, coord, horizontal) => {
+        for (const i of [...new Set([0, Math.floor((size - 1) / 2), size - 1])]) {
+          const raw = coord.offset + i * coord.scale;
+          const value = number(Math.abs(raw) < Math.abs(coord.scale) * 1e-10 ? 0 : raw);
+          if (horizontal) {
+            const x = left + (i + .5) / size * width;
+            spectrum.appendChild(sv('path', {d:`M${x},${top + height}v4`, stroke:'#52525b'}));
+            label(x, top + height + 18, value, {class:'plot-x-tick'});
+          } else {
+            const y = top + (i + .5) / size * height;
+            spectrum.appendChild(sv('path', {d:`M${left},${y}h-4`, stroke:'#52525b'}));
+            label(left - 8, y + 4, value, {'text-anchor':'end', class:'plot-y-tick'});
+          }
+        }
+      };
+      axisTicks(h.width, h.x_coord, true); axisTicks(h.height, h.y_coord, false);
+      label(left + width / 2, 330, h.x_label, {class:'plot-x-label'});
+      label(16, top + height / 2, h.y_label, {transform:`rotate(-90 16 ${top + height / 2})`, class:'plot-y-label'});
+      const id = 'eq-color-' + node.node_id, defs = sv('defs');
+      const gradient = sv('linearGradient', {id, x1:0, y1:1, x2:0, y2:0});
+      h.color_stops.forEach((rgb, i) => gradient.appendChild(sv('stop', {
+        offset:i / (h.color_stops.length - 1), 'stop-color':`rgb(${rgb.map(v => Math.round(v * 255)).join(',')})`})));
+      defs.appendChild(gradient); spectrum.appendChild(defs);
+      spectrum.appendChild(sv('rect', {x:566, y:top, width:12, height, fill:`url(#${id})`, stroke:'#52525b', class:'eq-map-colorbar'}));
+      label(584, top + 5, number(h.color_limits[1]), {'text-anchor':'start'});
+      label(584, top + height, number(h.color_limits[0]), {'text-anchor':'start'});
+      label(580, top + height + 34, h.color_label);
+    }
+    function drawSpectrum() {
+      if (!data) return;
+      spectrum.classList.toggle('local-eq-map', !!data.eq_map);
+      spectrum.setAttribute('aria-label', data.eq_map ? '局部 E–q 强度图' : '局部 EELS、拟合谱和残差及绝对能量拟合窗');
+      if (data.eq_map) { drawMomentumMap(); return; }
+      if (data.x.filter(Number.isFinite).length < 2) return;
+      const x = data.x, [lo, hi] = domain(), px = e => 48 + (e - lo) / (hi - lo) * 570;
+      const config = data.display || {}, factor = config.x_factor ?? 1, unit = config.energy_unit || data.energy_unit;
+      const scale = config.scale || 'linear', curves = data.curves, hasResidual = Object.hasOwn(curves, '残差');
+      const transform = (value, residual = false) => scale === 'asinh' ? Math.asinh(value) : scale === 'log' && !residual ? value > 0 ? Math.log10(value) : NaN : value;
+      spectrum.replaceChildren();
+      const text = (x, y, value, attrs={}) => {const n=sv('text',{x,y,fill:'#3f3f46','font-size':10,'text-anchor':'middle',...attrs});n.textContent=value;spectrum.appendChild(n);return n;};
+      const title = draftWindows !== null ? previewPending ? '局部 EELS · 正在预拟合（未更新下游）' : '局部 EELS · 临时预拟合（未更新下游）' :
+        '局部 EELS · 原谱 / 拟合'+(hasResidual?' / 有符号残差':'');
+      text(333,17,title,{'font-weight':'bold',class:'plot-title'});
+      const axis = (values, top, bottom, residual=false) => {
+        const finite=values.filter(Number.isFinite);let low=Math.min(...finite),high=Math.max(...finite);
+        if(!finite.length){low=0;high=1;}
+        if(scale!=='log' || residual){low=Math.min(0,low);high=Math.max(0,high);}
+        const padding=(high-low || Math.abs(high) || 1)*.05;low-=padding;high+=padding;
+        const py=value=>bottom-(transform(value,residual)-low)/(high-low)*(bottom-top);
+        for(const value of ticks(low,high)){
+          const y=bottom-(value-low)/(high-low)*(bottom-top);
+          spectrum.appendChild(sv('path',{d:`M48,${y}H618`,stroke:'#e4e4e7','stroke-width':.7,'pointer-events':'none',class:'plot-grid'}));
+          text(43,y+3,number(scale==='log'&&!residual?10**value:value),{'text-anchor':'end',class:'plot-y-tick'});
+        }
+        for(const value of ticks(lo,hi)){
+          spectrum.appendChild(sv('path',{d:`M${px(value)},${top}V${bottom}`,stroke:'#e4e4e7','stroke-width':.7,'pointer-events':'none'}));
+          if(residual || !hasResidual)text(px(value),bottom+16,number(value*factor),{class:'plot-x-tick'});
+        }
+        spectrum.appendChild(sv('rect',{x:48,y:top,width:570,height:bottom-top,fill:'none',stroke:'#18181b','stroke-width':.8,'pointer-events':'none',class:'plot-frame'}));
+        const label=residual?(config.residual_label || 'Residual (a.u.)'):(config.y_label || 'Counts / Intensity (a.u.)');
+        text(12,(top+bottom)/2,label+(scale==='asinh'?' · asinh':''),{transform:`rotate(-90 12 ${(top+bottom)/2})`,class:'plot-y-label'});
+        return py;
+      };
+      const selected = values => (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=lo&&x[i]<=hi);
+      const rawValues=['原始谱','拟合谱'].flatMap(k=>selected(curves[k]).map(v=>transform(v)));
+      const rawY=axis(rawValues,33,hasResidual?180:290), residualY=hasResidual?axis(selected(curves['残差']).map(v=>transform(v,true)),215,290,true):null;
+      for (const [i, pair] of windows.entries()) {
+        const a=Math.max(lo,pair[0]),b=Math.min(hi,pair[1]);if(a>=b)continue;
+        spectrum.appendChild(sv('rect',{x:px(a),y:33,width:px(b)-px(a),height:257,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
+        for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi)spectrum.appendChild(sv('rect',{
+          x:px(pair[side])-4,y:33,width:8,height:257,class:'fit-window-handle','data-window':i,'data-side':side,
+          fill:'#2563eb70',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
+          'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+        text(px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
+      }
+      for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
+        if(!Object.hasOwn(curves,name))continue;
+        const py=name==='残差'?residualY:rawY;let d='',previous=false;
+        curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i])&&x[i]>=lo&&x[i]<=hi;
+          if(good)d+=`${previous?'L':'M'}${px(x[i])},${y} `;previous=good;});
+        spectrum.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none','pointer-events':'none','data-curve':name}));
+        const legendX={'原始谱':80,'拟合谱':220,'残差':360}[name];
+        spectrum.appendChild(sv('path',{d:`M${legendX-25},343h20`,stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none'}));
+        const extrapolated = data.extrapolated?.some(Boolean);
+        text(legendX,347,extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' : extrapolated && name === '残差' ? '残差（显示值）' : name,{'text-anchor':'start',fill:color,class:'plot-legend'});
+      }
+      text(333,325,config.x_label || `能量损失 ΔE (${unit})`,{class:'plot-x-label'});
+    }
+    function energy(event) { const [lo,hi]=domain();return Math.max(lo,Math.min(hi,lo+(point(event,spectrum).x-48)/570*(hi-lo))); }
+    function changeWindow(event) {
+      if (!drag) return;
+      const delta = energy(event) - drag.start, pair = drag.pair.slice();
+      const x = data.x.filter(Number.isFinite), lo = Math.min(...x), hi = Math.max(...x), epsilon = Math.abs(x[1] - x[0]) / 100;
+      if (drag.side === 'move') { const d = Math.max(lo - pair[0], Math.min(hi - pair[1], delta)); pair[0] += d; pair[1] += d; }
+      else if (drag.side === '0') pair[0] = Math.max(lo, Math.min(pair[1] - epsilon, pair[0] + delta));
+      else pair[1] = Math.min(hi, Math.max(pair[0] + epsilon, pair[1] + delta));
+      windows[drag.index] = delta === 0 ? drag.pair.slice() : pair.map(nice); drawSpectrum(); onWindows(clone(windows), true);
+      status.textContent = '拟合窗口已变化，正在重算原谱 / 拟合谱 / 残差…';
+    }
+    spectrum.addEventListener('pointerdown', event => {
+      const target = event.target.closest('[data-window]'); if (!target || event.button !== 0) return;
+      event.preventDefault(); document.activeElement?.blur(); const index = Number(target.dataset.window); drag = { index, side: target.dataset.side, start: energy(event), pair: windows[index].slice() }; onWindows(clone(windows), true); spectrum.setPointerCapture(event.pointerId);
+    });
+    spectrum.addEventListener('pointermove', event => { if (drag) changeWindow(event); });
+    spectrum.addEventListener('pointerup', event => { if (!drag) return; changeWindow(event); drag = null; onWindows(clone(windows), false); });
+    spectrum.addEventListener('pointercancel', () => { if (drag) { drag = null; onWindows(clone(windows), false); } });
+    spectrum.addEventListener('keydown', event => {
+      const target = event.target.closest('[data-window]'); if (!target || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault(); const index = Number(target.dataset.window), side = Number(target.dataset.side), step = Math.abs(data.x[1] - data.x[0]);
+      const next = windows[index][side] + (['ArrowUp', 'ArrowRight'].includes(event.key) ? step : -step);
+      if (side === 0 ? next >= windows[index][1] : next <= windows[index][0]) return;
+      // Keyboard edits have no pointerup; each repeat restarts the idle timer.
+      windows[index][side] = nice(next); onWindows(clone(windows), false);
+      spectrum.querySelector(`[data-window="${index}"][data-side="${side}"]`)?.focus();
+    });
+    async function fetchTrace() {
+      if (!box.isConnected) return;
+      const serial = ++sequence; controller?.abort(); controller = new AbortController();
+      try {
+        const response = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/spectrum`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftWindows === null ? indices : {indices,primary_windows:draftWindows}), signal: controller.signal });
+        const next = await response.json(); if (!response.ok) throw new Error(next.detail || response.statusText);
+        if (serial !== sequence || !box.isConnected) return;
+        data = next; previewPending = false;
+        // Keep a newer pointer position while an older request was in flight.
+        if (!pointDrag) { indices = next.indices; positions.set(positionKey, { ...indices }); }
+        drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
+          (draftWindows !== null ? ' · 松开静止 2 秒或切换积木后，才更新后续块。' : '');
+      } catch (error) { if (error.name !== 'AbortError' && serial === sequence && box.isConnected) status.textContent = '局部谱读取失败：' + error.message; }
+    }
+    function reload(delay = 0) { clearTimeout(timer); ++sequence; timer = setTimeout(fetchTrace, delay); }
+    box.updateNode = (updated, keepWindows = false) => { if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary); reload(); };
+    box.setWindows = values => { windows = clone(values); drawSpectrum(); };
+    box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reload(75); };
+    box.clearPreviewWindows = () => { draftWindows = null; reload(); };
+    box.refresh = reload;
+    // Scheduled after the card is attached; detached cards cannot issue requests.
+    reload(); return box;
+  }
+  root.SpectrumView = { create };
+})(typeof window === 'undefined' ? globalThis : window);

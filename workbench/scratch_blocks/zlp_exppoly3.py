@@ -9,7 +9,7 @@ def compute(pkt, params, ctx):
 
 BLOCK_SPEC = BlockDefinition(
     block_id="zlp_exppoly3",
-    title="ExpPoly 3",
+    title="C·e^(ax+bx²+cx³)",
     category="zlp",
     summary="B(E)=exp(a₀+a₁x+a₂x²+a₃x³)，x=E/s，s 为能量数值尺度（默认 100 meV）。三阶指数多项式；仅正侧带值参与对数拟合，不制造小正数。 先校能并明确主/替代拟合窗(meV)，逐位置独立扣除；残差不等于声子确认。",
     requires_all_axes=["E"],

@@ -240,7 +240,7 @@ class WindowSelectionTests(unittest.TestCase):
         pkt = packet(e, np.exp(4 - .1 * (e / 100) ** 2))
         params = {p.name: p.default for p in params_for("exppoly2")}
         output = compute_background(pkt, params, {}, method="exppoly2")
-        self.assertEqual(output.meta["toolbox_zlp"]["primary_windows_mev"], [[-30., 30.]])
+        self.assertEqual(output.meta["toolbox_zlp"]["primary_windows_mev"], [[-30., 0.], [0., 30.]])
         self.assertFalse(output.meta["toolbox_zlp"]["independent_alternate"])
         self.assertTrue(np.isnan(output.data[abs(e) > 30]).all())
         legacy = compute_background(pkt, {**params, "primary_windows": "-80..-40,40..80"}, {}, method="exppoly2")

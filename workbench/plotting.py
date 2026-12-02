@@ -102,7 +102,7 @@ def apply_display_norm(arr: np.ndarray, norm_mode: str = "linear", percentile: f
     a = np.asarray(arr, dtype=np.float64)
     fin = np.isfinite(a)
     if not np.any(fin):
-        return np.zeros_like(a), 0.0, 1.0
+        return a.copy(), 0.0, 1.0  # missing support stays masked, never a fabricated zero image
     vals = a[fin]
     has_neg = bool(np.min(vals) < -1e-9 * np.max(np.abs(vals)))
     pct = float(np.clip(percentile, 50.0, 100.0))
@@ -143,13 +143,25 @@ def make_image_figure(
 ) -> RenderedFigure:
     fig = Figure(figsize=(5.6, 4.2), dpi=145, facecolor="#FFFFFF")
     ax = fig.add_subplot(111)
+    if x_vals is not None:
+        unit = "meV" if "(meV)" in x_label else "eV" if "(eV)" in x_label else ""
+        factor, displayed = energy_display_scale(x_vals, unit)
+        x_vals = np.asarray(x_vals) * factor
+        if unit:
+            x_label = x_label.replace(f"({unit})", f"({displayed})")
+    if y_vals is not None:
+        unit = "meV" if "(meV)" in y_label else "eV" if "(eV)" in y_label else ""
+        factor, displayed = energy_display_scale(y_vals, unit)
+        y_vals = np.asarray(y_vals) * factor
+        if unit:
+            y_label = y_label.replace(f"({unit})", f"({displayed})")
     mapped, vmin, vmax = apply_display_norm(image, norm_mode=norm_mode, percentile=percentile)
 
     ny, nx = image.shape[:2]
     extent = None
-    if x_vals is not None and y_vals is not None and len(x_vals) >= 2 and len(y_vals) >= 2:
-        dx = float(x_vals[1] - x_vals[0])
-        dy = float(y_vals[1] - y_vals[0])
+    if x_vals is not None and y_vals is not None and len(x_vals) >= 1 and len(y_vals) >= 1:
+        dx = float(x_vals[1] - x_vals[0]) if len(x_vals) >= 2 else 1.
+        dy = float(y_vals[1] - y_vals[0]) if len(y_vals) >= 2 else 1.
         extent = [
             float(x_vals[0] - dx / 2.0),
             float(x_vals[-1] + dx / 2.0),
@@ -261,6 +273,17 @@ def apply_energy_display_weight(
     return y, "Counts / Intensity (a.u.)"
 
 
+def energy_display_scale(values, unit):
+    """Convert only known eV/meV display coordinates; never infer scientific units."""
+    finite = np.asarray(values)[np.isfinite(values)]
+    if unit not in ("eV", "meV") or not finite.size:
+        return 1., unit
+    ev = finite * (.001 if unit == "meV" else 1.)
+    display_unit = "eV" if np.max(np.abs(ev)) >= 1. else "meV"
+    return (1000. if unit == "eV" and display_unit == "meV" else
+            .001 if unit == "meV" and display_unit == "eV" else 1.), display_unit
+
+
 def make_spectra_figure(
     e: np.ndarray,
     curves: dict[str, np.ndarray],
@@ -287,6 +310,9 @@ def make_spectra_figure(
             mask = np.ones(len(e), dtype=bool)
 
     ex = e[mask]
+    native_unit = "meV" if "(meV)" in e_label else "eV" if "(eV)" in e_label else "ch"
+    display_factor, display_unit = energy_display_scale(ex, native_unit)
+    display_label = e_label.replace(f"({native_unit})", f"({display_unit})")
     y_label = "Intensity (counts)"
     trace_curves: dict[str, list[float | None]] = {}
 
@@ -301,12 +327,12 @@ def make_spectra_figure(
         color = CURVE_COLORS[idx % len(CURVE_COLORS)]
         ls = "--" if ("背景" in label or "Background" in label or "Fit" in label) else "-"
         lw = 1.35 if ls == "--" else 1.65
-        ax.plot(ex, yw_shifted, label=label, color=color, linestyle=ls, linewidth=lw)
+        ax.plot(ex * display_factor, yw_shifted, label=label, color=color, linestyle=ls, linewidth=lw)
         trace_curves[label] = [round(float(v), 5) if np.isfinite(v) else None for v in yw_shifted]
 
     if shaded_windows:
         for w_lo, w_hi, w_color in shaded_windows:
-            ax.axvspan(w_lo, w_hi, color=w_color, alpha=0.16)
+            ax.axvspan(w_lo * display_factor, w_hi * display_factor, color=w_color, alpha=0.16)
 
     if log_y:
         ax.set_yscale("log")
@@ -314,7 +340,12 @@ def make_spectra_figure(
         ax.axhline(0.0, color="#D4D4D8", linewidth=0.8, zorder=0)
 
     ax.set_title(title, fontsize=10.5, fontweight="bold", color="#18181B", pad=8)
-    ax.set_xlabel(e_label, fontsize=9, color="#3F3F46")
+    ax.set_xlabel(display_label, fontsize=9, color="#3F3F46")
+    finite_x = ex[np.isfinite(ex)]
+    if finite_x.size > 1:
+        # NaN prediction tails must not silently shorten the displayed measurement axis.
+        bounds = e_range if e_range is not None else (float(np.min(finite_x)), float(np.max(finite_x)))
+        ax.set_xlim(bounds[0] * display_factor, bounds[1] * display_factor)
     y_label = y_label_override or y_label
     ax.set_ylabel(y_label, fontsize=9, color="#3F3F46")
     ax.tick_params(labelsize=8, colors="#52525B")
@@ -324,8 +355,8 @@ def make_spectra_figure(
 
     interactive = {
         "kind": "spectrum_1d",
-        "x": [round(float(v), 4) for v in ex],
-        "x_label": e_label,
+        "x": [round(float(v * display_factor), 6) for v in ex],
+        "x_label": display_label,
         "y_label": y_label,
         "curves": trace_curves,
     }

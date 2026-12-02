@@ -64,6 +64,179 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_local_spectrum_endpoint_and_absolute_background_windows(self):
+        recipe = self.engine.export_recipe_dict()
+        try:
+            self.request("/api/recipes/load", {"recipe": {"nodes": [
+                {"node_id": "local", "block_id": "ingest_synchronized", "parent_id": None}]}})
+            pkt = self.engine.cached_packets["local"]
+            point = {axis: 0 for axis in pkt.axes if axis not in ("E", "q")}
+            result = self.request("/api/nodes/local/spectrum", point)
+            self.assertEqual(result["indices"], point)
+            self.assertTrue(result["haadf"]["data_url"].startswith("data:image/png;base64,"))
+            np.testing.assert_allclose(result["curves"]["原始谱"], pkt.data[0, 0])
+            factor = 1000. if pkt.coords["E"].unit == "eV" else 1.
+            e = pkt.axis_values("E") * factor
+            windows = [[float(e[20]), float(e[50])], [float(e[70]), float(e[100])]]
+            added = self.request("/api/nodes", {"parent_id": "local", "block_id": "powerlaw_background",
+                                                "params": {"primary_windows": windows}})
+            nid = added["added_node_id"]
+            node = next(n for n in added["state"]["nodes"] if n["node_id"] == nid)
+            self.assertTrue(node["spectrum_preview"])
+            self.assertEqual(node["window_editor"]["primary"], windows)
+            self.assertNotIn("powerlaw_net_element_map", [f["slot_id"] for f in node["figures"]])
+            preview = self.request(f"/api/nodes/{nid}/spectrum", point)
+            self.assertEqual(set(preview["curves"]), {"原始谱", "拟合谱", "残差"})
+            a, b, residual = (np.array(preview["curves"][key], dtype=float) for key in ("原始谱", "拟合谱", "残差"))
+            np.testing.assert_allclose(a - b, residual, equal_nan=True)
+            before = self.engine.export_recipe_dict()
+            self.request(f"/api/nodes/{nid}/spectrum", {**point, "x": 1})
+            self.assertEqual(self.engine.export_recipe_dict(), before)
+            with self.assertRaises(HTTPError) as invalid:
+                self.request(f"/api/nodes/{nid}/spectrum", {"x": -1})
+            self.assertEqual(invalid.exception.code, 400)
+            invalid.exception.close()
+        finally:
+            self.engine.load_recipe_dict(recipe)
+
+    def test_momentum_import_endpoint_returns_local_eq_map_without_mutating_workflow(self):
+        with tempfile.TemporaryDirectory() as folder:
+            isolated = WorkbenchEngine(folder)
+            item = next(item for item in scan_synchronized_directory(self.module.DATA_DIR) if item.modality == 'EELS Image')
+            # Import only: this synthetic demo's HAADF intentionally has a different grid.
+            isolated._create_node('ingest_synchronized', None, explicit_id='momentum')
+            isolated.set_dataset(item)
+            with patch.object(self.module, 'engine', isolated):
+                self.request('/api/recipes/load', {'recipe': {'nodes': [
+                    {'node_id': 'momentum', 'block_id': 'ingest_synchronized', 'parent_id': None}]}})
+                packet = isolated.cached_packets['momentum']
+                before = isolated.export_recipe_dict()
+                first = self.request('/api/nodes/momentum/spectrum', {'z': 0})
+                second = self.request('/api/nodes/momentum/spectrum', {'indices': {'z': 1}})
+                for index, result in enumerate((first, second)):
+                    self.assertEqual(result['indices'], {'z': index})
+                    self.assertEqual([a['name'] for a in result['axes']], ['z'])
+                    self.assertNotIn('curves', result)
+                    self.assertEqual(result['eq_map']['width'], packet.data.shape[packet.axes.index('E')])
+                    self.assertEqual(result['eq_map']['height'], packet.data.shape[packet.axes.index('q')])
+                    self.assertTrue(result['eq_map']['data_url'].startswith('data:image/png;base64,'))
+                    self.assertIsNone(result['haadf'])
+                    self.assertIn('不匹配', result['note'])
+                self.assertNotEqual(first['eq_map']['data_url'], second['eq_map']['data_url'])
+                self.assertEqual(isolated.export_recipe_dict(), before)
+                self.assertIs(isolated.cached_packets['momentum'], packet)
+
+    def test_import_assembly_dm4_clear_and_read_only_fit_preview_over_real_http(self):
+        from tests.test_import_data import synthetic_dm4
+        from workbench.import_data import read_imports
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "data"; folder.mkdir()
+            isolated = WorkbenchEngine(temporary)
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=folder):
+                def upload(files):
+                    boundary = "workbench-import-synthetic-boundary"
+                    chunks = [f'--{boundary}\r\nContent-Disposition: form-data; name="stage"\r\n\r\ntrue\r\n'.encode()]
+                    for name, payload in files.items():
+                        chunks.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode(), payload, b'\r\n'])
+                    chunks.append(f'--{boundary}--\r\n'.encode())
+                    req = Request(self.origin + "/api/upload-files", data=b"".join(chunks), method="POST",
+                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+                    with urlopen(req, timeout=30) as response:
+                        return json.loads(response.read())
+                def npy(array):
+                    buffer = io.BytesIO(); np.save(buffer, array); return buffer.getvalue()
+                eels = "Sequence Synchronized EELS 992.npy"
+                haadf = "Sequence Synchronized HAADF 992.npy"
+                ejson, hjson = str(Path(eels).with_suffix('.json')), str(Path(haadf).with_suffix('.json'))
+                meta = json.dumps({'dimensional_calibrations': [
+                    {'scale': .5, 'offset': 0, 'units': 'nm'}, {'scale': .5, 'offset': 0, 'units': 'nm'},
+                    {'scale': 1, 'offset': -100, 'units': 'meV'}]}).encode()
+                upload({ejson: meta})
+                selection = {'combination': 'paired', 'file_format': 'npy', 'anchor': ejson}
+                missing = self.request('/api/imports/resolve', selection)
+                self.assertFalse(missing['complete'])
+                self.assertEqual(set(missing['missing']), {'eels', 'haadf', 'haadf_json'})
+                energy = np.arange(-100., 101.)
+                cube = np.broadcast_to(np.exp(7 - .0001 * energy ** 2), (2, 3, len(energy))).copy()
+                upload({eels: npy(cube), haadf: npy(np.arange(6.).reshape(2, 3)), hjson: b'{}'})
+                matched = self.request('/api/imports/resolve', selection)
+                self.assertTrue(matched['complete'])
+                applied = self.request('/api/imports/apply', selection)
+                root = applied['node_id']
+                self.assertEqual(len(applied['state']['nodes']), 1)
+                child = self.request('/api/nodes', {'parent_id': root, 'block_id': 'eels_spatial_integrate'})['added_node_id']
+                fit = self.request('/api/nodes', {'parent_id': root, 'block_id': 'zlp_exppoly2',
+                    'params': {'primary_windows': [[-60., -20.], [20., 60.]]}})['added_node_id']
+                before = isolated.export_recipe_dict()
+                packets = dict(isolated.cached_packets)
+                preview = self.request(f'/api/nodes/{fit}/spectrum', {'indices': {'y': 0, 'x': 1},
+                    'primary_windows': [[-55., -15.], [15., 55.]]})
+                self.assertTrue(preview['preview_only'])
+                self.assertEqual(isolated.export_recipe_dict(), before)
+                for nid, packet in packets.items():
+                    self.assertIs(isolated.cached_packets[nid], packet)
+                terminal = self.request('/api/endpoints', {})['added_node_id']
+                self.assertEqual(set(isolated._dependencies(isolated.nodes[terminal])), {child, fit})
+                only_haadf = self.request('/api/imports/apply', {'combination': 'haadf', 'file_format': 'npy',
+                    'anchor': hjson, 'node_id': root})['state']
+                self.assertNotIn('E', next(n for n in only_haadf['nodes'] if n['node_id'] == root)['axes'])
+                self.assertTrue(next(n for n in only_haadf['nodes'] if n['node_id'] == child)['unavailable'])
+                self.assertIn(child, isolated.nodes)  # incompatible old branch retained, not deleted
+                with self.assertRaises(HTTPError) as error:
+                    self.request('/api/workflow/clear', {'confirm': False})
+                self.assertEqual(error.exception.code, 400); error.exception.close()
+                self.assertTrue(isolated.nodes)
+                self.assertEqual(self.request('/api/workflow/clear', {'confirm': True})['state']['nodes'], [])
+                self.assertTrue((folder / eels).is_file())
+                source = Path(temporary) / 'synthetic.dm4'
+                synthetic_dm4(source, np.arange(24.).reshape(3, 8))
+                upload({'arbitrary-name.dm4': source.read_bytes()})
+                dm4 = self.request('/api/imports/apply', {'combination': 'eels', 'file_format': 'dm4',
+                    'anchor': 'arbitrary-name.dm4'})
+                packet = isolated.cached_packets[dm4['node_id']]
+                self.assertEqual(packet.coords['E'].unit, 'eV')
+                self.assertAlmostEqual(packet.coords['E'].offset, -12.5e-6)
+                self.assertTrue(any(item.eels_path.name == 'arbitrary-name.dm4' for item in read_imports(folder)))
+                boot = self.request('/api/bootstrap')
+                self.assertIn(dm4['state']['active_dataset']['group_key'], [d['group_key'] for d in boot['datasets']])
+
+    def test_pearson_drag_preview_and_committed_curve_agree_over_real_http(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'sample_data'; folder.mkdir()
+            e = np.arange(-70., 71.)
+            data = np.stack([12 + (700 + 100 * i) * (1 + ((e - i) / (4 + i)) ** 2) ** -2
+                             for i in range(6)]).reshape(2, 3, len(e))
+            stem = folder / 'Sequence Synchronized EELS 984'
+            np.save(str(stem) + '.npy', data)
+            Path(str(stem) + '.json').write_text(json.dumps({'spatial_calibrations': [
+                {'offset': 0., 'scale': 1., 'units': 'px'},
+                {'offset': 0., 'scale': 1., 'units': 'px'},
+                {'offset': -70., 'scale': 1., 'units': 'meV'}]}))
+            isolated = WorkbenchEngine(temporary)
+            root = isolated.add_root_block(item=scan_synchronized_directory(folder)[0])
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, ROOT_DIR=Path(temporary)):
+                fit = self.request('/api/nodes', {'parent_id': root.node_id, 'block_id': 'pearson_background'})['added_node_id']
+                child = self.request('/api/nodes', {'parent_id': fit, 'block_id': 'eels_spatial_integrate'})['added_node_id']
+                packet = isolated.cached_packets[fit]
+                point = {a: 0 for a in packet.axes if a != 'E'}
+                for windows in ([[-35., -8.], [12., 40.]], [[-25., -5.], [15., 35.]]):
+                    before, descendant = isolated.export_recipe_dict(), isolated.cached_packets[child]
+                    preview = self.request(f'/api/nodes/{fit}/spectrum', {'indices': point, 'primary_windows': windows})
+                    self.assertEqual(isolated.export_recipe_dict(), before)
+                    self.assertIs(isolated.cached_packets[child], descendant)
+                    response = self.request(f'/api/nodes/{fit}/params', {'params': {
+                        'primary_windows': windows, 'window_mode': 'manual'}}, method='PATCH')
+                    node = next(n for n in response['state']['nodes'] if n['node_id'] == fit)
+                    self.assertEqual(node['params_values']['primary_windows'], windows)
+                    self.assertEqual(node['window_editor']['primary'], windows)
+                    self.assertIn(child, response['update']['recomputed_nodes'])
+                    committed = self.request(f'/api/nodes/{fit}/spectrum', point)
+                    self.assertEqual(preview['fit_scope'], committed['fit_scope'])
+                    self.assertEqual(committed['fit_scope'], 'pooled_shape_local_scale')
+                    self.assertEqual(preview['curves'], committed['curves'])
+                    self.assertEqual(preview['display'], committed['display'])
+                self.assertFalse(list(Path(temporary).rglob('*.workflow.json')))
+
     def test_alignment_reference_vacuum_default_manual_auto_and_real_exports(self):
         recipe = self.engine.export_recipe_dict()
         original = self.engine.active_dataset
@@ -102,8 +275,8 @@ class WorkflowHTTPTests(unittest.TestCase):
             vid = added["added_node_id"]
             node = next(n for n in added["state"]["nodes"] if n["node_id"] == vid)
             self.assertFalse(node["unavailable"])
-            self.assertEqual(node["window_editor"]["primary"], [[-30., 30.]])
-            self.assertEqual(node["params_values"]["window_mode"], "default")
+            self.assertEqual(node["window_editor"]["primary"], [[-30., 0.], [0., 30.]])
+            self.assertEqual(node["params_values"]["window_mode"], "split")
             self.assertTrue(node["figures"][0]["data_url"].startswith("data:image/png;base64,"))
             modified = self.request(f"/api/nodes/{vid}/params", {"params": {
                 "primary_windows": "-30..-10, 10..30", "window_mode": "manual", "show_fit": True}}, method="PATCH")["state"]
@@ -243,7 +416,9 @@ class WorkflowHTTPTests(unittest.TestCase):
         sink = self.request("/api/endpoints", {"params": {"formats": ["pptx", "png"], "figure_keys": [f"{comp_id}::cross_branch_overlay"]}})
         terminal = next(n for n in sink["state"]["nodes"] if n["node_id"] == sink["added_node_id"])
         self.assertTrue(terminal["is_endpoint"])
-        self.assertEqual(set(terminal["input_ids"]), {n["node_id"] for n in sink["state"]["nodes"] if not n["is_endpoint"]})
+        producers = [n for n in sink["state"]["nodes"] if not n["is_endpoint"]]
+        upstream = {dep for n in producers for dep in n["input_ids"]}
+        self.assertEqual(set(terminal["input_ids"]), {n["node_id"] for n in producers if n["node_id"] not in upstream})
         self.assertFalse(self.request(f"/api/catalog/{sink['added_node_id']}")["blocks"])
         archive = self.request("/api/play", {}, binary=True)
         with zipfile.ZipFile(io.BytesIO(archive)) as zf:

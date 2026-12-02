@@ -7,7 +7,7 @@ description: Author, verify, and promote modular STEM-EELS Scratch blocks or com
 ## 1. 标准数据包契约 (`DataPacket`)
 每个积木接收上游 `pkt: DataPacket`，可通过以下标准接口访问数据与物理坐标（无需猜维度序号）：
 - `pkt.axes`: 语义轴列表，例如 `["y", "x", "E"]`、`["z", "q", "E"]` 或 `["E"]`
-- `pkt.data`: 主科学数组 (`float64`，缺测/越界支持域严格用 `np.nan` 表示)
+- `pkt.data`: 主科学数组（显式科学算子沿用 `float64`；原始 NPY 导入可为只读原 dtype 映射），缺测/越界支持域严格用 `np.nan` 表示
 - `pkt.axis_values("E")`: 获取指定轴的一维物理坐标数组（自动应用 `offset` 与 `scale`）
 - `pkt.axis_label("E")`: 带单位的标准坐标轴标签
 - `pkt.haadf`: 同谱配对 HAADF 二维数组（可能为 `None`）
@@ -49,8 +49,8 @@ BLOCK_SPEC = BlockDefinition(
 
 界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
 
-共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道，可手动多段或在积分谱用0/1/2阶差分辅助避峰。主/替代窗旧配方保持，替代窗可选，不虚构敏感性证据；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
-- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): 三类同步采集正则配对与标尺解析；可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定已导入来源，适用于跨文件分支对比。
+共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开静止2秒/切块再正式提交下游。主/替代窗旧配方保持，替代窗可选，不虚构敏感性证据；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
+- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): 单EELS/单HAADF/配对、NPY+JSON或实际DM4解码；双向同名/同步名自动匹配一次，缺失可补传或手动指定，原数组不覆盖。启动不自动读取实验数组；可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定已导入来源，适用于跨文件分支对比。
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；仅对齐后图 + shift trace 两张图，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): 普通 EELS 零峰校准；含 q 轴时逐位置、逐动量点寻峰归零，默认预览校准后 q–E 图；七点对数二次寻峰与非循环插值，失败谱标记需复核；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
@@ -59,8 +59,8 @@ BLOCK_SPEC = BlockDefinition(
 - `auto_partition` (自动分区, 分类 `partition`): 分区数为提交式整数输入，范围仍为 2–5；HAADF 分位数或谱聚类，执行后自动生成独立 area 输出；方法降级须提示复核
 - `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留原维度、区外 NaN；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`
 - `cross_branch_compare` (分支对比, 分类 `partition`): 主输入 + `ref_node_ids` 多头输入；兼容旧 `ref_node_id`，按所有输入拓扑重算，禁止循环引用；UI 独立浮动、按输入中心避让布局和最近边缘端口虚线连接，不改配方依赖
-- `export_sink` (终点, 分类 `output`，旧 ID 保留): 从“＋终点”创建右侧统一出口，自动依赖所有非终点节点；只收集图件，不合并科学数组。删除处理分支不会删除终点配置；保留失效图件引用以披露。`formats`、`scope`、`figure_keys`、`report_name` 及 Play 导出语义不变。定义：`workbench/scratch_blocks/export_sink.py`
-- `powerlaw_background` (幂律 Power-Law 扣背景与成图, 分类 `spectral` / 背底扣除): 前置幂律背景拟合与净信号成图
+- `export_sink` (终点, 分类 `output`，旧 ID 保留): 从“＋终点”创建右侧统一出口，直接依赖各分支末端（祖先通过处理边间接依赖），不再重复连接全部祖先；只收集图件，不合并科学数组。删除处理分支不会删除终点配置；保留失效图件引用以披露。`formats`、`scope`、`figure_keys`、`report_name` 及 Play 导出语义不变。定义：`workbench/scratch_blocks/export_sink.py`
+- `powerlaw_background` (幂律背景扣除, 分类 `spectral` / 背底扣除): 绝对能量多窗前置幂律背景拟合；显示名 C·E^(−r)，不集成能窗成图
 - `pearson_background` (Pearson VII 弹性峰包络扣除, 分类 `zlp` / 背底扣除·零峰): 有界阻尼软 L1 弹性尾扣除与双极残差图
 - `zlp_toolbox_pearson` (Toolbox Pearson, 分类 `zlp`): 独立逐谱 FWHM 模型、sqrt(abs(E)) 权重、过拟合惩罚；不是 pooled Pearson。定义：`workbench/scratch_blocks/zlp_toolbox_pearson.py`
 - `zlp_exppoly2` / `zlp_exppoly3` / `zlp_exppoly4` (ExpPoly 2/3/4, 分类 `zlp`): 正侧带 log 多项式拟合，不制造小正数。定义：对应 `workbench/scratch_blocks/zlp_exppoly*.py`

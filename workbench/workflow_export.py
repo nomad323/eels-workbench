@@ -6,6 +6,7 @@ import json
 import zipfile
 
 from .exporter import build_accumulated_pptx, build_interactive_html_report
+from .block_spec import BLOCK_REGISTRY
 
 
 def _safe_name(value):
@@ -25,6 +26,8 @@ def build_workflow_exports(engine, datasets):
         raise ValueError("每个终点至少需要一张图；请勾选图件或在终点内单独选择")
     union = set().union(*selections.values())
     batch = any(node.params["scope"] == "batch" for node in terminals)
+    if batch and not any(BLOCK_REGISTRY[n.block_id].is_root and not n.params.get("dataset_key") for n in engine.nodes.values()):
+        raise ValueError("所有起点均为固定来源，无法批量重放；请改用当前样品范围，避免重复导出同一份数据")
     items = [item for item in datasets if item.modality == engine.active_dataset.modality] if batch else []
     by_key = {item.group_key: item for item in items}
     by_key[engine.active_dataset.group_key] = engine.active_dataset

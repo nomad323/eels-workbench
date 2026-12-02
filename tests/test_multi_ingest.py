@@ -55,7 +55,7 @@ class MultiIngestTests(unittest.TestCase):
         np.testing.assert_array_equal(self.engine.cached_packets[self.primary.node_id].data, primary.data * 2)
         state = {n["node_id"]: n for n in self.engine.serialize_state()["nodes"]}
         self.assertEqual(state[extra.node_id]["dataset"]["group_key"], self.items[2].group_key)
-        self.assertFalse(state[self.primary.node_id]["can_delete"])
+        self.assertTrue(state[self.primary.node_id]["can_delete"])
         self.assertTrue(state[extra.node_id]["can_delete"])
 
     def test_cross_file_comparison_invalidates_references_and_pins_source_during_batch_replay(self):
@@ -83,8 +83,21 @@ class MultiIngestTests(unittest.TestCase):
         self.engine.delete_subtree(extra.node_id)
         self.assertEqual(set(self.engine.nodes), {self.primary.node_id})
         self.assertNotIn(compare.node_id, self.engine.cached_packets)
-        with self.assertRaises(ValueError):
-            self.engine.delete_subtree(self.primary.node_id)
+        self.engine.delete_subtree(self.primary.node_id)
+        self.assertFalse(self.engine.nodes)
+
+    def test_deleting_primary_keeps_survivor_pinned_and_rejects_fake_batch_replays(self):
+        from workbench.workflow_export import build_workflow_exports
+        extra = self.extra()
+        terminal = self.engine.add_endpoint({'scope': 'batch'})
+        pinned = extra.params['dataset_key']
+        self.engine.delete_subtree(self.primary.node_id)
+        self.assertIn(extra.node_id, self.engine.nodes)
+        self.assertEqual(self.engine.nodes[extra.node_id].params['dataset_key'], pinned)
+        self.assertEqual(self.engine.active_dataset.group_key, pinned)
+        self.assertEqual(self.engine.nodes[terminal.node_id].parent_id, extra.node_id)
+        with self.assertRaisesRegex(ValueError, '固定来源'):
+            build_workflow_exports(self.engine, self.items)
 
     def test_missing_fixed_source_and_key_collision_fail_without_retargeting_or_partial_graph_changes(self):
         extra = self.extra()

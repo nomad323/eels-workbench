@@ -273,20 +273,20 @@ class WorkflowBlockTests(unittest.TestCase):
             self.engine.add_child_block(sink.node_id, "eels_spatial_integrate")
         self.assertFalse(list(self.engine.workspace_dir.glob("*.zip")))
 
-    def test_endpoint_collects_all_producers_dynamically_and_light_edits_keep_the_count(self):
+    def test_endpoint_connects_only_terminal_frontier_and_light_edits_keep_the_count(self):
         original = self.engine.cached_packets[self.root.node_id]
         terminal = self.engine.add_endpoint({"report_name": "Unified", "formats": ["png"]})
         child = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
         self.assertIs(self.engine.cached_packets[self.root.node_id], original)
-        self.assertEqual(set(self.engine._dependencies(terminal)), {self.root.node_id, child.node_id})
+        self.assertEqual(set(self.engine._dependencies(terminal)), {child.node_id})
         second = self.engine.add_endpoint()
         self.assertNotIn(second.node_id, self.engine._dependencies(terminal))
         self.engine.update_node_params(terminal.node_id, {"report_name": "Edited"})
-        self.assertEqual(self.engine.cached_results[terminal.node_id].metrics["接收块数"], 2)
+        self.assertEqual(self.engine.cached_results[terminal.node_id].metrics["接收块数"], 1)
         ui = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == terminal.node_id)
         self.assertTrue(ui["is_endpoint"])
         self.assertEqual(ui["title"], "终点")
-        self.assertEqual(set(ui["input_ids"]), {self.root.node_id, child.node_id})
+        self.assertEqual(set(ui["input_ids"]), {child.node_id})
         with self.assertRaises(ValueError):
             self.engine.insert_on_edge(child.node_id, terminal.node_id, "eels_spatial_integrate")
         with self.assertRaises(ValueError):
@@ -319,7 +319,7 @@ class WorkflowBlockTests(unittest.TestCase):
         order = self.engine._topological_order()
         self.assertLess(order.index(area5), order.index(terminal.node_id))
         self.assertIn(area5, self.engine._dependencies(terminal))
-        self.assertEqual(self.engine.cached_results[terminal.node_id].metrics["接收块数"], len(self.engine.nodes)-1)
+        self.assertEqual(self.engine.cached_results[terminal.node_id].metrics["接收块数"], 5)
         self.engine.update_node_params(part.node_id, {"n_regions": 3})
         self.assertTrue(self.engine.cached_packets[area5].meta["unavailable"])
         self.assertFalse(self.engine.cached_packets[terminal.node_id].meta.get("unavailable", False))

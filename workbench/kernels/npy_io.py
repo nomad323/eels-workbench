@@ -1,4 +1,4 @@
-"""Safe NPY (v1/v2/v3), sidecar JSON calibration, DM4 fallback, and synchronized regex pairing."""
+"""Safe NPY (v1/v2/v3), sidecar JSON calibration and synchronized source-file pairing."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -57,12 +57,20 @@ def read_exact(fp, n: int) -> bytes:
     return b"".join(chunks)
 
 
-def load_npy_safe(path: str | Path) -> np.ndarray:
-    """Load numeric C-order NPY safely without pickle execution."""
+def load_npy_safe(path: str | Path, *, mmap: bool = False) -> np.ndarray:
+    """Load safe numeric C-order NPY; optional read-only native-dtype mapping for UI imports."""
     p = Path(path)
     with p.open("rb") as fp:
         shape, dtype = read_npy_header(fp)
-        raw = read_exact(fp, math.prod(shape) * dtype.itemsize)
+        size = math.prod(shape) * dtype.itemsize
+        if mmap:
+            if p.stat().st_size < fp.tell() + size:
+                raise OSError("Truncated NPY data")
+            if not size:
+                empty = np.empty(shape, dtype=dtype); empty.setflags(write=False)
+                return empty
+            return np.memmap(p, dtype=dtype, mode="r", offset=fp.tell(), shape=shape, order="C")
+        raw = read_exact(fp, size)
     return np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float64, copy=True)
 
 
@@ -219,6 +227,12 @@ class PairedAcquisitionItem:
             "has_eels_json": self.eels_json is not None,
             "haadf_file": self.haadf_path.name if self.haadf_path else None,
             "has_haadf_json": self.haadf_json is not None,
+            "combination": "haadf" if self.modality == "HAADF" else "paired" if self.haadf_path else "eels",
+            "file_format": self.eels_path.suffix.lower().lstrip("."),
+            "files": {"eels": self.eels_path.name if self.modality != "HAADF" else "",
+                      "eels_json": self.eels_json.name if self.eels_json and self.modality != "HAADF" else "",
+                      "haadf": self.haadf_path.name if self.haadf_path else "",
+                      "haadf_json": self.haadf_json.name if self.haadf_json else ""},
         }
 
 

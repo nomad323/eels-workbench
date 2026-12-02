@@ -543,6 +543,39 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
   display: block;
 }
 
+.import-options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.import-options label, .import-file-role label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.import-options select, .import-file-role select { width: 100%; min-width: 0; }
+.import-file-role { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 4px; margin: 6px 0; }
+.import-check { display: flex; align-items: center; gap: 4px; font-size: 11px; }
+.import-check[hidden] { display: none; }
+.import-dm4-options { font-size: 11px; }
+.import-dm4-options summary { cursor: pointer; overflow-wrap: anywhere; }
+.import-dm4-options label { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin: 4px 0; }
+.import-dm4-options label[hidden] { display: none; }
+.import-dm4-options input { width: 64px; min-width: 0; }
+.import-help, .import-status { font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; margin: 5px 0; }
+.import-help { color: var(--text-muted); }
+.import-status.is-error { color: #b91c1c; }
+.block-card.linked-view-card { display: block; overflow: auto; }
+.spectrum-view { padding: 4px 10px; min-width: 0; }
+.source-figure-previews[open] .figures-list { height: 240px; }
+.spectrum-guide, .spectrum-status { font-size: 11px; margin: 2px 0; color: var(--text-secondary); }
+.spectrum-position-controls { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; }
+.spectrum-position-controls input { width: 65px; }
+.linked-spectrum-plots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 8px; }
+.linked-spectrum-plots.without-haadf { grid-template-columns: minmax(0, 1fr); }
+.haadf-point-view { min-width: 0; }
+.haadf-point-view[hidden] { display: none; }
+.haadf-point-view svg { width: 100%; max-height: 245px; display: block; touch-action: none; cursor: crosshair; }
+.local-spectrum-plot { width: 100%; max-height: 270px; display: block; touch-action: none; }
+.local-spectrum-plot text { font-size: 12px; }
+.fit-window-band { cursor: grab; }
+.fit-window-handle { cursor: ew-resize; }
+.fit-window-handle:focus { stroke: #0f172a; stroke-width: 2; }
+.fit-window-label { pointer-events: none; }
+.source-figure-previews > summary { cursor: pointer; font-size: 11px; padding: 5px 10px; color: var(--text-secondary); }
+
 @media (max-width: 1100px) {
   .node-inspector { flex-basis: 280px; }
   .workflow-node-card { width: 150px; }

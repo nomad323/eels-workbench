@@ -239,6 +239,7 @@ def fit_powerlaw_background(
     e: np.ndarray,
     spectra: np.ndarray,
     bg_window: tuple[float, float],
+    *, bg_windows: list[tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Vectorized log-linear Power-Law background A * E^(-r) across 1D/2D/3D spectra."""
     e = np.asarray(e, dtype=np.float64)
@@ -253,6 +254,12 @@ def fit_powerlaw_background(
         e_eff, lo_eff, hi_eff = e, lo, hi
 
     mask = (e_eff >= lo_eff) & (e_eff <= hi_eff)
+    if bg_windows is not None:
+        if any(a <= 0 or a >= b or not np.isfinite([a, b]).all() for a, b in bg_windows):
+            raise ValueError("Power-law 绝对拟合窗须满足 0 < 起点 < 终点")
+        mask = np.zeros(e.shape, bool)
+        for a, b in bg_windows:
+            mask |= (e >= a) & (e <= b)
     if np.count_nonzero(mask) < 4:
         raise ValueError("Power-law fit window must contain at least 4 channels")
 
@@ -267,6 +274,19 @@ def fit_powerlaw_background(
     ly = np.log(pos_sub)
     ly_mean = np.mean(ly, axis=-1, keepdims=True)
     slope = np.sum((ly - ly_mean) * dx[None, :], axis=-1) / max(denom, 1e-12)
+    # Absolute multi-window fits preserve missing/nonpositive support instead of
+    # manufacturing positive observations. The legacy single-window path stays replayable.
+    if bg_windows is not None:
+        valid = np.isfinite(sub) & (sub > 0)
+        n = valid.sum(axis=1)
+        xmean = np.divide((valid * lx).sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
+        logs = np.log(np.where(valid, sub, 1.))
+        ymean = np.divide(logs.sum(axis=1), n, out=np.full(len(flat), np.nan), where=n >= 4)
+        delta = lx[None, :] - xmean[:, None]
+        denominator = np.where(valid, delta ** 2, 0.).sum(axis=1)
+        slope = np.divide(np.where(valid, delta * (logs - ymean[:, None]), 0.).sum(axis=1), denominator,
+                          out=np.full(len(flat), np.nan), where=(n >= 4) & (denominator > 0))
+        lx_mean, ly_mean = xmean, ymean[:, None]
     # Constrain r = -slope > 0.1 for physical decaying tail
     r_exp = np.clip(-slope, 0.1, 12.0)
     log_a = ly_mean[:, 0] + r_exp * lx_mean
@@ -275,6 +295,8 @@ def fit_powerlaw_background(
     bg_flat = np.full_like(flat, np.nan)
     bg_eval = np.exp(log_a[:, None] - r_exp[:, None] * np.log(e_eff[None, eval_mask]))
     bg_flat[:, eval_mask] = bg_eval
+    if bg_windows is not None:
+        bg_flat[~np.isfinite(flat)] = np.nan
     net_flat = np.where(eval_mask[None, :], flat - bg_flat, np.nan)
 
     post_mask = e_eff > hi_eff
@@ -292,6 +314,8 @@ def fit_powerlaw_background(
             "median_exponent_r": float(np.nanmedian(r_exp)),
             "negative_post_edge_fraction": round(neg_frac, 4),
             "fit_channels": int(np.count_nonzero(mask)),
+            "parameters": np.stack([log_a, r_exp], axis=-1).reshape(arr.shape[:-1] + (2,)),
+            "energy_shift": 1. - min(0., float(e[0])) if lo <= 0 else 0.,
         },
     )
 

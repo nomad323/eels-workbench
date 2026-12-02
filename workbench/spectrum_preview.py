@@ -1,0 +1,188 @@
+"""Read-only, named-axis local spectra for the linked HAADF/window viewer.
+
+Only the selected trace or local q–E raster leaves the backend, never an
+experimental cube. Selection does not refit, integrate axes or mutate scientific
+packets. Unmatched HAADF grids are never presented as linked.
+"""
+import base64
+import io
+
+import numpy as np
+from matplotlib import colormaps
+from matplotlib.image import imsave
+
+from .kernels.npy_io import to_jsonable
+from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
+
+
+def supports_preview(block):
+    return block.block_id == "ingest_synchronized" or block.category in ("zlp", "spectral")
+
+
+def spatial_axes(pkt):
+    return [a for a in pkt.axes if a not in ("E", "q")]
+
+
+def select_indices(pkt, requested):
+    axes = [a for a in pkt.axes if a != "E"]
+    if not isinstance(requested, dict) or set(requested) - set(axes):
+        raise ValueError("预览位置须使用当前命名空间轴")
+    indices = {}
+    for axis in axes:
+        size = pkt.data.shape[pkt.axes.index(axis)]
+        value = requested.get(axis, size // 2)
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < size:
+            raise ValueError(f"{axis} 预览索引须为 0–{size - 1} 的整数")
+        indices[axis] = value
+    return indices
+
+
+def local_curve(pkt, array, indices, support=None):
+    if np.shape(array) != pkt.data.shape:
+        raise ValueError("预览数组与命名轴网格不匹配")
+    selection = tuple(indices[a] if a in indices else slice(None) for a in pkt.axes)
+    values = np.asarray(array)[selection]
+    if support is not None:
+        values = np.where(np.isfinite(np.asarray(support)[selection]), values, np.nan)
+    remaining = [a for a in pkt.axes if a not in indices]
+    values = np.moveaxis(values, remaining.index("E"), -1)
+    if values.ndim != 1:
+        raise ValueError("局部谱预览须显式选择所有非 E 轴，不自动积分")
+    return values
+
+
+def haadf_coordinate(pkt, axis):
+    current = pkt.coords.get(axis)
+    fallback = dict(offset=float(current.offset), scale=float(current.scale), unit=current.unit) if current else dict(offset=0., scale=1., unit="px")
+    own = pkt.meta.get("haadf_coordinates", {}).get(axis)
+    source = pkt.meta.get("source_spatial_coordinates", {}).get(axis)
+    if own is None:
+        return fallback
+    if current is not None and source and source["unit"] == current.unit and source["scale"]:
+        return dict(offset=own["offset"] + (current.offset - source["offset"]) / source["scale"] * own["scale"],
+                    scale=own["scale"] * current.scale / source["scale"], unit=own["unit"])
+    return dict(own)
+
+
+def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
+    """Encode display pixels only; missing support remains transparent."""
+    display = np.where(image > 0, image, np.nan) if norm_mode == "log" else image
+    mapped, lo, hi = apply_display_norm(display, norm_mode=norm_mode, percentile=percentile)
+    if norm_mode == "log" and np.isfinite(mapped).any():
+        mapped = np.log10(mapped)
+        lo, hi = float(np.log10(lo)), float(np.log10(hi))
+    if hi <= lo:
+        hi = lo + 1.
+    rgba = colormaps[cmap](np.clip((mapped - lo) / (hi - lo), 0, 1))
+    rgba[~np.isfinite(mapped), 3] = 0
+    buffer = io.BytesIO()
+    imsave(buffer, rgba, format="png", origin="upper")
+    return dict(data_url="data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
+                color_limits=[lo, hi], color_stops=[list(color[:3]) for color in colormaps[cmap](np.linspace(0, 1, 9))])
+
+
+def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5):
+    axes = spatial_axes(pkt)
+    shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes)
+    if pkt.haadf is None or pkt.haadf.shape != shape or not axes:
+        return None
+    # Last two spatial axes form the image; t and other leading axes remain explicit.
+    display = [a for a in axes if a != "t"][-2:]
+    if not display:
+        return None
+    image = pkt.haadf[tuple(indices[a] if a not in display else slice(None) for a in axes)]
+    if image.ndim == 1:
+        image = image[None, :]
+    raster = raster_view(image, cmap=cmap, percentile=percentile)
+    def coordinate(axis):
+        return haadf_coordinate(pkt, axis)
+    def label(axis):
+        original = pkt.axis_label(axis)
+        old_unit = pkt.coords[axis].unit if axis in pkt.coords else "px"
+        return original.replace(f"({old_unit})", f"({coordinate(axis)['unit']})")
+    return dict(**raster, x_axis=display[-1], y_axis=display[-2] if len(display) == 2 else None,
+                width=image.shape[1], height=image.shape[0],
+                x_coord=coordinate(display[-1]), y_coord=coordinate(display[-2]) if len(display) == 2 else dict(offset=0., scale=1., unit="px"),
+                x_label=label(display[-1]), y_label=label(display[-2]) if len(display) == 2 else "扫描行 (px)")
+
+
+def momentum_preview(pkt, requested, *, include_image=True, params=None):
+    """Import preview: select position/frame, retain every q and E channel."""
+    params = params or {}
+    indices = {a: i for a, i in select_indices(pkt, requested).items() if a != "q"}
+    selection = tuple(indices[a] if a in indices else slice(None) for a in pkt.axes)
+    remaining = [a for a in pkt.axes if a not in indices]
+    image = np.moveaxis(pkt.data[selection], (remaining.index("q"), remaining.index("E")), (0, 1))
+    energy = pkt.coords.get("E")
+    unit = energy.unit if energy else "ch"
+    factor, display_unit = energy_display_scale(pkt.axis_values("E"), unit)
+    q = pkt.coords.get("q")
+    mode = params.get("spectrum_scale", "linear")
+    raster = raster_view(image, cmap="viridis", norm_mode=mode, percentile=params.get("percentile", 99.5))
+    eq_map = dict(**raster, width=image.shape[1], height=image.shape[0],
+                  x_coord=dict(offset=(energy.offset if energy else 0.) * factor,
+                               scale=(energy.scale if energy else 1.) * factor, unit=display_unit),
+                  y_coord=dict(offset=q.offset if q else 0., scale=q.scale if q else 1., unit=q.unit if q else "px"),
+                  x_label=f"能量损失 ΔE ({display_unit})", y_label=pkt.axis_label("q"),
+                  color_label="asinh scaled" if mode == "asinh" else "log₁₀ intensity" if mode == "log" else "Intensity (a.u.)",
+                  norm_mode=mode)
+    result = dict(indices=indices, eq_map=eq_map,
+                  axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)], value=i) for a, i in indices.items()],
+                  note="局部 E–q 图（保留完整 q / E 轴，未做空间或动量积分；强度缩放仅用于显示）")
+    if mode == "log":
+        result["note"] += "；log 下非正强度不显示，科学数据保持不变"
+    if not np.isfinite(image).any():
+        result["note"] += "；当前位置无有效 EELS 支持，未补零或改选位置"
+    if include_image:
+        result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
+                                    percentile=params.get("percentile", 99.5))
+        if pkt.haadf is not None and result["haadf"] is None:
+            result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
+    return to_jsonable(result)
+
+
+def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None, momentum_map=False):
+    if momentum_map and "q" in pkt.axes:
+        return momentum_preview(pkt, requested, include_image=include_image, params=params)
+    params = params or {}
+    indices = select_indices(pkt, requested)
+    curves = {"原始谱": local_curve(raw, raw.data, indices)}
+    extrapolated = np.zeros(len(pkt.axis_values("E")), bool)
+    if background and pkt.background is not None and not pkt.meta.get("unavailable"):
+        from .fit_display import full_background_curve
+        scientific_bg = local_curve(pkt, pkt.background, indices)
+        view_bg = full_background_curve(pkt, indices)
+        curves["拟合谱"] = np.where(np.isfinite(curves["原始谱"]), view_bg, np.nan)
+        curves["残差"] = curves["原始谱"] - curves["拟合谱"]
+        extrapolated = np.isfinite(curves["拟合谱"]) & ~np.isfinite(scientific_bg)
+    coord = pkt.coords.get("E")
+    factor = 1000. if coord and coord.unit == "eV" else 1.
+    # Match all shared fitting windows, which are explicitly stored in meV.
+    unit = "meV" if coord and coord.unit in ("meV", "eV") else coord.unit if coord else "ch"
+    x = pkt.axis_values("E") * factor
+    display_factor, display_unit = energy_display_scale(x, unit)
+    residual_label = "Counts / Intensity (a.u.)"
+    if "残差" in curves:
+        curves["残差"], residual_label = apply_energy_display_weight(pkt.axis_values("E"), curves["残差"], params.get("weight_mode", "none"))
+    windows = pkt.meta.get("window_editor", {}).get("primary", [])
+    display_lo = max(float(np.min(x)), min(a for a, _ in windows)) if params.get("display_from_fit_start") and windows else float(np.min(x))
+    result = dict(indices=indices, x=x, curves=curves, energy_unit=unit,
+                  display=dict(x_factor=display_factor, energy_unit=display_unit, x_label=f"能量损失 ΔE ({display_unit})",
+                               y_label="Counts / Intensity (a.u.)", residual_label=residual_label,
+                               scale=params.get("spectrum_scale", "linear"), lo=display_lo, hi=float(np.max(x))),
+                  extrapolated=extrapolated,
+                  axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)],
+                             value=indices[a]) for a in indices],
+                  note="局部 EELS（位置与 q 均显式选择，未积分）" if "q" in pkt.axes else "局部 EELS（未做空间积分）")
+    if not np.isfinite(curves["原始谱"]).any():
+        result["note"] += "；当前位置无有效 EELS 支持，未补零或改选位置"
+    if np.any(extrapolated):
+        result["note"] += "；窗外模型为显示外推，不改变下游科学数组/有效域"
+    if pkt.meta.get("unavailable"):
+        result["note"] += "；拟合暂停 / 未配置，仅显示原谱"
+    if include_image:
+        result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
+                                    percentile=params.get("percentile", 99.5))
+        if pkt.haadf is not None and result["haadf"] is None:
+            result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
+    return to_jsonable(result)

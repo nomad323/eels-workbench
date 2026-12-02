@@ -83,10 +83,18 @@ class DataPacket:
 
     def claim_check_summary(self) -> dict[str, Any]:
         """Compact ~300-byte JSON Claim-Check summary safe for Pi Agent context (no raw arrays!)."""
-        finite = np.isfinite(self.data)
-        finite_frac = float(np.mean(finite)) if self.data.size else 0.0
-        val_min = float(np.nanmin(self.data)) if np.any(finite) else 0.0
-        val_max = float(np.nanmax(self.data)) if np.any(finite) else 0.0
+        # Stream metadata scans: importing a read-only 4D NPY must not allocate
+        # a cube-sized finite mask or an eager float64 copy just for the UI.
+        finite_count, val_min, val_max = 0, float("inf"), -float("inf")
+        if self.data.size:
+            for chunk in np.nditer(self.data, flags=["external_loop", "buffered"], order="K", buffersize=262144):
+                finite_count += int(np.count_nonzero(np.isfinite(chunk)))
+                if np.any(~np.isnan(chunk)):
+                    val_min = min(val_min, float(np.nanmin(chunk)))
+                    val_max = max(val_max, float(np.nanmax(chunk)))
+        finite_frac = finite_count / self.data.size if self.data.size else 0.0
+        if not finite_count:
+            val_min = val_max = 0.0
         ranges = {}
         for idx, ax in enumerate(self.axes):
             vals = self.axis_values(ax)
@@ -109,7 +117,7 @@ class DataPacket:
                 "axis_ranges": ranges,
                 "finite_support_fraction": round(finite_frac, 4),
                 "value_range": [round(val_min, 4), round(val_max, 4)],
-                "has_paired_haadf": self.haadf is not None,
+                "has_paired_haadf": self.haadf is not None and self.modality != "HAADF",
                 "haadf_shape": list(self.haadf.shape) if self.haadf is not None else None,
                 "mask_names": list(self.masks.keys()),
                 "series_names": list(self.series.keys()),

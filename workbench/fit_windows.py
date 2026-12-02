@@ -43,11 +43,22 @@ def parse_windows(value, name="拟合窗"):
     return [[float(a), float(b)] for a, b in value]
 
 
+def display_params(*, fitting=True):
+    params = [ParamSpec("spectrum_scale", "局部谱显示缩放", kind="select", tier="light", default="linear",
+                        description="仅主图区的局部查看器；节点导出图件保留原有图件设置。",
+                        options=[{"value": v, "label": v} for v in ("linear", "asinh", "log")])]
+    if fitting:
+        params.append(ParamSpec("display_from_fit_start", "从主拟合窗起点开始显示", kind="checkbox", tier="light", default=False,
+                                description="仅裁切显示范围，不改变拟合窗口、科学数组或有效域。默认显示完整测量能区。"))
+    return params
+
+
 def window_params():
-    return [
-        ParamSpec("window_mode", "选窗方式", kind="select", default="default", options=[
+    return display_params() + [
+        ParamSpec("window_mode", "选窗方式", kind="select", default="split", options=[
+            {"value": "split", "label": "默认：近端 / 远端双区间"},
             {"value": "default", "label": "默认：零点左右各30通道"},
-            {"value": "manual", "label": "手动：积分谱 / 区间输入"},
+            {"value": "manual", "label": "手动：主图拖窗 / 区间输入"},
             {"value": "auto", "label": "自动：积分谱差分避峰"}]),
         ParamSpec("primary_windows", "主拟合窗 (meV)", kind="windows", default="",
                   description="可增删多段起点/终点；也兼容旧配方的 JSON 区间。修改即转为手动。"),
@@ -76,7 +87,7 @@ def pooled_spectrum(pkt):
     data = np.moveaxis(pkt.data, pkt.axes.index("E"), -1).reshape(-1, len(pkt.axis_values("E")))
     finite = np.isfinite(data)
     count = finite.sum(axis=0)
-    return np.divide(np.where(finite, data, 0.).sum(axis=0), count,
+    return np.divide(np.where(finite, data, 0.).sum(axis=0, dtype=np.float64), count,
                      out=np.full(data.shape[-1], np.nan), where=count > 0)
 
 
@@ -99,7 +110,7 @@ def resolve_windows(pkt, params, *, positive_only=False):
     primary = parse_windows(params.get("primary_windows"), "主拟合窗")
     alternate = parse_windows(params.get("alternate_windows"), "替代拟合窗")
     mode = params.get("window_mode", "manual")  # absent key = explicit legacy semantics
-    if mode not in ("default", "manual", "auto", "legacy"):
+    if mode not in ("split", "default", "manual", "auto", "legacy"):
         raise ValueError("未知选窗方式")
     notes = []
     editor = dict(x=e, y=y, mode=mode, primary=primary or [], alternate=alternate or [],
@@ -107,7 +118,7 @@ def resolve_windows(pkt, params, *, positive_only=False):
     # Explicit old windows remain authoritative even when new defaults are merged.
     if primary is not None:
         mode = "manual"
-    if mode in ("default", "auto"):
+    if mode in ("split", "default", "auto"):
         width = _integer(params, "default_half_channels", 30, 1)
         step = float(np.median(abs(np.diff(e))))
         if not e.min() <= 0 <= e.max():
@@ -115,6 +126,13 @@ def resolve_windows(pkt, params, *, positive_only=False):
             return None, None, editor, [editor["reason"]]
         bounds = [step if positive_only else -width * step, width * step]
         primary = [bounds]
+        if mode == "split":
+            if width < 6:
+                primary = [bounds]  # tiny explicitly requested supports cannot form two valid windows
+            elif positive_only:
+                primary = [[step, width * step / 2], [width * step / 2, width * step]]
+            else:
+                primary = [[-width * step, 0.], [0., width * step]]
         if positive_only:
             notes.append("ZLP Power 默认窗仅使用正能量侧；不使用 E≤0")
         if mode == "auto":

@@ -7,7 +7,12 @@ from workbench.blocks.ingest_blocks import _render_ingest
 
 def compute(_pkt, _params, ctx):
     packet = ctx["source_packet"]
-    return packet.copy_with(meta={**packet.meta, "source_role": "alignment_reference"},
+    if "E" not in packet.axes:
+        raise ValueError("零峰绑定需要 EELS 能量谱；单 HAADF 请使用普通导入起点")
+    warnings = list(packet.warnings)
+    if packet.coords.get("E") is None or packet.coords["E"].unit not in ("eV", "meV"):
+        warnings.append("绑定参考尚无 eV/meV 能量标尺，只可预处理，不能据此声称能量绑定有效")
+    return packet.copy_with(meta={**packet.meta, "source_role": "alignment_reference"}, warnings=warnings,
                             provenance=packet.provenance + ["alignment_only_reference"])
 
 
