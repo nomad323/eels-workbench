@@ -4,7 +4,7 @@
   "description": "导入 -> HAADF逐行对齐 -> 分支1整体EELS积分 + 分支2自动分区 -> 跨分支叠谱对比",
   "nodes": [
     {
-      "node_id": "n_161b86",
+      "node_id": "n_d20ef2",
       "block_id": "ingest_synchronized",
       "parent_id": null,
       "params": {
@@ -18,9 +18,9 @@
       }
     },
     {
-      "node_id": "n_6e5949",
+      "node_id": "n_57d157",
       "block_id": "haadf_row_align",
-      "parent_id": "n_161b86",
+      "parent_id": "n_d20ef2",
       "params": {
         "align_dim": "dim1_fast",
         "max_shift": 10,
@@ -34,9 +34,9 @@
       }
     },
     {
-      "node_id": "n_8ecc08",
+      "node_id": "n_9bfdda",
       "block_id": "eels_spatial_integrate",
-      "parent_id": "n_6e5949",
+      "parent_id": "n_57d157",
       "params": {
         "axes_mode": "all_spatial",
         "agg_mode": "mean_valid",
@@ -52,9 +52,9 @@
       }
     },
     {
-      "node_id": "n_c6bc2a",
+      "node_id": "n_7c98ac",
       "block_id": "auto_partition",
-      "parent_id": "n_6e5949",
+      "parent_id": "n_57d157",
       "params": {
         "method": "haadf_quantile",
         "n_regions": 3,
@@ -67,11 +67,11 @@
       }
     },
     {
-      "node_id": "n_cdc4d1",
+      "node_id": "n_d08c1f",
       "block_id": "cross_branch_compare",
-      "parent_id": "n_c6bc2a",
+      "parent_id": "n_7c98ac",
       "params": {
-        "ref_node_id": "n_8ecc08",
+        "ref_node_id": "n_9bfdda",
         "normalize": true,
         "stack_offset": 0.28,
         "show_diff": true

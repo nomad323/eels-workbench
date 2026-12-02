@@ -34,7 +34,7 @@ def render(pkt, params, ctx):
 BLOCK_SPEC = BlockDefinition(
     block_id="tmp_example",
     title="示例积木",
-    category="spectral",  # ingest | geometry | integrate | partition | spectral | advisor
+    category="spectral",  # ingest | geometry | integrate | partition | spectral | zlp | physics | advisor | output
     summary="一句话说明积木用途",
     requires_all_axes=["E"],
     params=[
@@ -46,14 +46,26 @@ BLOCK_SPEC = BlockDefinition(
 ```
 
 ## 3. 当前已注册正式积木清单
-- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): 三类同步采集正则配对与标尺解析
-- `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 逐行扫描漂移互相关校正并同步变换 EELS
-- `zlp_energy_align` (零损失峰定位与能量校准, 分类 `geometry`): 七点对数二次寻峰与非循环能量插值
-- `eels_spatial_integrate` (EELS 积分, 分类 `integrate`): 指定空间/动量维积分降维与 E²/Bose 显示权重
+
+界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
+
+共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道，可手动多段或在积分谱用0/1/2阶差分辅助避峰。主/替代窗旧配方保持，替代窗可选，不虚构敏感性证据；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
+- `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): 三类同步采集正则配对与标尺解析；可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定已导入来源，适用于跨文件分支对比。
+- `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
+- `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；仅对齐后图 + shift trace 两张图，网格不匹配时拒绝伪同步
+- `zlp_energy_align` (ZLP Align, 分类 `geometry`): 普通 EELS 零峰校准；含 q 轴时逐位置、逐动量点寻峰归零，默认预览校准后 q–E 图；七点对数二次寻峰与非循环插值，失败谱标记需复核；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
+- `eels_spatial_integrate` (EELS 积分, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
 - `energy_window_map` (能量窗积分衬度图, 分类 `integrate`): 部分通道覆盖积分实时滑块成图
-- `auto_partition` (自动分区并提取区域谱, 分类 `partition`): HAADF 分位数或谱聚类自动分区
-- `cross_branch_compare` (跨分支叠谱与差谱对比, 分类 `partition`): 引用任意分支节点归一化叠谱或求差谱
-- `powerlaw_background` (幂律 Power-Law 扣背景与成图, 分类 `spectral`): 前置幂律背景拟合与净信号成图
-- `pearson_background` (Pearson VII 弹性峰包络扣除, 分类 `spectral`): 有界阻尼软 L1 弹性尾扣除与双极残差图
-- `fourier_kk_transform` (Fourier-Log 去卷积 / 有限带 KK, 分类 `spectral`): 单散射去卷积与有限带 KK 主值算子
+- `auto_partition` (自动分区, 分类 `partition`): 分区数为提交式整数输入，范围仍为 2–5；HAADF 分位数或谱聚类，执行后自动生成独立 area 输出；方法降级须提示复核
+- `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留原维度、区外 NaN；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`
+- `cross_branch_compare` (分支对比, 分类 `partition`): 主输入 + `ref_node_ids` 多头输入；兼容旧 `ref_node_id`，按所有输入拓扑重算，禁止循环引用；UI 独立浮动、按输入中心避让布局和最近边缘端口虚线连接，不改配方依赖
+- `export_sink` (终点, 分类 `output`，旧 ID 保留): 从“＋终点”创建右侧统一出口，自动依赖所有非终点节点；只收集图件，不合并科学数组。删除处理分支不会删除终点配置；保留失效图件引用以披露。`formats`、`scope`、`figure_keys`、`report_name` 及 Play 导出语义不变。定义：`workbench/scratch_blocks/export_sink.py`
+- `powerlaw_background` (幂律 Power-Law 扣背景与成图, 分类 `spectral` / 背底扣除): 前置幂律背景拟合与净信号成图
+- `pearson_background` (Pearson VII 弹性峰包络扣除, 分类 `zlp` / 背底扣除·零峰): 有界阻尼软 L1 弹性尾扣除与双极残差图
+- `zlp_toolbox_pearson` (Toolbox Pearson, 分类 `zlp`): 独立逐谱 FWHM 模型、sqrt(abs(E)) 权重、过拟合惩罚；不是 pooled Pearson。定义：`workbench/scratch_blocks/zlp_toolbox_pearson.py`
+- `zlp_exppoly2` / `zlp_exppoly3` / `zlp_exppoly4` (ExpPoly 2/3/4, 分类 `zlp`): 正侧带 log 多项式拟合，不制造小正数。定义：对应 `workbench/scratch_blocks/zlp_exppoly*.py`
+- `zlp_power` (ZLP Power, 分类 `zlp`): E>0 零峰尾幂律，与 core-loss 前置幂律分开。定义：`workbench/scratch_blocks/zlp_power.py`
+- `zlp_exp2` (双指数 Exp2, 分类 `zlp`): 双非负振幅指数分量，有界 SciPy 拟合。定义：`workbench/scratch_blocks/zlp_exp2.py`
+- `zlp_vacuum` (真空零峰, 分类 `zlp`): 导入或引用实测真空模板，直接缩放/平移或真 Voigt FFT 卷积 WLS，固定额外底默认0；保留 NaN/负残差与 padding/未知尾部警告。定义：`workbench/scratch_blocks/zlp_vacuum.py`
+- `fourier_kk_transform` (Fourier-Log 去卷积 / 有限带 KK, 分类 `physics` / 物理量计算): 单散射去卷积与有限带 KK 主值算子
 - `ai_window_advisor` (AI 直觉背景窗参谋, 分类 `advisor`): 只出推荐背景窗与置信度，低置信度亮黄灯复核

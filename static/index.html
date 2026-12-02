@@ -8,70 +8,42 @@
   <link rel="stylesheet" href="/static/styles/index.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-brand">
-      <h1>STEM-EELS 积木工作台</h1>
-      <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
-    </div>
-
-    <div class="topbar-controls">
-      <div class="control-group">
-        <label for="dataset-select">当前配对数据</label>
-        <select id="dataset-select" aria-label="选择同步采集数据集"></select>
-        <label class="btn" for="file-upload-input" title="上传同号 .npy + .json / .dm4">上传数据</label>
-        <input id="file-upload-input" type="file" multiple accept=".npy,.json,.dm4" style="display:none;" />
-      </div>
-
-      <div class="control-group">
-        <label for="recipe-select">自动线模板</label>
-        <select id="recipe-select" aria-label="选择已保存的自动线"></select>
-        <button id="btn-save-recipe" class="btn" type="button">保存当前自动线</button>
-      </div>
-
-      <button id="btn-reset-seed" class="btn" type="button" title="重置为初始双分支示例">重置示例树</button>
-    </div>
-  </header>
-
   <main class="workspace">
-    <!-- Center: Branching Scratch Block Tree Canvas -->
-    <section class="canvas-pane" aria-label="积木树编排画布">
-      <div class="agent-composer-bar">
-        <strong style="font-size:12.5px;white-space:nowrap;">Agent 自动编排：</strong>
-        <input
-          id="agent-goal-input"
-          type="text"
-          placeholder="输入目标，例如：先做 HAADF 对齐，用 AI 参谋自动找背景窗扣幂律背景成图，同时分叉自动分区对比谱线..."
-        />
-        <button id="btn-agent-compose" class="btn btn-primary" type="button">生成积木树</button>
-      </div>
-
-      <div id="tree-canvas-root" class="tree-root"></div>
+    <section class="canvas-pane" aria-label="当前积木图件与参数">
+      <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与简介"></aside>
+      <div id="active-node-root" class="active-node-root"></div>
     </section>
-
-    <!-- Right: Export Cart & Deterministic PPT Grid Preview -->
-    <aside class="export-pane" aria-label="导出篮与 PPT 排版预览">
-      <div class="export-head">
-        <h2>勾选图件与 PPT 排版篮</h2>
-        <p>在任意积木图左上角打勾 (☑) 并选页码，自动按 1~9 张固定网格排版</p>
+    <section class="workflow-pane" aria-label="积木树">
+      <div class="workflow-head">
+        <h2>积木树 <span id="workflow-node-count" class="brand-tag">0 步</span></h2>
+        <span class="workflow-tip">点积木调参 · 点线插入 · ＋ 分叉</span>
+        <button id="btn-add-root" class="btn" type="button" title="新增独立导入起点，选择另一文件进行对比">＋ 起点</button>
+        <button id="btn-add-endpoint" class="btn" type="button" title="新增右侧统一终点，所有块自动连入；仅 Play 时导出">＋ 终点</button>
+        <select id="recipe-select" aria-label="选择已保存的自动线"></select>
+        <button id="btn-save-recipe" class="btn" type="button">保存自动线</button>
+        <details class="agent-composer">
+          <summary class="btn">Agent 编排</summary>
+          <div class="agent-composer-bar">
+            <input id="agent-goal-input" type="text" aria-label="编排目标" placeholder="描述处理目标…" />
+            <button id="btn-agent-compose" class="btn btn-primary" type="button">生成</button>
+          </div>
+        </details>
+        <button id="btn-play" class="btn btn-teal" type="button" title="执行所有终点，下载所选 PPT / 图片">▶ Play</button>
       </div>
-
-      <div id="export-slides-container" class="export-slides-scroll"></div>
-
-      <div class="export-footer">
-        <input id="export-wf-name" type="text" value="STEM-EELS 自动处理线" aria-label="导出报告标题" />
-        <div class="export-row-btns">
-          <button id="btn-export-single-pptx" class="btn" type="button">单样品 PPTX</button>
-          <button id="btn-export-single-html" class="btn" type="button">交互式 HTML</button>
-        </div>
-        <button id="btn-export-single-zip" class="btn btn-primary" type="button" style="justify-content:center;">
-          导出当前样品全套包 (PPTX + HTML + 矢量 SVG)
-        </button>
-        <button id="btn-export-batch-pptx" class="btn btn-teal" type="button" style="justify-content:center;">
-          批量运行同模态数据 → 累加生成大 PPTX
-        </button>
-      </div>
-    </aside>
+      <nav id="tree-canvas-root" class="tree-root" aria-label="积木流程节点"></nav>
+    </section>
   </main>
+
+  <!-- Controls are moved into their tree block's inspector; never duplicated or placed above the images. -->
+  <div id="control-storage" hidden>
+    <section id="dataset-controls" class="management-controls">
+      <label for="dataset-select">配对数据</label>
+      <select id="dataset-select" aria-label="选择同步采集数据集"></select>
+      <label class="btn" for="file-upload-input">上传数据</label>
+      <input id="file-upload-input" type="file" multiple accept=".npy,.json,.dm4" hidden />
+    </section>
+    <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
+  </div>
 
   <!-- Modal 1: Scratch '+' Block Drawer -->
   <div id="drawer-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawer-modal-title">
@@ -124,10 +96,10 @@
           <div style="display:flex;gap:8px;align-items:center;">
             <input id="smith-promote-title" type="text" placeholder="转正后的正式名称" style="width:165px;" />
             <select id="smith-promote-cat" aria-label="转正归属分类">
-              <option value="spectral">降噪与谱学</option>
-              <option value="geometry">几何与对齐</option>
-              <option value="integrate">积分与投影</option>
-              <option value="partition">分区与对比</option>
+              <option value="spectral">背底扣除 · 远端</option>
+              <option value="zlp">背底扣除 · 零峰</option>
+              <option value="physics">物理量计算</option>
+              <option value="geometry">图像处理</option>
             </select>
             <button id="btn-smith-promote" class="btn btn-teal" type="button">3. 转正归档入库 (同步 Pi Skill)</button>
           </div>
@@ -147,7 +119,21 @@
     </div>
   </div>
 
+  <dialog id="delete-dialog" class="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-message">
+    <h3 id="delete-title">确认删除</h3>
+    <p id="delete-message"></p>
+    <ul id="delete-affected" aria-label="将删除的积木"></ul>
+    <p class="delete-note">不会删除原始数据或已保存的自动线文件。取消则保持当前工作流不变。</p>
+    <p id="delete-error" role="alert" hidden></p>
+    <div class="delete-actions">
+      <button id="btn-cancel-delete" class="btn" type="button" autofocus>取消</button>
+      <button id="btn-confirm-delete" class="btn btn-danger" type="button">确认删除</button>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/js/workflow-layout.js"></script>
+  <script src="/static/js/fit-windows.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

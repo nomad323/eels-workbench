@@ -14,13 +14,16 @@ from .packet import DataPacket
 from .plotting import RenderedFigure
 
 
-# 6 Scratch-inspired scientific block categories with harmonious, non-cliche colors
+# Scratch block categories; IDs are independent of category labels and recipe node IDs.
 BLOCK_CATEGORIES: dict[str, dict[str, str]] = {
+    "output": {"label": "终点", "color": "#475569", "tint": "#F1F5F9"},
     "ingest": {"label": "导入与标定", "color": "#1E40AF", "tint": "#EFF6FF"},
-    "geometry": {"label": "几何与对齐", "color": "#9A3412", "tint": "#FFF7ED"},
-    "integrate": {"label": "积分与投影", "color": "#166534", "tint": "#F0FDF4"},
-    "partition": {"label": "分区与对比", "color": "#B45309", "tint": "#FFFBEB"},
-    "spectral": {"label": "降噪与谱学", "color": "#0F766E", "tint": "#F0FDFA"},
+    "geometry": {"label": "图像处理", "group": "image", "color": "#9A3412", "tint": "#FFF7ED"},
+    "integrate": {"label": "图像处理", "group": "image", "color": "#166534", "tint": "#F0FDF4"},
+    "partition": {"label": "图像处理", "group": "image", "color": "#B45309", "tint": "#FFFBEB"},
+    "spectral": {"label": "背底扣除", "group": "background", "section": "远端", "color": "#0F766E", "tint": "#F0FDFA"},
+    "zlp": {"label": "背底扣除", "group": "background", "section": "零峰", "color": "#7C3AED", "tint": "#F5F3FF"},
+    "physics": {"label": "物理量计算", "color": "#0369A1", "tint": "#F0F9FF"},
     "advisor": {"label": "AI 直觉参谋", "color": "#854D0E", "tint": "#FEFCE8"},
 }
 
@@ -30,7 +33,7 @@ class ParamSpec:
     """Declarative UI control specification on a Scratch block card."""
     name: str
     label: str
-    kind: str = "slider"  # slider | select | text | checkbox | node_ref
+    kind: str = "slider"  # slider | number | select | text | windows | dataset | checkbox | node_refs | axes | multiselect | figure_refs | hidden
     tier: str = "heavy"   # "heavy" (recomputes packet & marks downstream dirty) | "light" (view-only on cached packet!)
     default: Any = 0.0
     min_val: float | None = None
@@ -38,6 +41,7 @@ class ParamSpec:
     step: float | None = None
     options: list[dict[str, str]] = field(default_factory=list)
     description: str = ""
+    advanced: bool = False  # collapsed policy/solver controls, still explicit recipe parameters
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +55,7 @@ class ParamSpec:
             "step": self.step,
             "options": self.options,
             "description": self.description,
+            "advanced": self.advanced,
         }
 
 
@@ -87,7 +92,8 @@ class BlockDefinition:
     render_fn: Callable[..., tuple[list[RenderedFigure], dict[str, Any], str, str]] | None = None
 
     def default_params(self) -> dict[str, Any]:
-        return {p.name: p.default for p in self.params}
+        from copy import deepcopy
+        return {p.name: deepcopy(p.default) for p in self.params}
 
     def check_compatibility(self, packet: DataPacket | None) -> tuple[bool, str]:
         if self.is_root:
@@ -96,6 +102,8 @@ class BlockDefinition:
             return False, "入口积木只能位于整条工作流起点"
         if packet is None:
             return False, "需要先有上游数据包"
+        if packet.meta.get("source_role") == "alignment_reference" and self.category in ("zlp", "spectral", "physics", "advisor"):
+            return False, "零峰绑定只用于能量对齐；不能作为背景拟合/物理量输入"
         for req_ax in self.requires_all_axes:
             if req_ax not in packet.axes:
                 return False, f"需要包含轴 [{req_ax}]，当前轴为 {packet.axes}"
@@ -117,6 +125,8 @@ class BlockDefinition:
             "title": self.title,
             "category": self.category,
             "category_label": cat_meta["label"],
+            "category_group": cat_meta.get("group", self.category),
+            "category_section": cat_meta.get("section", ""),
             "color": cat_meta["color"],
             "tint": cat_meta["tint"],
             "summary": self.summary,

@@ -15,9 +15,43 @@ let APP_STATE = null;
 let CATEGORIES = {};
 let ACTIVE_DRAWER_PARENT = null;
 let ACTIVE_DRAWER_BLOCKS = [];
-let ACTIVE_DRAWER_CAT = "all";
+let ACTIVE_DRAWER_CAT = "image";
 let ACTIVE_SMITH_PARENT = null;
+let ACTIVE_NODE_ID = null;
 const lightDebounceTimers = {};
+let ACTIVE_DRAWER_EDGE = null;
+let LIGHTBOX_SOURCE = null;
+let PENDING_DELETE = null;
+let API_WRITE_QUEUE = Promise.resolve();
+const PENDING_LIGHT_UPDATES = new Map();
+let TREE_SIGNATURE = "";
+let TREE_LAYOUT_FRAME = 0;
+
+// Presentation aliases only: IDs, parameters and saved workflows stay unchanged.
+const BLOCK_LABELS = {
+  ingest_synchronized: "导入", ingest_zlp_reference: "零峰绑定", zlp_vacuum: "真空零峰", haadf_row_align: "HAADF Align", zlp_energy_align: "ZLP Align",
+  eels_spatial_integrate: "EELS 积分", energy_window_map: "能窗成图", auto_partition: "自动分区",
+  cross_branch_compare: "分支对比", powerlaw_background: "Power-law BG", pearson_background: "Pearson BG",
+  fourier_kk_transform: "Fourier / KK", ai_window_advisor: "AI 选窗", export_sink: "终点",
+};
+const PARAM_LABELS = {
+  align_dim: "对齐轴", max_shift: "最大位移 (px)", ref_mode: "参考", damping: "阻尼",
+  inspect_row: "检视行", cmap: "色卡", haadf_cmap: "HAADF 色卡", map_cmap: "色卡", percentile: "对比度 (%)",
+  axes_mode: "积分轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
+  transform_mode: "变换", method: "方法",
+  override_dispersion: "色散 (0=标尺)", rows: "扫描行", search_lo_pct: "寻峰起点 (%)",
+  search_hi_pct: "寻峰终点 (%)", rezero_axis: "零峰归零", zoom_halfwidth: "显示半宽",
+  subrange_lo_pct: "裁切起点 (%)", subrange_hi_pct: "裁切终点 (%)",
+  view_e_lo_pct: "显示起点 (%)", view_e_hi_pct: "显示终点 (%)", log_y: "Log Y",
+  center_pct: "窗中心 (%)", width_pct: "窗宽 (%)", n_regions: "分区数", normalize: "归一化",
+  stack_offset: "谱线间距", show_diff: "显示差谱",
+  use_advisor_hint: "采用 AI 选窗", win_lo_pct: "背景起点 (%)", win_hi_pct: "背景终点 (%)",
+  signal_win_pct: "积分宽度 (%)", asymmetric: "非对称", neg_penalty: "过拟合惩罚",
+  left_win_lo_pct: "左窗起点 (%)", left_win_hi_pct: "左窗终点 (%)",
+  right_win_lo_pct: "右窗起点 (%)", right_win_hi_pct: "右窗终点 (%)",
+  expected_edge_eV: "目标边 (eV, 0=自动)", manual_nudge_eV: "窗口偏移", confidence_gate: "置信门限",
+};
+const blockLabel = (node) => BLOCK_LABELS[node.block_id] || node.title;
 
 function showToast(msg, ms = 2600) {
   const el = document.getElementById("toast");
@@ -28,19 +62,23 @@ function showToast(msg, ms = 2600) {
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
-    headers: options.body instanceof FormData ? {} : { "Content-Type": "application/json" },
-    ...options,
-  });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try {
-      const err = await res.json();
-      detail = err.detail || detail;
-    } catch (_) {}
-    throw new Error(detail);
+  const request = async () => {
+    const res = await fetch(url, {
+      headers: options.body instanceof FormData ? {} : { "Content-Type": "application/json" }, ...options,
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).detail || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    return res.json();
+  };
+  if (options.method && options.method !== "GET") {
+    const operation = API_WRITE_QUEUE.catch(() => {}).then(request);
+    API_WRITE_QUEUE = operation;
+    return operation;
   }
-  return res.json();
+  return request();
 }
 
 async function bootstrap() {
@@ -81,242 +119,438 @@ function populateRecipes(recipes) {
   });
 }
 
-function applyState(state) {
+function applyState(state, preferredNode = null) {
+  const nodes = state.nodes || [];
+  const previousIds = new Set((APP_STATE?.nodes || []).map(n => n.node_id));
+  const added = nodes.filter(n => !previousIds.has(n.node_id) && previousIds.has(n.parent_id) && n.block_id !== "partition_area");
+  if (preferredNode) ACTIVE_NODE_ID = preferredNode;
+  else if (added.length) ACTIVE_NODE_ID = added[added.length - 1].node_id;
+  // Keep the current node (or its nearest surviving parent) after recomputation/deletion.
+  while (ACTIVE_NODE_ID && !nodes.some((n) => n.node_id === ACTIVE_NODE_ID)) {
+    ACTIVE_NODE_ID = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID)?.parent_id || null;
+  }
+  if (!ACTIVE_NODE_ID) {
+    ACTIVE_NODE_ID = nodes[0]?.node_id || null;
+  }
   APP_STATE = state;
-  renderScratchTree(state.nodes || []);
+  renderScratchTree(nodes);
+  renderActiveNode();
   renderExportSlides(state.export_cart || []);
 }
 
-/* --- Recursive Branching Scratch Tree Renderer --- */
-function renderScratchTree(nodes) {
-  const rootEl = document.getElementById("tree-canvas-root");
-  rootEl.innerHTML = "";
-  if (!nodes.length) return;
-
-  const byId = {};
-  const childrenMap = {};
-  let rootNode = null;
-
-  nodes.forEach((n) => {
-    byId[n.node_id] = n;
-    childrenMap[n.node_id] = [];
+function selectActiveNode(nodeId) {
+  ACTIVE_NODE_ID = nodeId;
+  document.querySelectorAll(".workflow-node").forEach((button) => {
+    const active = button.dataset.nodeId === nodeId;
+    button.classList.toggle("active", active);
+    button.closest(".workflow-node-card").classList.toggle("is-active", active);
+    if (active) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
   });
-  nodes.forEach((n) => {
-    if (!n.parent_id || !byId[n.parent_id]) {
-      rootNode = n;
-    } else {
-      childrenMap[n.parent_id].push(n);
-    }
-  });
+  renderActiveNode();
+  renderExportSlides(APP_STATE?.export_cart || []);
+}
 
-  if (rootNode) {
-    rootEl.appendChild(buildBranchDOM(rootNode, childrenMap));
+function renderActiveNode() {
+  const root = document.getElementById("active-node-root");
+  const previousCard = root.querySelector(".block-card");
+  const inspector = document.getElementById("node-inspector");
+  const sameNode = previousCard?.id === `card-${ACTIVE_NODE_ID}`;
+  const scrollTop = sameNode ? inspector.querySelector(".params-panel")?.scrollTop || 0 : 0;
+  const openSections = sameNode ? Array.from(inspector.querySelectorAll("details[open]")).map(el => el.className) : [];
+  const previousWindowMode = inspector.querySelector(".fit-window-editor")?.dataset.mode;
+  const node = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID);
+  const storage = document.getElementById("control-storage");
+  storage.appendChild(document.getElementById("dataset-controls"));
+  root.replaceChildren();
+  inspector.replaceChildren();
+  if (!node) {
+    root.textContent = "请选择或上传数据。";
+    return;
   }
+  const { preview, controls } = buildBlockCardDOM(node);
+  root.appendChild(preview);
+  inspector.appendChild(controls);
+  inspector.querySelectorAll("details").forEach(el => {
+    if (el.classList.contains("fit-window-editor") && (!sameNode || el.dataset.mode !== previousWindowMode)) return;
+    el.open = openSections.includes(el.className);
+  });
+  inspector.querySelector(".params-panel").scrollTop = scrollTop;
+}
+
+/* --- Compact Branching Workflow Navigator --- */
+function comparisonInputs(node) {
+  if (node.block_id === "export_sink") return (APP_STATE?.nodes || []).filter(n => n.block_id !== "export_sink").map(n => n.node_id);
+  return [...new Set([node.parent_id, ...(node.params_values?.ref_node_ids || []), node.params_values?.ref_node_id].filter(Boolean))];
+}
+
+function renderScratchTree(nodes) {
+  const root = document.getElementById("tree-canvas-root");
+  // Parameters/figures do not change the tree. Keep DOM, focus, scroll and animations.
+  const signature = JSON.stringify(nodes.map(n => [n.node_id, n.parent_id, n.block_id, n.title, n.color,
+    n.status, n.status_reason, n.is_temporary, n.unavailable, n.dataset?.group_key, comparisonInputs(n)]));
+  if (signature === TREE_SIGNATURE && root.firstChild) {
+    root.querySelectorAll(".workflow-node").forEach(button => {
+      const active = button.dataset.nodeId === ACTIVE_NODE_ID;
+      button.classList.toggle("active", active);
+      button.closest(".workflow-node-card").classList.toggle("is-active", active);
+      if (active) button.setAttribute("aria-current", "step");
+      else button.removeAttribute("aria-current");
+    });
+    return;
+  }
+  TREE_SIGNATURE = signature;
+  const scroll = [root.scrollLeft, root.scrollTop];
+  root.replaceChildren();
+  document.getElementById("workflow-node-count").textContent = `${nodes.length} 步`;
+  const canvas = element("div", "tree-content"), main = element("div", "tree-main");
+  const byId = new Map(nodes.map(n => [n.node_id, n]));
+  const children = Object.fromEntries(nodes.map(n => [n.node_id, []]));
+  nodes.forEach(n => {
+    if (byId.has(n.parent_id) && !["cross_branch_compare", "export_sink"].includes(n.block_id)) children[n.parent_id].push(n);
+  });
+  nodes.filter(n => !byId.has(n.parent_id) && !["cross_branch_compare", "export_sink"].includes(n.block_id))
+    .forEach(n => main.appendChild(buildBranchDOM(n, children)));
+  canvas.appendChild(main);
+  nodes.filter(n => n.block_id === "cross_branch_compare").forEach(n => {
+    const group = buildBranchDOM(n, children);
+    group.classList.add("floating-comparison");
+    group.dataset.comparisonId = n.node_id;
+    canvas.appendChild(group);
+  });
+  nodes.filter(n => n.block_id === "export_sink").forEach(n => {
+    const group = buildBranchDOM(n, children);
+    group.classList.add("workflow-endpoint"); group.dataset.endpointId = n.node_id;
+    canvas.appendChild(group);
+  });
+  root.appendChild(canvas);
+  root.scrollLeft = scroll[0]; root.scrollTop = scroll[1];
+  scheduleTreeLayout();
+}
+
+function scheduleTreeLayout() {
+  if (!TREE_LAYOUT_FRAME) TREE_LAYOUT_FRAME = requestAnimationFrame(() => {
+    TREE_LAYOUT_FRAME = 0;
+    layoutWorkflow();
+  });
+}
+
+function layoutWorkflow() {
+  const canvas = document.querySelector(".tree-content");
+  if (!canvas) return;
+  const base = canvas.getBoundingClientRect();
+  const localBox = el => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left - base.left, y: r.top - base.top, width: r.width, height: r.height };
+  };
+  // Batch geometry reads; calculate positions and links without per-edge DOM measurements.
+  const rects = new Map(), occupied = [];
+  canvas.querySelectorAll(".tree-main .workflow-node").forEach(button => {
+    const box = localBox(button.closest(".workflow-node-card"));
+    rects.set(button.dataset.nodeId, box); occupied.push(box);
+  });
+  const nodes = new Map((APP_STATE?.nodes || []).map(n => [n.node_id, n]));
+  const groups = Array.from(canvas.querySelectorAll(".floating-comparison")).map(group => {
+    const box = localBox(group);
+    const cards = Array.from(group.querySelectorAll(".workflow-node")).map(button => {
+      const r = localBox(button.closest(".workflow-node-card"));
+      return { id: button.dataset.nodeId, ...r, x: r.x - box.x, y: r.y - box.y };
+    });
+    return { group, box, cards, node: nodes.get(group.dataset.comparisonId) };
+  });
+  const main = localBox(canvas.querySelector(".tree-main"));
+  let width = main.x + main.width, height = main.y + main.height;
+  const pending = [...groups];
+  while (pending.length) {
+    // Comparisons may consume another floating component. Position producers first.
+    let index = pending.findIndex(g => comparisonInputs(g.node).every(id => rects.has(id) || !nodes.has(id)));
+    if (index < 0) index = 0; // tolerate a temporarily incomplete UI fixture
+    const { group, box, cards, node } = pending.splice(index, 1)[0];
+    const inputs = comparisonInputs(node).map(id => rects.get(id)).filter(Boolean);
+    const head = cards.find(c => c.id === node.node_id);
+    const center = inputs.length ? {
+      x: inputs.reduce((sum, r) => sum + r.x + r.width / 2, 0) / inputs.length,
+      y: inputs.reduce((sum, r) => sum + r.y + r.height / 2, 0) / inputs.length,
+    } : { x: width + 110, y: 80 };
+    const placed = WorkflowLayout.placeNear(
+      { x: center.x - head.x - head.width / 2, y: center.y - head.y - head.height / 2 },
+      { width: box.width, height: box.height }, occupied);
+    group.style.left = `${placed.x}px`; group.style.top = `${placed.y}px`;
+    group.classList.add("is-positioned");
+    // Reserve the whole component (including its downstream) to avoid overlap.
+    occupied.push(placed);
+    for (const card of cards) rects.set(card.id, { ...card, x: placed.x + card.x, y: placed.y + card.y });
+    width = Math.max(width, placed.x + placed.width);
+    height = Math.max(height, placed.y + placed.height);
+  }
+  const terminals = Array.from(canvas.querySelectorAll(".workflow-endpoint")).map(group => ({
+    group, id: group.dataset.endpointId, width: group.offsetWidth, height: group.offsetHeight,
+  }));
+  if (terminals.length) {
+    const placed = WorkflowLayout.endpoints(Array.from(rects.values()), terminals);
+    terminals.forEach((entry, i) => {
+      const box = placed[i]; entry.group.style.left = `${box.x}px`; entry.group.style.top = `${box.y}px`;
+      entry.group.classList.add("is-positioned"); rects.set(entry.id, box);
+      width = Math.max(width, box.x + box.width); height = Math.max(height, box.y + box.height);
+    });
+  }
+  canvas.style.width = `${width + 20}px`; canvas.style.height = `${height + 20}px`;
+  drawInputLinks(canvas, rects, nodes, width + 20, height + 20);
+}
+
+function drawInputLinks(canvas, rects, nodes, width, height) {
+  canvas.querySelector(".input-links")?.remove();
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("input-links");
+  svg.setAttribute("width", String(width)); svg.setAttribute("height", String(height));
+  nodes.forEach(node => {
+    const dest = rects.get(node.node_id);
+    if (!dest) return;
+    const edges = comparisonInputs(node).map(id => ({ id, kind: id === node.parent_id ? "parent" : "reference" }));
+    edges.forEach(edge => {
+      const from = rects.get(edge.id);
+      if (!from) return;
+      const collector = node.block_id === "export_sink";
+      const floating = node.block_id === "cross_branch_compare";
+      const { d, a, b } = WorkflowLayout.connector(from, dest, floating);
+      const group = document.createElementNS(svg.namespaceURI, "g");
+      group.classList.add("workflow-edge", collector ? "collection" : edge.kind);
+      if (collector) group.classList.add("collector");
+      if (collector && nodes.get(edge.id)?.unavailable) group.classList.add("is-paused");
+      if (floating) group.classList.add("comparison-link");
+      const line = document.createElementNS(svg.namespaceURI, "path");
+      line.setAttribute("d", d); line.classList.add("edge-line");
+      if (collector) {
+        const title = document.createElementNS(svg.namespaceURI, "title");
+        title.textContent = "终点图件收集线：不合并科学数据；处理步骤请在源块后追加";
+        group.append(title, line); svg.appendChild(group); return;
+      }
+      const hit = document.createElementNS(svg.namespaceURI, "path");
+      hit.setAttribute("d", d); hit.classList.add("edge-hit");
+      hit.dataset.from = edge.id; hit.dataset.to = node.node_id; hit.dataset.kind = edge.kind;
+      hit.dataset.fromPort = a.side; hit.dataset.toPort = b.side;
+      const source = nodes.get(edge.id);
+      const label = `在 ${source ? blockLabel(source) : edge.id} → ${blockLabel(node)} 连线中插入步骤`;
+      hit.setAttribute("role", "button"); hit.setAttribute("tabindex", "0");
+      hit.setAttribute("aria-label", label);
+      const title = document.createElementNS(svg.namespaceURI, "title");
+      title.textContent = node.block_id === "partition_area" ? "分区输出端口：请在 area 下游插入步骤" : label;
+      const insert = () => {
+        if (node.block_id === "partition_area") showToast("这是分区的区域输出端口，请在 area 后追加或在其下游连线插入。");
+        else openBlockDrawer(edge.id, { child_id: node.node_id, edge_kind: edge.kind });
+      };
+      hit.addEventListener("click", insert);
+      hit.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); insert(); }
+      });
+      group.append(title, line);
+      if (floating) [a, b].forEach(port => {
+        const dot = document.createElementNS(svg.namespaceURI, "circle");
+        dot.setAttribute("cx", port.x); dot.setAttribute("cy", port.y); dot.setAttribute("r", "2.5");
+        dot.classList.add("connection-port"); group.appendChild(dot);
+      });
+      group.appendChild(hit); svg.appendChild(group);
+    });
+  });
+  canvas.prepend(svg);
 }
 
 function buildBranchDOM(node, childrenMap) {
   const wrap = document.createElement("div");
   wrap.className = "tree-branch";
-  wrap.appendChild(buildBlockCardDOM(node));
+  const nodeCard = document.createElement("div");
+  nodeCard.className = "workflow-node-card" + (node.node_id === ACTIVE_NODE_ID ? " is-active" : "");
+  nodeCard.style.setProperty("--node-color", node.color || "#1D4ED8");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "workflow-node" + (node.node_id === ACTIVE_NODE_ID ? " active" : "");
+  button.dataset.nodeId = node.node_id;
+  button.title = `${node.title} · ${node.node_id}${node.status_reason ? " · " + node.status_reason : ""}`;
+  if (node.node_id === ACTIVE_NODE_ID) button.setAttribute("aria-current", "step");
+
+  const title = document.createElement("strong");
+  title.textContent = blockLabel(node);
+  button.appendChild(title);
+  if (node.is_root && node.dataset?.eels_file) {
+    const source = element("span", "workflow-node-detail", `${node.dataset.acq_mode} #${node.dataset.acq_id}`);
+    source.title = node.dataset.eels_file;
+    button.appendChild(source);
+  }
+  if (node.block_id === "export_sink") {
+    button.appendChild(element("span", "workflow-node-detail endpoint-detail", `接收 ${comparisonInputs(node).length} 个块`));
+  }
+  if (node.status === "needs_review" || node.is_temporary) {
+    const status = document.createElement("span");
+    status.className = "workflow-node-detail";
+    status.textContent = node.status === "needs_review" ? "⚠ 需复核" : "临时块";
+    button.appendChild(status);
+  }
+  button.addEventListener("click", () => selectActiveNode(node.node_id));
+  const plus = document.createElement("button");
+  plus.type = "button";
+  plus.className = "node-add";
+  plus.textContent = "+";
+  plus.setAttribute("aria-label", `在 ${blockLabel(node)} 后追加或分叉`);
+  plus.addEventListener("click", () => openBlockDrawer(node.node_id));
+  nodeCard.appendChild(button);
+  if (node.block_id !== "export_sink") nodeCard.appendChild(plus);
+  if (node.block_id === "cross_branch_compare") {
+    const inputs = element("div", "node-inputs");
+    comparisonInputs(node).forEach(id => {
+      const source = APP_STATE.nodes.find(n => n.node_id === id);
+      const pin = element("button", "input-port", source ? blockLabel(source) : id);
+      pin.title = `输入: ${id}`;
+      pin.onclick = () => selectActiveNode(id);
+      inputs.appendChild(pin);
+    });
+    nodeCard.appendChild(inputs);
+  }
+  nodeCard.classList.toggle("is-unavailable", !!node.unavailable);
+  wrap.appendChild(nodeCard);
 
   const kids = childrenMap[node.node_id] || [];
-  if (kids.length > 0) {
-    const stem = document.createElement("div");
-    stem.className = "tree-stem-down";
-    wrap.appendChild(stem);
-
-    const row = document.createElement("div");
-    row.className = "tree-children-row" + (kids.length > 1 ? " multi" : "");
-    kids.forEach((child) => {
-      const col = document.createElement("div");
-      col.className = "tree-child-col";
-      col.appendChild(buildBranchDOM(child, childrenMap));
-      row.appendChild(col);
-    });
-    wrap.appendChild(row);
+  if (kids.length) {
+    const children = document.createElement("div");
+    children.className = "tree-children-list";
+    kids.forEach((child) => children.appendChild(buildBranchDOM(child, childrenMap)));
+    wrap.appendChild(children);
   }
   return wrap;
 }
 
+function element(tag, className = "", text = "") {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  return el;
+}
+
+function appendFigureControls(node, card, panel) {
+  const figures = node.figures || [];
+  const list = element("div", "figures-list multi-figures");
+  const exportChoices = element("div", "figure-export-choices");
+  figures.forEach(fig => {
+    const item = element("div", "fig-item");
+    item.dataset.slotId = fig.slot_id;
+    const img = element("img", "fig-img");
+    img.src = fig.data_url;
+    img.alt = fig.title;
+    img.tabIndex = 0;
+    img.addEventListener("click", () => openLightbox(img.src, img.alt, img));
+    img.addEventListener("keydown", event => {
+      if (event.key === "Enter") openLightbox(img.src, img.alt, img);
+    });
+    item.appendChild(img);
+    list.appendChild(item);
+
+    const row = element("div", "fig-toolbar");
+    row.dataset.slotId = fig.slot_id;
+    const label = element("label", "fig-check-label");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = !!fig.checked;
+    label.append(check, element("span", "", fig.title));
+    label.title = "加入 PPT / 终点";
+    const page = element("input", "figure-page");
+    page.type = "number"; page.min = "1"; page.value = String(fig.slide_page || 1);
+    page.setAttribute("aria-label", `${fig.title} PPT 页码`);
+    page.title = "PPT 页码";
+    const sync = () => toggleFigureCheck(node.node_id, fig.slot_id, check.checked, Math.max(1, Number(page.value) || 1));
+    check.addEventListener("change", sync);
+    page.addEventListener("change", () => { check.checked = true; sync(); });
+    row.append(label, page);
+    exportChoices.appendChild(row);
+  });
+  panel.append(element("summary", "panel-title", `PPT / 导出 · 页码 (${figures.length})`), exportChoices);
+  card.appendChild(list);
+}
+
 function buildBlockCardDOM(node) {
-  const card = document.createElement("article");
-  card.className = "block-card";
+  const card = element("article", "block-card");
   card.id = `card-${node.node_id}`;
+  const shell = element("section", "inspector-shell");
+  const panel = element("div", "params-panel");
+  panel.setAttribute("aria-label", "当前节点参数");
+  const head = element("div", "inspector-heading");
+  head.appendChild(element("h3", "block-title", blockLabel(node)));
+  const axes = element("span", "axes-pill", `[${(node.axes || []).join(",")}]`);
+  axes.title = `形状: ${(node.shape || []).join(" × ")}`;
+  shell.append(head, panel);
+  const description = element("details", "block-description");
+  const about = element("summary", "", "简介 · 指标 ");
+  about.appendChild(axes);
+  description.append(about, element("p", "", node.summary || node.title));
+  panel.appendChild(description);
+  const warn = element("div", "status-strip", node.status_reason || "");
+  warn.hidden = node.status !== "needs_review" || !node.status_reason;
+  panel.appendChild(warn);
 
-  const topBar = document.createElement("div");
-  topBar.className = "block-card-bar";
-  topBar.style.background = node.color || "#1E40AF";
-  card.appendChild(topBar);
-
-  // Header
-  const head = document.createElement("div");
-  head.className = "block-head";
-  const left = document.createElement("div");
-  left.className = "block-head-left";
-
-  const badge = document.createElement("span");
-  badge.className = "cat-badge";
-  badge.style.background = node.tint || "#EFF6FF";
-  badge.style.color = node.color || "#1E40AF";
-  badge.textContent = node.category_label;
-  left.appendChild(badge);
-
-  if (node.is_temporary) {
-    const tb = document.createElement("span");
-    tb.className = "temp-badge";
-    tb.textContent = "临时块";
-    left.appendChild(tb);
+  if (node.is_root) {
+    const datasetControls = document.getElementById("dataset-controls");
+    const key = node.dataset?.group_key || APP_STATE.active_dataset?.group_key;
+    if (key) datasetControls.querySelector("#dataset-select").value = key;
+    panel.appendChild(datasetControls);
   }
-
-  const title = document.createElement("h3");
-  title.className = "block-title";
-  title.title = `${node.title} (${node.node_id})`;
-  title.textContent = node.title;
-  left.appendChild(title);
-  head.appendChild(left);
-
-  const right = document.createElement("div");
-  right.style.display = "flex";
-  right.style.alignItems = "center";
-  right.style.gap = "6px";
-
-  const axesPill = document.createElement("span");
-  axesPill.className = "axes-pill";
-  axesPill.textContent = `[${(node.axes || []).join(",")}]`;
-  axesPill.title = `形状: ${(node.shape || []).join(" × ")}`;
-  right.appendChild(axesPill);
-
-  if (!node.is_root) {
-    const delBtn = document.createElement("button");
-    delBtn.className = "btn-icon-del";
-    delBtn.type = "button";
-    delBtn.title = "删除此节点及下游分支";
-    delBtn.textContent = "×";
-    delBtn.addEventListener("click", () => deleteNode(node.node_id));
-    right.appendChild(delBtn);
+  const pBox = element("div", "params-box");
+  const advanced = element("details", "advanced-params");
+  advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
+  const advancedBox = element("div", "params-box");
+  (node.params_schema || []).filter(spec => spec.kind !== "hidden").forEach(spec => {
+    let value = node.params_values?.[spec.name] ?? spec.default;
+    if (!value && node.window_editor && ["primary_windows", "alternate_windows"].includes(spec.name))
+      value = node.window_editor[spec.name === "primary_windows" ? "primary" : "alternate"];
+    (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node.node_id, spec, value));
+  });
+  panel.appendChild(pBox);
+  if (node.window_editor) panel.appendChild(FitWindowUI.picker(node.window_editor, (key, windows) =>
+    patchNodeParam(node.node_id, { [key]: windows, window_mode: "manual" }, false)));
+  if (advancedBox.childElementCount) { advanced.appendChild(advancedBox); panel.appendChild(advanced); }
+  const figures = node.figures || [];
+  if (figures.length) {
+    const settings = element("details", "figure-options");
+    panel.appendChild(settings);
+    appendFigureControls(node, card, settings);
+  } else if (node.block_id === "export_sink") {
+    const slides = element("div", "export-slides-scroll");
+    slides.id = "export-slides-container";
+    card.appendChild(slides);
+  } else {
+    card.appendChild(element("p", "empty-hint", node.status_reason || "此节点暂未生成图件。请检查参数或上游数据。"));
   }
-  head.appendChild(right);
-  card.appendChild(head);
-
-  // Yellow-light warning strip if needs_review
-  if (node.status === "needs_review" && node.status_reason) {
-    const warn = document.createElement("div");
-    warn.className = "status-strip";
-    warn.textContent = `⚠ 需复核：${node.status_reason}`;
-    card.appendChild(warn);
+  const metrics = element("div", "metrics-bar");
+  Object.entries(node.metrics || {}).forEach(([key, value]) => metrics.appendChild(element("span", "metric-tag", `${key}: ${value}`)));
+  description.appendChild(metrics);
+  const actions = element("div", "block-actions");
+  if (node.block_id !== "export_sink") {
+    const plus = element("button", "btn btn-snap-plus", "＋");
+    plus.setAttribute("aria-label", "追加积木");
+    plus.onclick = () => openBlockDrawer(node.node_id);
+    const smith = element("button", "btn btn-amber", "工坊");
+    smith.onclick = () => openSmithModal(node);
+    actions.append(plus, smith);
   }
-
-  // Parameters (Sliders, Selects, Checkboxes, Node-Ref)
-  if ((node.params_schema || []).length > 0) {
-    const pBox = document.createElement("div");
-    pBox.className = "params-box";
-    node.params_schema.forEach((spec) => {
-      const val = node.params_values?.[spec.name] ?? spec.default;
-      pBox.appendChild(buildParamControlDOM(node.node_id, spec, val));
-    });
-    card.appendChild(pBox);
+  if (node.can_delete ?? (!node.is_root && node.block_id !== "partition_area")) {
+    const del = element("button", "btn btn-icon-del", "删除");
+    del.onclick = () => deleteNode(node.node_id);
+    actions.appendChild(del);
   }
-
-  // Rendered Figures with ☑ Checkboxes & Page Selector
-  if ((node.figures || []).length > 0) {
-    const fList = document.createElement("div");
-    fList.className = "figures-list";
-    node.figures.forEach((fig) => {
-      const fItem = document.createElement("div");
-      fItem.className = "fig-item";
-
-      const bar = document.createElement("div");
-      bar.className = "fig-toolbar";
-
-      const chkLabel = document.createElement("label");
-      chkLabel.className = "fig-check-label";
-      const chk = document.createElement("input");
-      chk.type = "checkbox";
-      chk.checked = !!fig.checked;
-      chkLabel.appendChild(chk);
-      const spanTxt = document.createElement("span");
-      spanTxt.textContent = fig.title;
-      chkLabel.appendChild(spanTxt);
-      bar.appendChild(chkLabel);
-
-      const pageSel = document.createElement("select");
-      pageSel.title = "归入 PPT 第几页";
-      [1, 2, 3, 4].forEach((pNo) => {
-        const op = document.createElement("option");
-        op.value = String(pNo);
-        op.textContent = `PPT P${pNo}`;
-        if (Number(fig.slide_page || 1) === pNo) op.selected = true;
-        pageSel.appendChild(op);
-      });
-      bar.appendChild(pageSel);
-
-      const syncCheck = () =>
-        toggleFigureCheck(node.node_id, fig.slot_id, chk.checked, Number(pageSel.value));
-      chk.addEventListener("change", syncCheck);
-      pageSel.addEventListener("change", () => {
-        if (!chk.checked) chk.checked = true;
-        syncCheck();
-      });
-
-      fItem.appendChild(bar);
-
-      const img = document.createElement("img");
-      img.className = "fig-img";
-      img.src = fig.data_url;
-      img.alt = fig.title;
-      img.addEventListener("click", () => openLightbox(fig.data_url, fig.title));
-      fItem.appendChild(img);
-      fList.appendChild(fItem);
-    });
-    card.appendChild(fList);
-  }
-
-  // Metrics chips
-  const mEntries = Object.entries(node.metrics || {});
-  if (mEntries.length > 0) {
-    const mBar = document.createElement("div");
-    mBar.className = "metrics-bar";
-    mEntries.forEach(([k, v]) => {
-      const chip = document.createElement("span");
-      chip.className = "metric-tag";
-      chip.textContent = `${k}: ${v}`;
-      mBar.appendChild(chip);
-    });
-    card.appendChild(mBar);
-  }
-
-  // Bottom Snap Socket (+ Add/Fork & ✨ Agent Smith)
-  const actions = document.createElement("div");
-  actions.className = "block-actions";
-
-  const plusBtn = document.createElement("button");
-  plusBtn.className = "btn btn-snap-plus";
-  plusBtn.type = "button";
-  plusBtn.textContent = "＋ 追加积木 / 分叉新支路";
-  plusBtn.addEventListener("click", () => openBlockDrawer(node.node_id));
-  actions.appendChild(plusBtn);
-
-  const smithBtn = document.createElement("button");
-  smithBtn.className = "btn btn-amber";
-  smithBtn.type = "button";
-  smithBtn.title = "基于此节点数据契约召唤 Agent 编写临时块并可一键转正";
-  smithBtn.textContent = "✨ 临时块工坊";
-  smithBtn.addEventListener("click", () => openSmithModal(node));
-  actions.appendChild(smithBtn);
-
-  card.appendChild(actions);
-  return card;
+  head.appendChild(actions);
+  return { preview: card, controls: shell };
 }
 
 function buildParamControlDOM(nodeId, spec, value) {
   const row = document.createElement("div");
-  row.className = "param-row" + (spec.kind === "node_ref" || spec.kind === "text" ? " wide" : "");
+  const isWindows = spec.kind === "windows" || ["primary_windows", "alternate_windows"].includes(spec.name);
+  row.className = "param-row" + (isWindows || ["node_ref", "text", "dataset"].includes(spec.kind) ? " wide" : "");
 
   const labelLine = document.createElement("div");
   labelLine.className = "param-label-line";
 
-  const lbl = document.createElement("span");
-  lbl.textContent = spec.label;
+  const controlId = `param-${nodeId}-${spec.name}`;
+  const lbl = document.createElement("label");
+  lbl.htmlFor = controlId;
+  lbl.textContent = PARAM_LABELS[spec.name] || spec.label.replace(/\s*[（(][^()（）]*实时[^()（）]*[）)]/g, "");
+  lbl.title = [spec.label, spec.description].filter(Boolean).join(" · ");
   labelLine.appendChild(lbl);
 
   const valWrap = document.createElement("span");
@@ -324,37 +558,69 @@ function buildParamControlDOM(nodeId, spec, value) {
   valWrap.style.alignItems = "center";
   valWrap.style.gap = "4px";
 
-  if (spec.tier === "light") {
-    const tBadge = document.createElement("span");
-    tBadge.className = "tier-tag";
-    tBadge.textContent = "实时";
-    valWrap.appendChild(tBadge);
-  }
+  const tBadge = document.createElement("span");
+  tBadge.className = "tier-tag" + (spec.tier === "light" ? "" : " tier-heavy");
+  tBadge.textContent = "●";
+  tBadge.title = spec.tier === "light" ? "仅刷新显示" : "提交后重算下游";
+  valWrap.appendChild(tBadge);
 
   const valDisplay = document.createElement("span");
   valDisplay.className = "param-val";
-  if (spec.kind === "slider") valDisplay.textContent = String(value);
+  // Numeric editing is commit-only; typing never starts an expensive computation.
   valWrap.appendChild(valDisplay);
   labelLine.appendChild(valWrap);
   row.appendChild(labelLine);
 
-  if (spec.kind === "slider") {
+  if (isWindows) {
+    row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId,
+      onCommit: windows => patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" }, false) }));
+    return row;
+  }
+  if (["axes", "multiselect", "node_refs", "figure_refs"].includes(spec.kind)) {
+    row.classList.add("wide");
+    const choices = element("div", "multi-choices");
+    choices.id = controlId;
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", lbl.textContent);
+    (spec.options || []).forEach(option => {
+      const label = element("label", "multi-choice");
+      const input = document.createElement("input");
+      input.type = "checkbox"; input.value = option.value;
+      input.checked = Array.isArray(value) && value.includes(option.value);
+      label.title = `${option.label} · ${option.value}`;
+      label.append(input, element("span", "", option.label));
+      input.addEventListener("change", () => patchNodeParam(nodeId,
+        { [spec.name]: Array.from(choices.querySelectorAll("input:checked")).map(i => i.value) }, spec.tier === "light"));
+      choices.appendChild(label);
+    });
+    row.appendChild(choices);
+    return row;
+  } else if (spec.kind === "number") {
+    row.appendChild(numericControl(nodeId, spec, value, lbl.textContent));
+  } else if (spec.kind === "slider") {
+    const number = numericControl(nodeId, spec, value, `${lbl.textContent} 数值`);
+    valDisplay.replaceWith(number);
     const inp = document.createElement("input");
     inp.type = "range";
+    inp.id = controlId;
     inp.min = String(spec.min_val ?? 0);
     inp.max = String(spec.max_val ?? 100);
     inp.step = String(spec.step ?? 1);
     inp.value = String(value);
 
     inp.addEventListener("input", () => {
-      valDisplay.textContent = inp.value;
+      number.value = inp.value;
+      number.setCommitted(inp.value);
       if (spec.tier === "light") {
         // Debounced real-time slice/display refresh!
         const key = `${nodeId}_${spec.name}`;
         clearTimeout(lightDebounceTimers[key]);
-        lightDebounceTimers[key] = setTimeout(() => {
-          patchNodeParam(nodeId, { [spec.name]: Number(inp.value) }, true);
-        }, 110);
+        const send = () => {
+          PENDING_LIGHT_UPDATES.delete(key);
+          return patchNodeParam(nodeId, { [spec.name]: Number(inp.value) }, true);
+        };
+        PENDING_LIGHT_UPDATES.set(key, send);
+        lightDebounceTimers[key] = setTimeout(send, 110);
       }
     });
 
@@ -363,8 +629,9 @@ function buildParamControlDOM(nodeId, spec, value) {
         patchNodeParam(nodeId, { [spec.name]: Number(inp.value) }, false);
       }
     });
+    number.addEventListener("input", () => { if (number.value !== "" && number.validity.valid) inp.value = number.value; });
     row.appendChild(inp);
-  } else if (spec.kind === "select" || spec.kind === "node_ref") {
+  } else if (spec.kind === "select" || spec.kind === "node_ref" || spec.kind === "dataset") {
     const sel = document.createElement("select");
     (spec.options || []).forEach((opt) => {
       const o = document.createElement("option");
@@ -374,9 +641,36 @@ function buildParamControlDOM(nodeId, spec, value) {
       sel.appendChild(o);
     });
     sel.addEventListener("change", () => {
-      patchNodeParam(nodeId, { [spec.name]: sel.value }, spec.tier === "light");
+      const patch = { [spec.name]: sel.value };
+      if (spec.name === "window_mode" && ["default", "auto"].includes(sel.value)) {
+        patch.primary_windows = ""; patch.alternate_windows = "";
+      }
+      patchNodeParam(nodeId, patch, spec.tier === "light");
     });
     row.appendChild(sel);
+    if (spec.kind === "dataset") {
+      const upload = element("input", ""); upload.type = "file"; upload.multiple = true;
+      upload.accept = ".npy,.json"; upload.hidden = true;  // current trusted loader is NPY + sidecar JSON
+      upload.setAttribute("aria-label", "上传真空零峰文件");
+      const button = element("button", "btn", "上传真空文件"); button.type = "button";
+      button.title = "NPY + 同名 JSON，使用同步采集命名；DM4 须先转换，未声称直接解码支持";
+      button.onclick = () => upload.click();
+      upload.onchange = async () => {
+        if (!upload.files.length) return;
+        button.disabled = true;
+        try {
+          const data = new FormData(); Array.from(upload.files).forEach(file => data.append("files", file));
+          const result = await apiFetch("/api/upload-files", { method: "POST", body: data });
+          populateDatasets(result.datasets, result.state?.active_dataset?.group_key);
+          applyState(result.state, nodeId);
+          const matches = result.datasets.filter(item => result.saved.includes(item.eels_file));
+          if (matches.length === 1) await patchNodeParam(nodeId, { [spec.name]: matches[0].group_key, ref_node_id: "" }, false);
+          else showToast("已上传；请选择对应真空文件。文件须遵循同步采集命名规则。", 4000);
+        } catch (error) { showToast("真空导入失败: " + error.message, 4000); }
+        finally { button.disabled = false; }
+      };
+      row.append(button, upload);
+    }
   } else if (spec.kind === "checkbox") {
     const chk = document.createElement("input");
     chk.type = "checkbox";
@@ -390,38 +684,96 @@ function buildParamControlDOM(nodeId, spec, value) {
   } else {
     const txt = document.createElement("input");
     txt.type = "text";
-    txt.value = String(value ?? "");
+    txt.value = typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "");
     txt.addEventListener("change", () => {
       patchNodeParam(nodeId, { [spec.name]: txt.value }, false);
     });
     row.appendChild(txt);
   }
+  if (spec.kind !== "slider") row.querySelector("input, select").id = controlId;
   return row;
+}
+
+function numericControl(nodeId, spec, value, label) {
+  const input = element("input", "param-number");
+  input.type = "number"; input.required = true;
+  if (spec.min_val != null) input.min = String(spec.min_val);
+  if (spec.max_val != null) input.max = String(spec.max_val);
+  // Fractional slider steps are a drag increment, not a loss of typed precision.
+  input.step = spec.kind === "slider" && !Number.isInteger(spec.step ?? 1) ? "any" : String(spec.step ?? "any");
+  input.value = String(value);
+  input.setAttribute("aria-label", label);
+  input.title = "输入后按 Enter 或移开焦点提交；输入过程中不重算";
+  let committed = Number(value);
+  input.setCommitted = next => { committed = Number(next); };
+  const commit = () => {
+    if (!input.reportValidity()) return;
+    const next = Number(input.value);
+    if (next === committed) return;
+    committed = next;
+    const key = `${nodeId}_${spec.name}`;
+    clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
+    patchNodeParam(nodeId, { [spec.name]: next }, spec.tier === "light");
+  };
+  input.addEventListener("change", commit);
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); commit(); }
+    if (event.key === "Escape") { input.value = String(committed); input.dispatchEvent(new Event("input")); }
+  });
+  return input;
 }
 
 async function patchNodeParam(nodeId, patch, isLight) {
   try {
     const res = await apiFetch(`/api/nodes/${nodeId}/params`, {
-      method: "PATCH",
-      body: JSON.stringify({ params: patch }),
+      method: "PATCH", body: JSON.stringify({ params: patch }),
     });
     if (isLight) {
-      // Surgical DOM image update so active slider never loses mouse drag focus!
-      const updatedNode = (res.state.nodes || []).find((n) => n.node_id === nodeId);
+      const updated = (res.state.nodes || []).find(n => n.node_id === nodeId);
       const card = document.getElementById(`card-${nodeId}`);
-      if (updatedNode && card) {
-        const imgs = card.querySelectorAll(".fig-img");
-        updatedNode.figures.forEach((f, idx) => {
-          if (imgs[idx]) imgs[idx].src = f.data_url;
+      const panel = document.querySelector("#node-inspector .params-panel");
+      if (updated && card) {
+        const oldSlots = Array.from(card.querySelectorAll(".fig-item")).map(item => item.dataset.slotId);
+        if (JSON.stringify(oldSlots) !== JSON.stringify(updated.figures.map(f => f.slot_id))) {
+          // Only replace figure widgets: keep parameters, focus, description and scroll intact.
+          card.replaceChildren();
+          let settings = panel.querySelector(".figure-options");
+          if (!settings && updated.figures.length) {
+            settings = element("details", "figure-options");
+            panel.appendChild(settings);
+          }
+          if (settings) {
+            settings.replaceChildren();
+            settings.hidden = !updated.figures.length;
+          }
+          if (updated.figures.length) appendFigureControls(updated, card, settings);
+          else card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
+        }
+        card.querySelectorAll(".fig-item").forEach(item => {
+          const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);
+          if (!figure) return;
+          const img = item.querySelector(".fig-img");
+          img.src = figure.data_url; img.alt = figure.title;
         });
+        panel.querySelectorAll(".fig-toolbar").forEach(row => {
+          const figure = updated.figures.find(f => f.slot_id === row.dataset.slotId);
+          if (figure) row.querySelector(".fig-check-label span").textContent = figure.title;
+        });
+        const metrics = panel.querySelector(".metrics-bar");
+        metrics?.replaceChildren(...Object.entries(updated.metrics || {}).map(([k, v]) => element("span", "metric-tag", `${k}: ${v}`)));
+        const warn = panel.querySelector(".status-strip");
+        warn.hidden = updated.status !== "needs_review" || !updated.status_reason;
+        warn.textContent = updated.status_reason || "";
       }
       APP_STATE = res.state;
+      renderScratchTree(res.state.nodes || []);
       renderExportSlides(res.state.export_cart || []);
     } else {
       applyState(res.state);
-      showToast("已更新节点并同步刷新下游分支", 1400);
+      showToast("已更新节点与下游分支", 1400);
     }
   } catch (err) {
+    renderActiveNode();
     showToast("参数更新失败: " + err.message, 3500);
   }
 }
@@ -439,82 +791,140 @@ async function toggleFigureCheck(nodeId, slotId, checked, slidePage) {
   }
 }
 
-async function deleteNode(nodeId) {
+function deletionScope(nodeId) {
+  const nodes = APP_STATE?.nodes || [], dependents = new Map();
+  nodes.filter(node => node.block_id !== "export_sink").forEach(node => comparisonInputs(node).forEach(id => {
+    if (!dependents.has(id)) dependents.set(id, []);
+    dependents.get(id).push(node.node_id);
+  }));
+  const removed = new Set([nodeId]), frontier = [nodeId];
+  while (frontier.length) for (const id of dependents.get(frontier.pop()) || []) {
+    if (!removed.has(id)) { removed.add(id); frontier.push(id); }
+  }
+  return nodes.filter(node => removed.has(node.node_id));
+}
+
+function showDeleteScope(nodes) {
+  document.getElementById("delete-message").textContent =
+    `删除「${blockLabel(nodes.find(n => n.node_id === PENDING_DELETE.nodeId))}」？包括下游及依赖它的对比，共 ${nodes.length} 个块；确认后立即删除，不能撤销。`;
+  document.getElementById("delete-affected").replaceChildren(
+    ...nodes.map(node => element("li", "", `${blockLabel(node)} · ${node.node_id}`)));
+  PENDING_DELETE.scope = JSON.stringify(nodes.map(n => n.node_id).sort());
+}
+
+function deleteNode(nodeId) {
+  if (PENDING_DELETE) return;
+  const node = APP_STATE?.nodes.find(n => n.node_id === nodeId);
+  if (!node || !(node.can_delete ?? (!node.is_root && node.block_id !== "partition_area"))) return;
+  PENDING_DELETE = { nodeId, source: document.activeElement, busy: false,
+    dataset: rootDatasetSignature() };
+  document.getElementById("delete-error").hidden = true;
+  showDeleteScope(deletionScope(nodeId));
+  document.getElementById("delete-dialog").showModal();
+}
+
+function closeDeleteDialog() {
+  const source = PENDING_DELETE?.source;
+  document.getElementById("delete-dialog").close();
+  PENDING_DELETE = null;
+  const focus = source?.isConnected ? source : document.querySelector('.workflow-node[aria-current="step"]');
+  focus?.focus({ preventScroll: true });
+}
+
+async function confirmNodeDeletion() {
+  const pending = PENDING_DELETE;
+  if (!pending || pending.busy) return;
+  pending.busy = true;
+  const confirm = document.getElementById("btn-confirm-delete"), cancel = document.getElementById("btn-cancel-delete");
+  confirm.disabled = cancel.disabled = true;
+  confirm.textContent = "正在删除…";
+  const error = document.getElementById("delete-error");
+  error.hidden = true;
   try {
-    const res = await apiFetch(`/api/nodes/${nodeId}`, { method: "DELETE" });
+    // Finish earlier writes; never delete a newly changed scope without showing it.
+    await API_WRITE_QUEUE.catch(() => {});
+    if (rootDatasetSignature() !== pending.dataset) throw new Error("数据集已切换，请取消后在当前数据集重新选择。");
+    const node = APP_STATE.nodes.find(n => n.node_id === pending.nodeId);
+    if (!node || !(node.can_delete ?? (!node.is_root && node.block_id !== "partition_area")))
+      throw new Error("此块已不存在或当前不可删除。");
+    const affected = deletionScope(pending.nodeId);
+    if (JSON.stringify(affected.map(n => n.node_id).sort()) !== pending.scope) {
+      showDeleteScope(affected);
+      throw new Error("等待中的参数更新改变了删除范围，已刷新列表，请确认当前范围。");
+    }
+    const res = await apiFetch(`/api/nodes/${pending.nodeId}`, { method: "DELETE" });
+    // Discard delayed display-only refreshes for nodes that no longer exist.
+    affected.forEach(n => (n.params_schema || []).forEach(spec => {
+      const key = `${n.node_id}_${spec.name}`;
+      clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
+    }));
     applyState(res.state);
-    showToast("已移除分支节点");
+    closeDeleteDialog();
+    showToast("已删除所选块及其依赖分支");
   } catch (err) {
-    showToast(err.message);
+    error.textContent = err.message; error.hidden = false;
+  } finally {
+    pending.busy = false;
+    confirm.disabled = cancel.disabled = false;
+    confirm.textContent = "确认删除";
   }
 }
 
 /* --- Right Export Cart & Rigid 1..9 PPT Grid Wireframe Renderer --- */
 function renderExportSlides(cartItems) {
   const container = document.getElementById("export-slides-container");
-  container.innerHTML = "";
+  if (!container) return;
+  const terminal = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+  const keys = terminal?.params_values?.figure_keys || [];
+  if (keys.length) cartItems = APP_STATE.nodes.flatMap(n => n.figures.map(f => ({ ...f, node_id: n.node_id })))
+    .filter(f => keys.includes(`${f.node_id}::${f.slot_id}`));
+  container.replaceChildren();
   if (!cartItems.length) {
-    container.innerHTML =
-      '<div style="color:#71717A;font-size:12.5px;text-align:center;padding:30px 10px;">暂未勾选图件。<br/>在左侧任意积木图上方勾选 ☑ 即可自动排入 PPT 网格。</div>';
+    container.appendChild(element("p", "empty-hint", "在参数卡片勾选图件，或在终点内单独选择。Play 统一执行。"));
     return;
   }
-
   const pages = {};
-  cartItems.forEach((it) => {
-    const p = it.slide_page || 1;
-    if (!pages[p]) pages[p] = [];
-    pages[p].push(it);
-  });
-
-  Object.keys(pages)
-    .sort((a, b) => Number(a) - Number(b))
-    .forEach((pNo) => {
-      const items = pages[pNo];
-      const count = Math.min(items.length, 9);
-      const splits = GRID_SPLITS[count] || [3, 3, 3];
-
-      const card = document.createElement("div");
-      card.className = "slide-preview-card";
-
-      const head = document.createElement("div");
-      head.className = "slide-preview-title";
-      head.innerHTML = `<span>Slide Page ${pNo}</span><span>${items.length} 张图 (${splits.join("+")} 固定布局)</span>`;
-      card.appendChild(head);
-
-      const mock = document.createElement("div");
-      mock.className = "slide-canvas-mock";
+  cartItems.forEach(item => (pages[item.slide_page || 1] ||= []).push(item));
+  Object.keys(pages).sort((a, b) => Number(a) - Number(b)).forEach(page => {
+    const all = pages[page];
+    for (let start = 0; start < all.length; start += 9) {
+      const items = all.slice(start, start + 9);
+      const splits = GRID_SPLITS[items.length];
+      const card = element("div", "slide-preview-card");
+      card.appendChild(element("div", "slide-preview-title", `P${page}${start ? " · 续页 " + (start / 9 + 1) : ""} · ${items.length} 张图`));
+      const mock = element("div", "slide-canvas-mock");
       let cursor = 0;
-      splits.forEach((cols) => {
-        const r = document.createElement("div");
-        r.className = "slide-mock-row";
+      splits.forEach(cols => {
+        const row = element("div", "slide-mock-row");
         for (let c = 0; c < cols; c++) {
-          const cell = document.createElement("div");
-          cell.className = "slide-mock-cell";
+          const cell = element("div", "slide-mock-cell");
           const item = items[cursor++];
-          if (item) {
-            const im = document.createElement("img");
-            im.src = item.data_url;
-            im.title = item.title;
-            cell.appendChild(im);
-          }
-          r.appendChild(cell);
+          const image = document.createElement("img");
+          image.src = item.data_url; image.alt = item.title; image.title = item.title;
+          image.onclick = () => openLightbox(image.src, image.alt, image);
+          cell.appendChild(image); row.appendChild(cell);
         }
-        mock.appendChild(r);
+        mock.appendChild(row);
       });
-      card.appendChild(mock);
-      container.appendChild(card);
-    });
+      card.appendChild(mock); container.appendChild(card);
+    }
+  });
 }
 
 /* --- Scratch '+' Block Drawer --- */
-async function openBlockDrawer(parentId) {
+async function openBlockDrawer(parentId, edge = null) {
   ACTIVE_DRAWER_PARENT = parentId;
-  ACTIVE_DRAWER_CAT = "all";
+  ACTIVE_DRAWER_EDGE = edge;
   try {
-    const data = await apiFetch(`/api/catalog/${parentId}`);
-    ACTIVE_DRAWER_BLOCKS = data.blocks || [];
+    const data = await apiFetch(parentId === null ? "/api/root-catalog" : `/api/catalog/${parentId}`);
+    ACTIVE_DRAWER_BLOCKS = (data.blocks || []).filter(block => block.block_id !== "export_sink" &&
+      (!edge || (!block.is_root && block.block_id !== "partition_area")));
+    const groups = drawerGroups();
+    if (!groups.some(([key]) => key === ACTIVE_DRAWER_CAT)) ACTIVE_DRAWER_CAT = groups[0]?.[0] || null;
+    document.getElementById("drawer-modal-title").textContent = parentId === null ? "新增独立起点" : edge ? "在连线中插入步骤" : "选择要拼接的积木块";
     document.getElementById("drawer-upstream-info").textContent =
-      `当前挂接父节点: ${parentId} · 上游数据包输出语义轴: [${(data.upstream_axes || []).join(", ")}]（不满足维度卡扣的积木已自动防呆禁用）`;
+      parentId === null ? "新起点独立选择数据；不替换已有起点或分支。可先使用相同文件，再在导入中切换。" :
+      `${edge ? `插入 ${parentId} → ${edge.child_id} · 只改这一条连线` : `追加 / 分叉于 ${parentId}`} · 输入轴 [${(data.upstream_axes || []).join(", ")}]`;
     renderDrawerTabs();
     renderDrawerGrid();
     document.getElementById("drawer-modal").classList.add("open");
@@ -523,68 +933,71 @@ async function openBlockDrawer(parentId) {
   }
 }
 
+const DRAWER_GROUPS = {
+  ingest: { label: "导入与标定", categories: ["ingest"] },
+  image: { label: "图像处理", categories: ["geometry", "integrate", "partition"] },
+  background: { label: "背底扣除", categories: ["zlp", "spectral"] },
+  physics: { label: "物理量计算", categories: ["physics"] },
+  advisor: { label: "AI 直觉参谋", categories: ["advisor"] },
+};
+
+function drawerGroup(block) {
+  return block.category_group || Object.keys(DRAWER_GROUPS).find(key => DRAWER_GROUPS[key].categories.includes(block.category)) || "background";
+}
+
+function drawerGroups() {
+  return Object.entries(DRAWER_GROUPS).filter(([key]) =>
+    (ACTIVE_DRAWER_PARENT === null ? key === "ingest" : key !== "ingest") &&
+    ACTIVE_DRAWER_BLOCKS.some(block => drawerGroup(block) === key));
+}
+
 function renderDrawerTabs() {
   const tabs = document.getElementById("drawer-cat-tabs");
-  tabs.innerHTML = "";
-  const allBtn = document.createElement("button");
-  allBtn.className = "btn" + (ACTIVE_DRAWER_CAT === "all" ? " btn-primary" : "");
-  allBtn.textContent = "全部类别";
-  allBtn.onclick = () => {
-    ACTIVE_DRAWER_CAT = "all";
-    renderDrawerTabs();
-    renderDrawerGrid();
-  };
-  tabs.appendChild(allBtn);
-
-  Object.entries(CATEGORIES).forEach(([catKey, meta]) => {
-    if (catKey === "ingest") return;
-    const b = document.createElement("button");
-    b.className = "btn" + (ACTIVE_DRAWER_CAT === catKey ? " btn-primary" : "");
-    b.textContent = meta.label;
-    b.onclick = () => {
-      ACTIVE_DRAWER_CAT = catKey;
-      renderDrawerTabs();
-      renderDrawerGrid();
-    };
-    tabs.appendChild(b);
+  tabs.replaceChildren();
+  drawerGroups().forEach(([key, meta]) => {
+    const button = element("button", "btn" + (ACTIVE_DRAWER_CAT === key ? " btn-primary" : ""), meta.label);
+    button.onclick = () => { ACTIVE_DRAWER_CAT = key; renderDrawerTabs(); renderDrawerGrid(); };
+    tabs.appendChild(button);
   });
 }
 
 function renderDrawerGrid() {
   const grid = document.getElementById("drawer-blocks-grid");
-  grid.innerHTML = "";
-  ACTIVE_DRAWER_BLOCKS.filter(
-    (b) => ACTIVE_DRAWER_CAT === "all" || b.category === ACTIVE_DRAWER_CAT
-  ).forEach((blk) => {
-    const div = document.createElement("div");
-    div.className = "drawer-item" + (blk.compatible ? "" : " disabled");
-    div.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span class="cat-badge" style="background:${blk.tint};color:${blk.color};">${blk.category_label}</span>
-        <span style="font-size:11px;color:${blk.compatible ? "#166534" : "#B91C1C"};">
-          ${blk.compatible ? "● 卡扣匹配" : "✕ 维度不符"}
-        </span>
-      </div>
-      <strong style="font-size:13.5px;">${blk.title}</strong>
-      <p style="margin:0;font-size:12px;color:#52525B;">${blk.summary}</p>
-      <small style="color:#71717A;">${blk.compatible ? blk.produces_desc : blk.compatibility_reason}</small>
-    `;
-    if (blk.compatible) {
-      div.addEventListener("click", async () => {
-        document.getElementById("drawer-modal").classList.remove("open");
-        try {
-          const res = await apiFetch("/api/nodes", {
-            method: "POST",
-            body: JSON.stringify({ parent_id: ACTIVE_DRAWER_PARENT, block_id: blk.block_id }),
-          });
-          applyState(res.state);
-          showToast(`已拼接积木：${blk.title}`);
-        } catch (err) {
-          showToast("拼接失败: " + err.message, 3500);
-        }
-      });
+  grid.replaceChildren();
+  const definition = DRAWER_GROUPS[ACTIVE_DRAWER_CAT];
+  if (!definition) { grid.appendChild(element("p", "empty-hint", "此位置暂无可追加的处理块。")); return; }
+  const blocks = ACTIVE_DRAWER_BLOCKS.filter(block => drawerGroup(block) === ACTIVE_DRAWER_CAT);
+  blocks.sort((a, b) => {
+    const rank = block => { const i = definition.categories.indexOf(block.category); return i < 0 ? 99 : i; };
+    return rank(a) - rank(b);
+  });
+  let section = "";
+  blocks.forEach(blk => {
+    const subsection = blk.category_section || (blk.category === "zlp" ? "零峰" : "远端");
+    if (ACTIVE_DRAWER_CAT === "background" && subsection !== section) {
+      grid.appendChild(element("h4", "drawer-section-title", subsection)); section = subsection;
     }
-    grid.appendChild(div);
+    const item = element("div", "drawer-item" + (blk.compatible ? "" : " disabled"));
+    const add = element("button", "drawer-add", blockLabel(blk));
+    add.disabled = !blk.compatible;
+    const badge = element("span", "cat-badge", ACTIVE_DRAWER_CAT === "background" ? subsection : definition.label);
+    badge.style.color = blk.color || "#475569"; badge.style.background = blk.tint || "#F1F5F9";
+    const details = element("details", "drawer-description");
+    details.append(element("summary", "", "简介"), element("p", "", blk.summary || ""),
+      element("small", "", blk.compatible ? blk.produces_desc || "" : blk.compatibility_reason || ""));
+    details.addEventListener("click", event => event.stopPropagation());
+    item.append(badge, add, details);
+    if (blk.compatible) item.addEventListener("click", async () => {
+      document.getElementById("drawer-modal").classList.remove("open");
+      try {
+        const edge = ACTIVE_DRAWER_EDGE;
+        const res = await apiFetch(ACTIVE_DRAWER_PARENT === null ? "/api/roots" : edge ? "/api/edges/insert" : "/api/nodes", { method: "POST",
+          body: JSON.stringify({ parent_id: ACTIVE_DRAWER_PARENT, block_id: blk.block_id, ...(edge || {}) }) });
+        applyState(res.state, res.added_node_id);
+        showToast(`已拼接积木：${blockLabel(blk)}`);
+      } catch (err) { showToast("拼接失败: " + err.message, 3500); }
+    });
+    grid.appendChild(item);
   });
 }
 
@@ -664,25 +1077,57 @@ async function promoteTempBlock() {
   }
 }
 
-function openLightbox(url, caption) {
+function openLightbox(url, caption, source = document.activeElement) {
+  LIGHTBOX_SOURCE = source;
   document.getElementById("lightbox-img").src = url;
   document.getElementById("lightbox-caption").textContent = caption;
   document.getElementById("lightbox-modal").classList.add("open");
+  document.getElementById("btn-close-lightbox").focus();
+}
+
+function closeLightbox() {
+  document.getElementById("lightbox-modal").classList.remove("open");
+  if (LIGHTBOX_SOURCE?.isConnected) LIGHTBOX_SOURCE.focus();
+}
+
+function rootDatasetSignature() {
+  return JSON.stringify([APP_STATE?.active_dataset?.group_key,
+    ...(APP_STATE?.nodes || []).filter(n => n.is_root).map(n => [n.node_id, n.dataset?.group_key])]);
 }
 
 /* --- Event Bindings --- */
 document.addEventListener("DOMContentLoaded", () => {
   bootstrap();
+  new ResizeObserver(scheduleTreeLayout).observe(document.getElementById("tree-canvas-root"));
+  document.fonts.ready.then(scheduleTreeLayout);
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (document.getElementById("delete-dialog").open) return; // native dialog cancel handles focus
+    if (document.getElementById("lightbox-modal").classList.contains("open")) closeLightbox();
+    else ["drawer-modal", "smith-modal"].forEach(id => document.getElementById(id).classList.remove("open"));
+    document.querySelector(".agent-composer").open = false;
+  });
 
+  document.getElementById("btn-add-root").addEventListener("click", () => openBlockDrawer(null));
+  document.getElementById("btn-add-endpoint").addEventListener("click", async event => {
+    const button = event.currentTarget; button.disabled = true;
+    try {
+      const result = await apiFetch("/api/endpoints", { method: "POST", body: "{}" });
+      applyState(result.state, result.added_node_id); showToast("已添加右侧终点，所有块自动连入；Play 才导出");
+    } catch (error) { showToast("添加终点失败: " + error.message, 4000); }
+    finally { button.disabled = false; }
+  });
   document.getElementById("dataset-select").addEventListener("change", async (e) => {
+    const nodeId = ACTIVE_NODE_ID;
     try {
       const res = await apiFetch("/api/select-dataset", {
         method: "POST",
-        body: JSON.stringify({ group_key: e.target.value }),
+        body: JSON.stringify({ group_key: e.target.value, node_id: nodeId }),
       });
-      applyState(res.state);
-      showToast(`已切换至数据集 ${e.target.value} 并自动套用当前积木树`);
+      applyState(res.state, nodeId);
+      showToast("已切换所选起点的数据并更新依赖分支");
     } catch (err) {
+      renderActiveNode();
       showToast(err.message);
     }
   });
@@ -703,7 +1148,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btn-save-recipe").addEventListener("click", async () => {
-    const name = window.prompt("为这条自动线命名：", document.getElementById("export-wf-name").value || "我的EELS自动线");
+    const name = window.prompt("为这条自动线命名：", "我的EELS自动线");
     if (!name) return;
     try {
       const res = await apiFetch("/api/recipes/save", {
@@ -731,12 +1176,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  document.getElementById("btn-reset-seed").addEventListener("click", async () => {
-    const res = await apiFetch("/api/reset-tree", { method: "POST" });
-    applyState(res.state);
-    showToast("已恢复初始双分支演示树");
-  });
-
   document.getElementById("btn-agent-compose").addEventListener("click", async () => {
     const goal = document.getElementById("agent-goal-input").value.trim() || "标准对齐、AI选窗扣背景与自动分区对比";
     try {
@@ -751,32 +1190,44 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  document.getElementById("btn-cancel-delete").onclick = closeDeleteDialog;
+  document.getElementById("btn-confirm-delete").onclick = confirmNodeDeletion;
+  document.getElementById("delete-dialog").addEventListener("cancel", event => {
+    event.preventDefault();
+    if (!PENDING_DELETE?.busy) closeDeleteDialog();
+  });
+
   // Modals close
   document.getElementById("btn-close-drawer").onclick = () =>
     document.getElementById("drawer-modal").classList.remove("open");
   document.getElementById("btn-close-smith").onclick = () =>
     document.getElementById("smith-modal").classList.remove("open");
-  document.getElementById("btn-close-lightbox").onclick = () =>
-    document.getElementById("lightbox-modal").classList.remove("open");
+  document.getElementById("btn-close-lightbox").onclick = closeLightbox;
 
   document.getElementById("btn-smith-generate").onclick = generateSmithCode;
   document.getElementById("btn-smith-dryrun").onclick = () => verifyOrAttachTempBlock(false);
   document.getElementById("btn-smith-attach-temp").onclick = () => verifyOrAttachTempBlock(true);
   document.getElementById("btn-smith-promote").onclick = promoteTempBlock;
 
-  // Exports
-  const wfName = () => encodeURIComponent(document.getElementById("export-wf-name").value || "STEM-EELS 自动线");
-  document.getElementById("btn-export-single-pptx").onclick = () => {
-    window.location.href = `/api/export/pptx?batch=false&name=${wfName()}`;
-  };
-  document.getElementById("btn-export-single-html").onclick = () => {
-    window.location.href = `/api/export/html?batch=false&name=${wfName()}`;
-  };
-  document.getElementById("btn-export-single-zip").onclick = () => {
-    window.location.href = `/api/export/bundle-zip?batch=false&name=${wfName()}`;
-  };
-  document.getElementById("btn-export-batch-pptx").onclick = () => {
-    showToast("正在批量运行同模态全部数据并按固定网格累加生成大 PPTX...", 3200);
-    window.location.href = `/api/export/pptx?batch=true&name=${wfName()}`;
+  document.getElementById("btn-play").onclick = async () => {
+    const button = document.getElementById("btn-play");
+    button.disabled = true;
+    try {
+      showToast("正在执行各终点导出…");
+      for (const [key, send] of Array.from(PENDING_LIGHT_UPDATES)) {
+        clearTimeout(lightDebounceTimers[key]);
+        await send();
+      }
+      await API_WRITE_QUEUE;
+      const response = await fetch("/api/play", { method: "POST" });
+      if (!response.ok) throw new Error((await response.json()).detail || "导出失败");
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url; link.download = "EELS_Outputs.zip";
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      showToast("已生成导出包；各终点分目录保存，警告见 outputs.json。", 4500);
+    } catch (err) { showToast(err.message, 4500); }
+    finally { button.disabled = false; }
   };
 });

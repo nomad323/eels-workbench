@@ -1,0 +1,988 @@
+// Frontend-only regression tests. Synthetic SVGs are UI fixtures, not scientific results.
+// Run with Playwright installed, or set PLAYWRIGHT_MODULE to its module directory.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+let browser, server, origin;
+const assets = {
+  '/': 'static/index.html',
+  '/static/styles/index.css': 'static/styles/index.css',
+  '/static/js/app.js': 'static/js/app.js',
+  '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
+  '/static/js/fit-windows.js': 'static/js/fit-windows.js',
+};
+
+before(async () => {
+  server = http.createServer(async (req, res) => {
+    const asset = assets[req.url];
+    if (!asset) { res.writeHead(404).end(); return; }
+    res.setHeader('Content-Type', asset.endsWith('.css') ? 'text/css' : asset.endsWith('.js') ? 'text/javascript' : 'text/html');
+    res.end(await fs.readFile(path.join(__dirname, '..', asset)));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch({ headless: true });
+});
+
+after(async () => {
+  if (browser) await browser.close();
+  if (server) await new Promise(resolve => server.close(resolve));
+});
+
+function figure(slot, revision = 0) {
+  const title = `${slot} · revision ${revision}`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#eef4ff"/><text x="40" y="250">${title}</text></svg>`;
+  return { slot_id: slot, title, data_url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`, checked: false, slide_page: 1 };
+}
+
+function fixture(suffix = '') {
+  const node = (id, parent, title) => ({
+    node_id: id + suffix, parent_id: parent ? parent + suffix : null, title,
+    category_label: '测试节点', axes: ['y', 'x', 'E'], shape: [36, 48, 320],
+    params_schema: [], params_values: {}, figures: [figure(id)], metrics: {}, status: 'ok',
+  });
+  const nodes = [node('root', null, '同步采集配对导入'), node('align', 'root', 'HAADF 对齐'),
+    node('integrate', 'align', '全谱积分'), node('partition', 'align', '自动分区'), node('compare', 'partition', '跨分支对比')];
+  nodes[0].is_root = true;
+  nodes[0].block_id = 'ingest_synchronized';
+  nodes[0].figures = [figure('raw_haadf'), figure('raw_eels_mean')];
+  const align = nodes[1];
+  align.params_schema = [
+    { name: 'dim', label: '对齐维度', kind: 'select', tier: 'heavy', options: [{ value: 'x', label: '横向快扫轴 x' }], default: 'x' },
+    { name: 'max_shift', label: '最大搜索位移', kind: 'slider', tier: 'heavy', min_val: 1, max_val: 25, default: 10 },
+    { name: 'ref', label: '参考策略', kind: 'select', tier: 'heavy', options: [{ value: 'median', label: '全局中位轮廓拉直（长标签不应撑宽面板）' }], default: 'median' },
+    { name: 'damping', label: '递推阻尼', kind: 'slider', tier: 'heavy', min_val: 0.2, max_val: 1, step: 0.05, default: 0.85 },
+    { name: 'inspect_row', label: '检视行号', kind: 'slider', tier: 'light', min_val: 0, max_val: 35, default: 12 },
+    { name: 'cmap', label: '色卡', kind: 'select', tier: 'light', options: [{ value: 'magma', label: 'Magma' }], default: 'magma' },
+  ];
+  align.params_values = Object.fromEntries(align.params_schema.map(p => [p.name, p.default]));
+  align.figures = [figure('comparison'), figure('row', 12)];
+  align.metrics = { '更新版本': 0 };
+  nodes[0].figures[0].checked = true;
+  return { nodes, export_cart: [] };
+}
+
+async function openFixture(t, viewport = { width: 1366, height: 768 }, configure = () => {}, initialNode = 'align') {
+  const context = await browser.newContext({ viewport });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  let state = fixture();
+  configure(state);
+  const requests = [], errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  t.after(() => assert.deepEqual(errors, []));
+  const syncCart = () => {
+    state.export_cart = state.nodes.flatMap(n => n.figures.filter(f => f.checked).map(f => ({ ...f, node_id: n.node_id })));
+  };
+  await page.route('**/api/**', async route => {
+    const req = route.request(), url = new URL(req.url()).pathname;
+    requests.push([req.method(), url]);
+    const body = req.postDataJSON() || {};
+    let result;
+    if (url === '/api/bootstrap') {
+      syncCart();
+      result = { state, categories: {}, recipes: [], pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
+    } else if (url.startsWith('/api/catalog/')) {
+      result = { blocks: [{ block_id: 'zlp_energy_align', title: '零损失峰定位与能量校准', summary: '逐 q 点归零', compatible: true, category: 'geometry', category_label: '几何', produces_desc: '零峰校准' }] };
+    } else if (url === '/api/play') {
+      await route.fulfill({ contentType: 'application/zip', body: 'UI download fixture, not a scientific output' });
+      return;
+    } else if (url === '/api/edges/insert') {
+      const child = state.nodes.find(n => n.node_id === body.child_id);
+      const added = { ...fixture().nodes[2], node_id: 'inserted', parent_id: body.parent_id, block_id: body.block_id };
+      if (body.edge_kind === 'reference') child.params_values.ref_node_ids = child.params_values.ref_node_ids.map(id => id === body.parent_id ? added.node_id : id);
+      else child.parent_id = added.node_id;
+      state.nodes.push(added);
+      result = { state, added_node_id: added.node_id };
+    } else if (url === '/api/endpoints') {
+      const added = { ...fixture().nodes[2], node_id: 'endpoint_' + state.nodes.length, parent_id: state.nodes[0].node_id,
+        block_id: 'export_sink', title: '终点', is_endpoint: true, figures: [],
+        params_schema: [{name:'report_name',label:'文件名',kind:'text',tier:'light'}],
+        params_values: {report_name:'EELS',formats:['pptx'],scope:'current',figure_keys:[]} };
+      state.nodes.push(added); result = { state, added_node_id: added.node_id };
+    } else if (url === '/api/nodes' && req.method() === 'POST') {
+      const added = { ...fixture().nodes[2], node_id: 'new_step', parent_id: body.parent_id,
+        block_id: body.block_id, summary: 'EELS：零峰校准；色散信号：逐动量点归零。' };
+      state.nodes.push(added);
+      result = { state, added_node_id: added.node_id };
+    } else if (url.endsWith('/params')) {
+      const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
+      Object.assign(node.params_values, body.params);
+      node.metrics['更新版本']++;
+      const revision = node.metrics['更新版本'];
+      node.figures = node.figures.map(f => ({ ...f, ...figure(f.slot_id, f.slot_id === 'row' ? node.params_values.inspect_row : revision), checked: f.checked, slide_page: f.slide_page }));
+      // A row slider affects just the row preview, not the comparison figure.
+      if (Object.hasOwn(body.params, 'inspect_row')) node.figures[0] = figure('comparison');
+      if (Object.hasOwn(body.params, 'show_diff')) node.figures = body.params.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
+      syncCart();
+      result = { state };
+    } else if (url.endsWith('/check-figure')) {
+      const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
+      Object.assign(node.figures.find(f => f.slot_id === body.slot_id), { checked: body.checked, slide_page: body.slide_page });
+      syncCart();
+      result = { state };
+    } else if (req.method() === 'DELETE') {
+      const removed = new Set([url.split('/')[3]]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        state.nodes.filter(n => n.block_id !== "export_sink").forEach(n => {
+          const inputs = [n.parent_id, ...(n.params_values.ref_node_ids || []), n.params_values.ref_node_id];
+          if (!removed.has(n.node_id) && inputs.some(id => removed.has(id))) { removed.add(n.node_id); changed = true; }
+        });
+      }
+      state.nodes = state.nodes.filter(n => !removed.has(n.node_id));
+      state.nodes.filter(n => n.block_id === "export_sink" && removed.has(n.parent_id)).forEach(n => { n.parent_id = state.nodes[0].node_id; });
+      syncCart();
+      result = { state };
+    } else if (url === '/api/select-dataset') {
+      state = fixture('-new');
+      syncCart();
+      result = { state };
+    } else {
+      throw new Error(`Unexpected mock API request: ${req.method()} ${url}`);
+    }
+    await route.fulfill({ json: result });
+  });
+  await page.goto(origin);
+  await page.locator('.block-card').waitFor({ timeout: 10000 }).catch(async error => {
+    throw new Error(`${error.message}; toast: ${await page.locator('#toast').textContent()}`);
+  });
+  assert.equal(await page.locator('#node-inspector').isVisible(), true);
+  assert.equal(await page.locator('.block-description[open]').count(), 0);
+  assert.equal(await page.locator('#btn-toggle-inspector, .node-expand').count(), 0);
+  if (initialNode) await page.locator(`.workflow-node[data-node-id="${initialNode}"]`).click();
+  return { page, requests };
+}
+
+async function assertFits(page) {
+  const sizes = await page.evaluate(() => ({
+    width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight,
+    images: Array.from(document.querySelectorAll('.fig-item .fig-img')).map(image => ({
+      ...image.getBoundingClientRect().toJSON(), fit: getComputedStyle(image).objectFit,
+    })),
+  }));
+  assert.ok(sizes.scrollWidth <= sizes.width, JSON.stringify(sizes));
+  assert.ok(sizes.scrollHeight <= sizes.height, JSON.stringify(sizes));
+  for (const image of sizes.images) {
+    assert.ok(image.top > 0 && image.bottom <= sizes.height);
+    assert.ok(image.right <= sizes.width && image.left >= 0);
+    assert.ok(image.width > 45 && image.height > 90, JSON.stringify(sizes));
+    assert.equal(image.fit, 'contain');
+  }
+}
+
+for (const [width, height] of [[1920, 1080], [1440, 900], [1366, 768], [1280, 720], [1024, 768], [390, 844]]) {
+  test(`viewport ${width}×${height}: controls and fitted preview stay on one page`, async t => {
+    const { page } = await openFixture(t, { width, height });
+    assert.equal(await page.locator('.block-card').count(), 1);
+    assert.equal(await page.locator('.workflow-node').count(), 5);
+    await assertFits(page);
+    if (width >= 1024) {
+      const panel = await page.locator('.params-panel').boundingBox();
+      const image = await page.locator('.fig-item .fig-img').first().boundingBox();
+      const tree = await page.locator('.tree-root').boundingBox();
+      assert.ok(image.y + image.height <= tree.y);
+      assert.ok(panel.x + panel.width <= image.x);
+      assert.ok(tree.height >= height * 0.45);
+    }
+    assert.equal(await page.locator('.topbar, .workspace-toolbar, #btn-toggle-export').count(), 0);
+    await assertFits(page);
+  });
+}
+test('live slider keeps focus, reveals changed output, and opens the current image', async t => {
+  const { page } = await openFixture(t);
+  const slider = page.getByLabel('检视行', { exact: true });
+  const originalInput = await slider.elementHandle();
+  await slider.focus();
+  await slider.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('.fig-item[data-slot-id="row"] img').alt === 'row · revision 13');
+  assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
+  assert.equal(await page.getByLabel('检视行 数值', { exact: true }).inputValue(), '13');
+  assert.match(await page.locator('.metrics-bar').textContent(), /更新版本: 1/);
+  const source = await page.locator('.fig-item[data-slot-id="row"] img').getAttribute('src');
+  await page.locator('.fig-item[data-slot-id="row"] img').click();
+  assert.equal(await page.locator('#lightbox-img').getAttribute('src'), source);
+  assert.equal(await page.locator('#lightbox-caption').textContent(), 'row · revision 13');
+});
+
+test('light output-slot changes update only figures and keep the existing slider DOM', async t => {
+  const { page } = await openFixture(t);
+  const slider = await page.getByLabel('检视行', { exact: true }).elementHandle();
+  await slider.focus();
+  await page.evaluate(() => patchNodeParam('align', { show_diff: false }, true));
+  assert.equal(await page.locator('.fig-item').count(), 1);
+  assert.equal(await page.evaluate(el => el === document.activeElement, slider), true);
+  await page.evaluate(() => patchNodeParam('align', { show_diff: true }, true));
+  assert.equal(await page.locator('.fig-item').count(), 2);
+  assert.equal(await page.evaluate(el => el.isConnected, slider), true);
+  assert.equal(await page.locator('.fig-item:visible').count(), 2);
+});
+
+test('mouse dragging continues across live preview responses without replacing the slider', async t => {
+  const { page } = await openFixture(t);
+  const slider = page.getByLabel('检视行', { exact: true });
+  const originalInput = await slider.elementHandle();
+  await slider.scrollIntoViewIfNeeded();
+  const bounds = await slider.boundingBox();
+  const y = bounds.y + bounds.height / 2;
+  await page.mouse.move(bounds.x + bounds.width * 0.35, y);
+  await page.mouse.down();
+  try {
+    for (const ratio of [0.6, 0.8]) {
+      await page.mouse.move(bounds.x + bounds.width * ratio, y, { steps: 5 });
+      await page.waitForFunction(() => {
+        const value = document.querySelector('input[id$="-inspect_row"]').value;
+        return document.querySelector('.fig-item[data-slot-id="row"] img').alt === `row · revision ${value}`;
+      });
+      assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
+      await assertFits(page);
+    }
+  } finally {
+    await page.mouse.up();
+  }
+});
+
+test('recompute preserves selected node/figure; navigation does not call the API', async t => {
+  const { page, requests } = await openFixture(t);
+  const slider = page.getByLabel('最大位移 (px)', { exact: true });
+  await slider.focus();
+  await slider.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('.metrics-bar').textContent.includes('更新版本: 1'));
+  assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'), 'align');
+  assert.equal(await page.getByLabel('最大位移 (px)', { exact: true }).inputValue(), '11');
+  const requestCount = requests.length;
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  assert.match(await page.locator('.block-title').textContent(), /全谱积分/);
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  assert.equal(requests.length, requestCount);
+});
+
+test('long parameter lists scroll independently of the preview', async t => {
+  const { page } = await openFixture(t, { width: 1280, height: 720 }, state => {
+    const params = state.nodes[1].params_schema;
+    for (let i = 0; i < 24; i++) params.push({ ...params[1], name: `extra_${i}`, label: `额外参数 ${i}` });
+  });
+  const before = await page.locator('.fig-item img').first().boundingBox();
+  await page.locator('.params-panel').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  assert.ok(await page.locator('.params-panel').evaluate(el => el.scrollTop > 0));
+  assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
+  const del = await page.locator('.btn-icon-del').boundingBox();
+  const inspector = await page.locator('#node-inspector').boundingBox();
+  assert.ok(del.y >= inspector.y && del.y + del.height < inspector.y + 45);
+  assert.equal(await page.locator('.params-panel .block-actions').count(), 0);
+  await assertFits(page);
+});
+
+test('figure export checks and page numbers live in the inspector and survive navigation', async t => {
+  const { page } = await openFixture(t);
+  await page.locator('.figure-options > summary').click();
+  const row = page.locator('.fig-toolbar[data-slot-id="row"]');
+  await row.locator('input[type="number"]').fill('3');
+  await row.locator('input[type="number"]').press('Tab');
+  await page.waitForFunction(() => APP_STATE.export_cart.length === 2);
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  assert.equal(await row.locator('input[type="checkbox"]').isChecked(), true);
+  assert.equal(await row.locator('input[type="number"]').inputValue(), '3');
+  assert.equal(await page.locator('.block-card input, .block-card select, .block-card h3').count(), 0);
+});
+
+test('deleting nodes selects the surviving parent; new dataset IDs choose a valid node', async t => {
+  const { page } = await openFixture(t);
+  await page.locator('.workflow-node[data-node-id="compare"]').click();
+  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'partition');
+  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'align');
+  assert.equal(await page.locator('.workflow-node').count(), 3);
+  await page.locator('#dataset-select').dispatchEvent('change');
+  await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'root-new');
+  await assertFits(page);
+});
+
+test('sidebar is always visible; only descriptions are folded without resizing the images', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[1].block_id = 'zlp_energy_align';
+    state.nodes[1].summary = 'EELS：零峰校准；色散信号：逐动量点归零。';
+  });
+  assert.equal(await page.locator('.block-title').textContent(), 'ZLP Align');
+  assert.equal(await page.locator('#node-inspector').isVisible(), true);
+  const before = await page.locator('.fig-item img').first().boundingBox();
+  await page.locator('.block-description summary').click();
+  assert.match(await page.locator('.block-description').textContent(), /逐动量点归零/);
+  assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
+  assert.equal(await page.locator('#btn-toggle-inspector, .node-expand').count(), 0);
+});
+
+test('adding a block immediately selects its result with the sidebar still visible', async t => {
+  const { page } = await openFixture(t, undefined, () => {});
+  await page.getByRole('button', { name: '在 HAADF 对齐 后追加或分叉', exact: true }).click();
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'new_step');
+  assert.equal(await page.locator('.workflow-node').count(), 6);
+  assert.equal(await page.locator('.block-title').textContent(), 'ZLP Align');
+  assert.equal(await page.locator('#node-inspector').isVisible(), true);
+});
+
+test('all blocks show every output side by side, without single-image mode', async t => {
+  for (const [blockId, slots] of [
+    ['haadf_row_align', ['aligned_haadf_clean', 'haadf_shift_trace']],
+    ['zlp_energy_align', ['zlp_aligned_spectra', 'zlp_aligned_eq', 'zlp_shift_map']],
+    ['powerlaw_background', ['powerlaw_fit_diagnostic', 'powerlaw_net_spectrum']],
+    ['pearson_background', ['pearson_envelope_fit', 'pearson_signed_residual_1d']],
+  ]) {
+    const { page } = await openFixture(t, undefined, state => {
+      state.nodes[1].block_id = blockId;
+      state.nodes[1].figures = slots.map(slot => figure(slot));
+    });
+    assert.equal(await page.locator('.fig-item:visible').count(), slots.length);
+    assert.equal(await page.locator('.view-mode, .figure-select').count(), 0);
+    const boxes = await page.locator('.fig-item img').evaluateAll(images => images.map(image => image.getBoundingClientRect().toJSON()));
+    assert.ok(boxes.every(box => box.y === boxes[0].y));
+    await assertFits(page);
+  }
+});
+
+test('import shows two images; workflow loading and saving stay next to Play, never as a block', async t => {
+  const { page } = await openFixture(t, undefined, () => {}, null);
+  assert.equal(await page.locator('.fig-item:visible').count(), 2);
+  assert.equal(await page.locator('#dataset-select').isVisible(), true);
+  assert.equal(await page.locator('.workflow-head #recipe-select').isVisible(), true);
+  assert.equal(await page.locator('.workflow-head #btn-save-recipe').isVisible(), true);
+  assert.equal(await page.locator('.workflow-node[data-node-id="@workflow"], #btn-reset-seed').count(), 0);
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  assert.equal(await page.locator('#dataset-select').isVisible(), false);
+  assert.equal(await page.locator('#recipe-select').isVisible(), true);
+  assert.equal(await page.locator('#recipe-select').count(), 1);
+});
+
+test('drawer descriptions start collapsed and expanding one never adds a block', async t => {
+  const { page, requests } = await openFixture(t);
+  await page.getByRole('button', { name: '在 HAADF 对齐 后追加或分叉', exact: true }).click();
+  assert.equal(await page.locator('.drawer-description[open]').count(), 0);
+  await page.locator('.drawer-description summary').click();
+  assert.equal(await page.locator('.drawer-description[open]').count(), 1);
+  assert.equal(requests.filter(([method, url]) => method === 'POST' && url === '/api/nodes').length, 0);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#drawer-modal').isVisible(), false);
+});
+
+test('drawer has merged image/background groups, zero/far sections, ordered operators and no all/output entry', async t => {
+  const { page, requests } = await openFixture(t);
+  const zeros = Array.from({length:7}, (_, i) => ({block_id:'zero_' + i,title:'Zero ' + i,category:'zlp',compatible:true}));
+  await page.route('**/api/catalog/align', route => route.fulfill({ json: { blocks: [
+    {block_id:'auto_partition',title:'Partition',category:'partition',compatible:true},
+    {block_id:'powerlaw_background',title:'Power law',category:'spectral',compatible:true},
+    {block_id:'pearson_background',title:'Pearson',category:'zlp',compatible:true},
+    ...zeros,
+    {block_id:'fourier_kk_transform',title:'KK',category:'physics',compatible:true},
+    {block_id:'eels_spatial_integrate',title:'Integrate',category:'integrate',compatible:true},
+    {block_id:'zlp_energy_align',title:'Align',category:'geometry',compatible:true},
+    {block_id:'export_sink',title:'导出篮',category:'output',compatible:true},
+  ] } }));
+  await page.getByRole('button', {name:'在 HAADF 对齐 后追加或分叉',exact:true}).click();
+  await page.locator('#drawer-modal.open').waitFor();
+  assert.deepEqual(await page.locator('#drawer-cat-tabs button').allTextContents(), ['图像处理','背底扣除','物理量计算']);
+  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','EELS 积分','自动分区']);
+  assert.equal(await page.getByRole('button', {name:/全部类别|全部选项|导出篮/}).count(), 0);
+  await page.locator('#drawer-cat-tabs').getByRole('button', {name:'背底扣除',exact:true}).click();
+  assert.equal(await page.locator('.drawer-add').count(), 9);
+  assert.deepEqual(await page.locator('.drawer-section-title').allTextContents(), ['零峰','远端']);
+  const body = page.locator('#drawer-modal .modal-body');
+  assert.equal(await body.evaluate(el => el.scrollHeight > el.clientHeight), true);
+  const far = page.locator('.drawer-add').filter({hasText:'Power-law BG'});
+  await far.scrollIntoViewIfNeeded(); assert.equal(await far.isVisible(), true);
+  assert.equal(await page.locator('.drawer-add').last().textContent(), 'Power-law BG');
+  await page.locator('#drawer-cat-tabs').getByRole('button', {name:'物理量计算',exact:true}).click();
+  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['Fourier / KK']);
+  assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
+  assert.equal(await page.locator('#smith-promote-cat option[value="zlp"]').textContent(), '背底扣除 · 零峰');
+  assert.equal(await page.locator('#smith-promote-cat option[value="geometry"]').textContent(), '图像处理');
+  assert.equal(await page.locator('#smith-promote-cat option[value="integrate"], #smith-promote-cat option[value="partition"]').count(), 0);
+});
+
+test('multiple independent roots stack vertically and every producer connects right to a global endpoint after resize', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate'];
+    state.nodes.push({...structuredClone(state.nodes[0]), node_id:'source_two'});
+    state.nodes.push({...structuredClone(state.nodes[0]), node_id:'source_three'});
+    state.nodes.push({...structuredClone(state.nodes[2]), node_id:'end',parent_id:'integrate',
+      block_id:'export_sink',title:'导出篮',figures:[],params_values:{figure_keys:[]},params_schema:[]});
+  });
+  const check = async () => {
+    await page.waitForFunction(() => document.querySelector('.workflow-endpoint.is-positioned'));
+    const boxes = await page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('.workflow-node')).map(el => {
+      const r=el.closest('.workflow-node-card').getBoundingClientRect(); return [el.dataset.nodeId,{x:r.x,y:r.y,width:r.width,height:r.height}];
+    })));
+    assert.ok(Math.abs(boxes.root.x - boxes.source_two.x) < 1);
+    assert.ok(Math.abs(boxes.root.x - boxes.source_three.x) < 1);
+    assert.ok(boxes.source_two.y > boxes.root.y + boxes.root.height);
+    assert.ok(boxes.source_three.y > boxes.source_two.y + boxes.source_two.height);
+    for(const [id,box] of Object.entries(boxes)) if(id !== 'end') assert.ok(boxes.end.x >= box.x + box.width + 90);
+    assert.equal(await page.locator('.collector .edge-line').count(), 7);
+    assert.equal(await page.locator('.collector .edge-hit').count(), 0);
+    assert.equal(await page.locator('.tree-main .workflow-node[data-node-id="end"]').count(), 0);
+    assert.equal(await page.locator('.workflow-endpoint strong').textContent(), '终点');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  };
+  await check();
+  for(const viewport of [{width:1024,height:768},{width:390,height:844},{width:1366,height:768}]) {
+    await page.setViewportSize(viewport); await page.waitForTimeout(70); await check();
+  }
+});
+
+test('plus endpoint creates the unified output directly and does not export until Play', async t => {
+  const {page,requests} = await openFixture(t);
+  await page.locator('#btn-add-endpoint').click();
+  await page.waitForFunction(() => APP_STATE.nodes.some(n => n.is_endpoint));
+  assert.equal(await page.locator('.workflow-node[aria-current="step"] strong').textContent(), '终点');
+  assert.equal(requests.filter(([method,path]) => method === 'POST' && path === '/api/endpoints').length, 1);
+  assert.equal(requests.filter(([method,path]) => method === 'POST' && path === '/api/play').length, 0);
+  assert.equal(await page.locator('.workflow-endpoint .node-add').count(), 0);
+  assert.equal(await page.locator('#export-slides-container').isVisible(), true);
+  assert.equal(await page.getByLabel('文件名', {exact:true}).inputValue(), 'EELS');
+});
+
+test('deleting a processing branch excludes the global endpoint from confirmation and preserves it', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    state.nodes.push({...structuredClone(state.nodes[2]), node_id:'end',parent_id:'align',block_id:'export_sink',
+                      title:'终点',figures:[],params_schema:[],params_values:{report_name:'keep',figure_keys:[]}});
+  });
+  await page.locator('.btn-icon-del').click();
+  const scope = await page.locator('#delete-affected').allTextContents();
+  assert.ok(!scope.join(' ').includes('end'));
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'align'));
+  assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'end').params_values.report_name), 'keep');
+  assert.equal(await page.locator('.workflow-endpoint strong').textContent(), '终点');
+});
+
+test('new import start is independent, selects its own file and restores each root selection', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.active_dataset = { group_key: 'demo' };
+    state.nodes[0].dataset = { group_key: 'demo' };
+  });
+  await page.route('**/api/root-catalog', route => route.fulfill({ json: { blocks: [{
+    block_id: 'ingest_synchronized', title: '导入', is_root: true, compatible: true, category: 'ingest'
+  }] } }));
+  await page.route('**/api/roots', async route => {
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    state.nodes.push({ ...structuredClone(state.nodes[0]), node_id: 'source_two', can_delete: true });
+    await route.fulfill({ json: { state, added_node_id: 'source_two' } });
+  });
+  let selection;
+  await page.route('**/api/select-dataset', async route => {
+    selection = route.request().postDataJSON();
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    state.nodes.find(n => n.node_id === selection.node_id).dataset.group_key = selection.group_key;
+    await route.fulfill({ json: { state } });
+  });
+  await page.locator('#btn-add-root').click();
+  await page.locator('#drawer-modal.open').waitFor();
+  assert.equal(await page.locator('#drawer-modal-title').textContent(), '新增独立起点');
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => document.querySelector('.workflow-node[aria-current="step"]').dataset.nodeId === 'source_two');
+  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'source_two').parent_id), null);
+  await page.evaluate(() => document.getElementById('dataset-select').appendChild(new Option('Second file', 'second')));
+  await page.locator('#dataset-select').selectOption('second');
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'source_two').dataset.group_key === 'second');
+  assert.deepEqual(selection, { node_id: 'source_two', group_key: 'second' });
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  assert.equal(await page.locator('#dataset-select').inputValue(), 'demo');
+  await page.locator('.workflow-node[data-node-id="source_two"]').click();
+  assert.equal(await page.locator('#dataset-select').inputValue(), 'second');
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes.filter(n => n.is_root).map(n => n.dataset.group_key)), ['demo', 'second']);
+});
+
+test('toolbox fit windows are explicit and advanced solver controls stay folded with deletion accessible', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    state.nodes[1].block_id = 'zlp_exppoly2';
+    state.nodes[1].title = 'ExpPoly 2';
+    state.nodes[1].params_values = { primary_windows: '', alternate_windows: '', max_nfev: 1000 };
+    state.nodes[1].params_schema = [
+      { name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'text', tier: 'heavy', default: '' },
+      { name: 'alternate_windows', label: '替代拟合窗 (meV)', kind: 'text', tier: 'heavy', default: '' },
+      { name: 'max_nfev', label: '最大函数评估次数', kind: 'number', tier: 'heavy', default: 1000, min_val: 1, step: 1, advanced: true },
+    ];
+  });
+  assert.equal(await page.locator('.advanced-params[open]').count(), 0);
+  assert.equal(await page.getByLabel('最大函数评估次数', { exact: true }).isVisible(), false);
+  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+  const windows = page.getByRole('group', { name: '主拟合窗 (meV)', exact: true });
+  assert.equal(await windows.locator('input').count(), 0);
+  await windows.getByRole('button', { name: '＋ 区间' }).click();
+  await windows.locator('input').nth(0).fill('-80');
+  await windows.locator('input').nth(1).fill('-30');
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  await windows.locator('input').nth(1).press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0] === -80);
+  await windows.getByRole('button', { name: '＋ 区间' }).click();
+  await windows.locator('input').nth(2).fill('60');
+  await windows.locator('input').nth(3).fill('145');
+  await windows.locator('input').nth(3).press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows.length === 2);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'manual');
+  await page.locator('.advanced-params > summary').click();
+  const max = page.getByLabel('最大函数评估次数', { exact: true });
+  await max.fill('1200'); await max.press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.max_nfev === 1200);
+  assert.equal(await page.locator('.advanced-params[open]').count(), 1);
+  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+});
+
+test('light preview position recovers figures from an initially unsupported location without rebuilding controls', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[1].block_id = 'zlp_exppoly2';
+    state.nodes[1].figures = [];
+    state.nodes[1].params_schema = [{ name: 'preview_position', label: '预览位置索引', kind: 'number', tier: 'light', default: 0, min_val: 0, step: 1 }];
+    state.nodes[1].params_values.preview_position = 0;
+  });
+  await page.route('**/api/nodes/align/params', async route => {
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    const node = state.nodes[1];
+    node.params_values.preview_position = route.request().postDataJSON().params.preview_position;
+    node.figures = node.params_values.preview_position ? [figure('zlp_toolbox_residual'), figure('zlp_toolbox_residual_map')] : [];
+    await route.fulfill({ json: { state } });
+  });
+  const input = page.getByLabel('预览位置索引', { exact: true });
+  const original = await input.elementHandle();
+  for (const value of ['1', '0', '1']) {
+    await input.fill(value); await input.press('Enter');
+    await page.waitForFunction(v => document.querySelectorAll('.fig-item').length === (v === '0' ? 0 : 2), value);
+    assert.equal(await page.evaluate(el => el.isConnected, original), true);
+  }
+  assert.equal(await page.locator('.figure-options > summary').count(), 1);
+});
+
+test('legacy JSON window arrays from a recipe display as editable numeric ranges without brackets', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[1].params_schema = [{ name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'text', tier: 'heavy' }];
+    state.nodes[1].params_values.primary_windows = [[-80, -30], [60, 145]];
+  });
+  const values = await page.getByRole('group', { name: '主拟合窗 (meV)' }).locator('input').evaluateAll(inputs => inputs.map(i => i.value));
+  assert.deepEqual(values, ['-80', '-30', '60', '145']);
+  assert.ok(values.every(value => !value.includes('[')));
+});
+
+test('integrated-spectrum picker submits multiple human-readable ranges only after apply and can select alternate support', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    const node = state.nodes[1]; node.block_id = 'zlp_exppoly2';
+    node.params_schema = [{ name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'windows' },
+                          { name: 'alternate_windows', label: '替代拟合窗 (meV)', kind: 'windows' }];
+    node.params_values = { primary_windows: '', alternate_windows: '' };
+    node.window_editor = { mode: 'manual', x: [-100,-50,0,50,100], y: [10,20,5000,20,10],
+                           primary: [[-30,30]], alternate: [], first_derivative: [1,2,0,-2,-1],
+                           second_derivative: [0,1,-2,1,0] };
+  });
+  const svg = page.getByRole('img', { name: '积分谱选窗图' });
+  assert.equal(await svg.locator('path').count(), 3);
+  const click = async value => {
+    await svg.scrollIntoViewIfNeeded();
+    const point = await svg.evaluate((el, e) => {
+      const p = el.createSVGPoint(); p.x = 14 + (e + 100) / 200 * 252; p.y = 60;
+      const screen = p.matrixTransform(el.getScreenCTM()); return { x: screen.x, y: screen.y };
+    }, value);
+    await page.mouse.click(point.x, point.y);
+  };
+  for (const e of [-80,-40,40,80]) await click(e);
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  const label = await page.locator('.window-pending').textContent();
+  assert.ok(!label.includes('['));
+  await page.screenshot({ path: '/tmp/eels-integrated-window-picker.png' });
+  await page.getByRole('button', { name: '使用所选区间' }).click();
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows.length === 2);
+  const actual = await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows.flat());
+  [-80,-40,40,80].forEach((expected, i) => assert.ok(Math.abs(actual[i] - expected) < 1., String(actual[i])));
+  await page.getByLabel('图选区间用途').selectOption('alternate_windows');
+  await click(-70); await click(-45);
+  await page.getByRole('button', { name: '重选', exact: true }).click();
+  assert.equal(await page.locator('.window-pending').textContent(), '尚未选择新范围');
+  await click(45); await click(70);
+  await page.getByRole('button', { name: '使用所选区间' }).click();
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.alternate_windows.length === 1);
+  assert.ok(Math.abs((await page.evaluate(() => APP_STATE.nodes[1].params_values.alternate_windows[0][0])) - 45) < 1.);
+});
+
+test('default and automatic selection explicitly clear manual overrides; invalid interval pairs do not submit', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    const n = state.nodes[1];
+    n.params_schema = [{ name: 'window_mode', label: '选窗方式', kind: 'select', options: ['manual','default','auto'].map(value => ({value,label:value})) },
+                       { name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'windows' }];
+    n.params_values = { window_mode: 'manual', primary_windows: [[-30,30]], alternate_windows: [[-25,25]] };
+  });
+  const group = page.getByRole('group', { name: '主拟合窗 (meV)' });
+  await group.locator('input').nth(0).fill('40'); await group.locator('input').nth(0).press('Enter');
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  await page.getByLabel('选窗方式', { exact: true }).selectOption('default');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), '');
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.alternate_windows), '');
+  await page.getByLabel('选窗方式', { exact: true }).selectOption('auto');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'auto');
+});
+
+test('vacuum dataset selector uploads through the trusted importer and chooses the recognized file', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    const n = state.nodes[1]; n.block_id = 'zlp_vacuum';
+    n.params_schema = [{ name: 'vacuum_dataset_key', label: '导入真空零峰', kind: 'dataset', options: [{value:'',label:'选择'}] }];
+    n.params_values = { vacuum_dataset_key: '' };
+  });
+  await page.route('**/api/nodes/align/params', async route => {
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    Object.assign(state.nodes[1].params_values, route.request().postDataJSON().params);
+    await route.fulfill({ json: { state } });
+  });
+  await page.route('**/api/upload-files', async route => {
+    assert.match(route.request().headers()['content-type'], /multipart/);
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    state.nodes[1].params_schema[0].options.push({value:'vacuum_source',label:'真空文件'});
+    await route.fulfill({ json: { state, saved: ['Sequence Synchronized EELS 400.npy'],
+      datasets: [{group_key:'vacuum_source', eels_file:'Sequence Synchronized EELS 400.npy', acq_mode:'Sequence',acq_id:400,modality:'EELS'}] } });
+  });
+  assert.equal(await page.getByLabel('上传真空零峰文件').getAttribute('accept'), '.npy,.json');
+  await page.getByLabel('上传真空零峰文件').setInputFiles({
+    name: 'Sequence Synchronized EELS 400.npy', mimeType: 'application/octet-stream', buffer: Buffer.from('UI fixture, not numerical data') });
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.vacuum_dataset_key === 'vacuum_source');
+  assert.equal(await page.getByLabel('导入真空零峰', {exact:true}).inputValue(), 'vacuum_source');
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.ref_node_id), '');
+});
+
+test('Escape closes enlarged preview and restores focus to the image', async t => {
+  const { page } = await openFixture(t);
+  const image = page.locator('.fig-item:visible img').first();
+  await image.click();
+  assert.equal(await page.locator('#lightbox-modal').isVisible(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#lightbox-modal').isVisible(), false);
+  assert.equal(await image.evaluate(el => el === document.activeElement), true);
+});
+
+test('axes are independent multiple-choice checkboxes, including E', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[2].params_schema = [{ name: 'axes', label: '积分轴', kind: 'axes', tier: 'heavy', options: ['x', 'y', 'q', 'E'].map(value => ({ value, label: value })) }];
+    state.nodes[2].params_values = { axes: ['x', 'y'] };
+  });
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  const group = page.getByRole('group', { name: '积分轴' });
+  assert.equal(await group.locator('input:checked').count(), 2);
+  await group.getByLabel('q', { exact: true }).check();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'integrate').params_values.axes.includes('q'));
+  await group.getByLabel('E', { exact: true }).check();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'integrate').params_values.axes.length === 4);
+  assert.equal(await group.locator('input:checked').count(), 4);
+});
+
+test('multihead compare shows input ports and real cross-branch connectors; titles centered', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].input_ids = ['partition', 'integrate', 'root'];
+    state.nodes[4].params_values.ref_node_ids = ['integrate', 'root'];
+  });
+  assert.equal(await page.locator('.node-inputs .input-port').count(), 3);
+  assert.equal(await page.locator('.reference .edge-line').count(), 2);
+  const centers = await page.locator('.workflow-node[data-node-id="align"]').evaluate(el => {
+    const a = el.querySelector('strong').getBoundingClientRect();
+    const b = el.closest('.workflow-node-card').getBoundingClientRect();
+    return [a.x + a.width / 2, b.x + b.width / 2];
+  });
+  assert.ok(Math.abs(centers[0] - centers[1]) < 2);
+});
+
+test('export is a terminal node, and Play downloads the outputs without toolbar export buttons', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    state.nodes.push({ ...state.nodes[2], node_id: 'out', parent_id: 'integrate', block_id: 'export_sink', title: '导出篮', figures: [],
+      params_schema: [{ name: 'formats', label: '格式', kind: 'multiselect', tier: 'heavy', default: ['pptx'], options: ['pptx', 'png'].map(value => ({ value, label: value.toUpperCase() })) }],
+      params_values: { formats: ['pptx'], figure_keys: [] } });
+  });
+  await page.locator('.workflow-node[data-node-id="out"]').click();
+  assert.equal(await page.getByRole('button', { name: '在 终点 后追加或分叉' }).count(), 0);
+  assert.equal(await page.locator('#export-slides-container').isVisible(), true);
+  assert.equal(await page.locator('#btn-toggle-export').count(), 0);
+  const download = page.waitForEvent('download');
+  await page.locator('#btn-play').click();
+  assert.equal((await download).suggestedFilename(), 'EELS_Outputs.zip');
+  assert.ok(requests.some(([method, url]) => method === 'POST' && url === '/api/play'));
+});
+
+test('clicking a primary connection inserts one block on that edge, preserving siblings', async t => {
+  const { page, requests } = await openFixture(t);
+  const edge = page.locator('.edge-hit[data-from="align"][data-to="integrate"]');
+  await edge.waitFor();
+  const point = await edge.evaluate(path => {
+    const p = path.getPointAtLength(path.getTotalLength() * .75);
+    return new DOMPoint(p.x, p.y).matrixTransform(path.getScreenCTM()).toJSON();
+  });
+  assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.classList.contains('edge-hit'), point), true,
+    JSON.stringify(await page.evaluate(({ x, y }) => ({ point: { x, y }, element: document.elementFromPoint(x, y)?.outerHTML }), point)));
+  await page.mouse.click(point.x, point.y);
+  await page.locator('#drawer-modal.open').waitFor();
+  assert.match(await page.locator('#drawer-modal-title').textContent(), /插入/);
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'integrate').parent_id === 'inserted');
+  assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'partition').parent_id), 'align');
+  assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'), 'inserted');
+  assert.ok(requests.some(([method, url]) => method === 'POST' && url === '/api/edges/insert'));
+  assert.equal(await page.locator('.edge-hit[data-from="inserted"][data-to="integrate"]').count(), 1);
+});
+
+test('reference connection supports keyboard insertion into only that comparison input', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate', 'root'];
+    state.nodes[4].input_ids = ['partition', 'integrate', 'root'];
+  });
+  const edge = page.locator('.edge-hit[data-from="integrate"][data-to="compare"]');
+  await edge.focus();
+  await edge.press('Enter');
+  await page.locator('#drawer-modal.open').waitFor();
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'compare').params_values.ref_node_ids.includes('inserted'));
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'compare').params_values.ref_node_ids), ['inserted', 'root']);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'compare').parent_id), 'partition');
+});
+
+test('extra area can be explicitly deleted with confirmation; current areas have no delete action', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    state.nodes.push({ ...state.nodes[2], node_id: 'area1', parent_id: 'partition', title: 'area 1', block_id: 'partition_area', can_delete: false });
+    state.nodes.push({ ...state.nodes[2], node_id: 'area3', parent_id: 'partition', title: 'area 3', block_id: 'partition_area', can_delete: true, delete_count: 1, unavailable: true });
+  });
+  await page.locator('.workflow-node[data-node-id="area1"]').click();
+  assert.equal(await page.locator('.btn-icon-del').count(), 0);
+  await page.locator('.workflow-node[data-node-id="area3"]').click();
+  await page.locator('.btn-icon-del').click();
+  assert.equal(await page.locator('#delete-dialog').isVisible(), true);
+  assert.match(await page.locator('#delete-message').textContent(), /area 3/);
+  await page.locator('#btn-cancel-delete').click();
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
+  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'area3'));
+  assert.equal(await page.locator('.workflow-node[data-node-id="area1"]').count(), 1);
+});
+
+test('reviewed deletion asks inline and confirms immediately, including cross-branch dependents; no unlock writes', async t => {
+  const { page, requests } = await openFixture(t, { width: 390, height: 844 }, state => {
+    state.nodes[2].status = 'needs_review';
+    state.nodes[2].status_reason = '需复核，但无需解除状态才能删除';
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate'];
+  }, 'integrate');
+  let nativeDialogs = 0;
+  page.on('dialog', async dialog => { nativeDialogs++; await dialog.dismiss(); });
+  const before = await page.evaluate(() => structuredClone(APP_STATE));
+  await page.locator('.btn-icon-del').click();
+  assert.equal(await page.locator('#delete-affected li').count(), 2);
+  assert.match(await page.locator('#delete-affected').textContent(), /integrate/);
+  assert.match(await page.locator('#delete-affected').textContent(), /compare/);
+  assert.equal(await page.locator('#btn-cancel-delete').evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#delete-dialog').isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => APP_STATE), before);
+  assert.equal(await page.locator('.btn-icon-del').evaluate(el => el === document.activeElement), true);
+  assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
+  await page.locator('.btn-icon-del').click();
+  const dialog = await page.locator('#delete-dialog').boundingBox();
+  assert.ok(dialog.x >= 0 && dialog.x + dialog.width <= 390 && dialog.y + dialog.height <= 844);
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'integrate'));
+  assert.equal(await page.locator('.workflow-node[data-node-id="compare"]').count(), 0);
+  assert.equal(await page.locator('.workflow-node[data-node-id="partition"]').count(), 1);
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 1);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+  assert.equal(nativeDialogs, 0);
+});
+
+test('delete errors stay in the same confirmation dialog and can be retried without going back', async t => {
+  const { page, requests } = await openFixture(t, undefined, () => {}, 'integrate');
+  let first = true;
+  await page.route('**/api/nodes/integrate', async route => {
+    if (route.request().method() === 'DELETE' && first) {
+      first = false;
+      await route.fulfill({ status: 400, json: { detail: '测试删除失败' } });
+    } else await route.fallback();
+  });
+  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-confirm-delete').click();
+  await page.locator('#delete-error:not([hidden])').waitFor();
+  assert.equal(await page.locator('#delete-error').textContent(), '测试删除失败');
+  assert.equal(await page.locator('.workflow-node[data-node-id="integrate"]').count(), 1);
+  assert.equal(await page.locator('#btn-confirm-delete').isEnabled(), true);
+  // Repeated confirmation during one request cannot issue duplicate DELETEs.
+  await page.evaluate(() => Promise.all([confirmNodeDeletion(), confirmNodeDeletion()]));
+  await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'integrate'));
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 1); // successful fallback request only
+  assert.equal(await page.locator('#delete-dialog').isVisible(), false);
+});
+
+test('a scope changed by an earlier write is shown before deletion instead of silently deleting extra work', async t => {
+  const { page, requests } = await openFixture(t, undefined, () => {}, 'integrate');
+  await page.locator('.btn-icon-del').click();
+  await page.evaluate(() => {
+    const state = structuredClone(APP_STATE);
+    state.nodes.find(n => n.node_id === 'compare').params_values.ref_node_ids = ['integrate'];
+    applyState(state);
+  });
+  await page.locator('#btn-confirm-delete').click();
+  await page.locator('#delete-error:not([hidden])').waitFor();
+  assert.match(await page.locator('#delete-error').textContent(), /删除范围/);
+  assert.equal(await page.locator('#delete-affected li').count(), 2);
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
+  await page.locator('#btn-cancel-delete').click();
+});
+
+test('HAADF dropdown retains the selected axis through x-y-x updates', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[1].params_schema[0] = { name: 'align_dim', label: '对齐轴', kind: 'select', tier: 'heavy', default: 'x', options: ['y', 'x'].map(value => ({ value, label: value })) };
+    state.nodes[1].params_values.align_dim = 'x';
+  });
+  const axis = page.getByLabel('对齐轴', { exact: true });
+  assert.equal(await axis.inputValue(), 'x');
+  await axis.selectOption('y');
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'align').params_values.align_dim === 'y');
+  assert.equal(await axis.inputValue(), 'y');
+  await axis.selectOption('x');
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'align').params_values.align_dim === 'x');
+  assert.equal(await axis.inputValue(), 'x');
+});
+
+test('partition count is numeric and commit-only; invalid and fractional counts never reach the API', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    state.nodes[3].block_id = 'auto_partition';
+    state.nodes[3].params_schema = [{ name: 'n_regions', label: '分区数', kind: 'number', tier: 'heavy', min_val: 2, max_val: 5, step: 1, default: 3 }];
+    state.nodes[3].params_values.n_regions = 3;
+  }, 'partition');
+  const count = page.getByRole('spinbutton', { name: '分区数', exact: true });
+  assert.equal(await count.inputValue(), '3');
+  const patches = () => requests.filter(([method]) => method === 'PATCH').length;
+  await count.fill('4');
+  assert.equal(patches(), 0);
+  await count.press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'partition').params_values.n_regions === 4);
+  assert.equal(patches(), 1);
+  for (const invalid of ['', '1', '6', '2.5']) {
+    await count.fill(invalid); await count.press('Enter');
+    assert.equal(patches(), 1);
+    assert.equal(await count.evaluate(el => el.validity.valid), false);
+  }
+  await count.fill('2'); await count.press('Tab');
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'partition').params_values.n_regions === 2);
+  assert.equal(patches(), 2);
+});
+
+test('numeric slider editing stays synchronized; unchanged topology retains the existing tree DOM', async t => {
+  const { page, requests } = await openFixture(t);
+  const tree = await page.locator('.tree-content').elementHandle();
+  const number = page.getByLabel('检视行 数值', { exact: true });
+  const slider = page.getByLabel('检视行', { exact: true });
+  await slider.focus(); await slider.press('ArrowRight');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.inspect_row === 13);
+  await number.fill('12'); await number.press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.inspect_row === 12);
+  assert.equal(await slider.inputValue(), '12');
+  await page.getByLabel('最大位移 (px) 数值', { exact: true }).fill('15');
+  await page.getByLabel('最大位移 (px) 数值', { exact: true }).press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.max_shift === 15);
+  assert.equal(await page.evaluate(el => el === document.querySelector('.tree-content'), tree), true);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 3);
+  const damping = page.getByLabel('阻尼 数值', { exact: true });
+  await damping.fill('0.333'); await damping.press('Enter');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.damping === 0.333);
+  assert.equal(await damping.inputValue(), '0.333');
+});
+
+test('comparison floats at the midpoint when free; every input uses dashed nearest-side ports', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate'];
+  });
+  await page.addStyleTag({ content: '.tree-main .tree-children-list { gap: 160px; }' });
+  await page.evaluate(() => layoutWorkflow());
+  assert.equal(await page.locator('.tree-main .workflow-node[data-node-id="compare"]').count(), 0);
+  const geometry = await page.evaluate(() => {
+    const box = id => document.querySelector(`.workflow-node[data-node-id="${id}"]`).closest('.workflow-node-card').getBoundingClientRect();
+    const [a, b, c] = ['partition', 'integrate', 'compare'].map(box);
+    return { target: [(a.x + a.width / 2 + b.x + b.width / 2) / 2, (a.y + a.height / 2 + b.y + b.height / 2) / 2],
+      actual: [c.x + c.width / 2, c.y + c.height / 2], parent: APP_STATE.nodes[4].parent_id };
+  });
+  assert.equal(geometry.parent, 'partition');
+  geometry.target.forEach((value, i) => assert.ok(Math.abs(value - geometry.actual[i]) < 1, JSON.stringify(geometry)));
+  assert.equal(await page.locator('.comparison-link').count(), 2);
+  const ports = await page.locator('.comparison-link .edge-hit').evaluateAll(paths => paths.map(p => [p.dataset.fromPort, p.dataset.toPort]));
+  assert.deepEqual(ports.sort(), [['bottom', 'top'], ['top', 'bottom']].sort());
+  assert.equal(await page.locator('.comparison-link.parent').count(), 1);
+});
+
+test('multiple floating comparisons, nested comparison and downstream nodes never overlap after resize or reference edits', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    const compare = state.nodes[4];
+    compare.block_id = 'cross_branch_compare';
+    compare.params_values.ref_node_ids = ['integrate', 'root'];
+    for (let i = 0; i < 5; i++) state.nodes.push({ ...compare, node_id: 'compare' + i, params_values: { ref_node_ids: ['integrate'] } });
+    state.nodes.push({ ...state.nodes[2], node_id: 'downstream', parent_id: 'compare' });
+    state.nodes.push({ ...compare, node_id: 'nested', parent_id: 'downstream', params_values: { ref_node_ids: ['compare0'] } });
+  });
+  const assertSeparate = async () => {
+    await page.waitForFunction(() => document.querySelectorAll('.floating-comparison.is-positioned').length === 7);
+    const boxes = await page.locator('.workflow-node-card').evaluateAll(cards => cards.map(card => card.getBoundingClientRect().toJSON()));
+    for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i], b = boxes[j];
+      assert.ok(!(a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y), JSON.stringify({ i, j, a, b }));
+    }
+    assert.equal(await page.locator('.workflow-node').count(), 12);
+    await assertFits(page);
+  };
+  await assertSeparate();
+  assert.equal(await page.locator('.floating-comparison[data-comparison-id="compare"] .workflow-node[data-node-id="downstream"]').count(), 1);
+  const mainBefore = await page.locator('.tree-main').boundingBox();
+  await page.evaluate(() => {
+    const state = structuredClone(APP_STATE);
+    state.nodes.find(n => n.node_id === 'compare').params_values.ref_node_ids = ['root'];
+    applyState(state);
+  });
+  await assertSeparate();
+  assert.deepEqual(await page.locator('.tree-main').boundingBox(), mainBefore);
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.evaluate(() => layoutWorkflow());
+  await assertSeparate();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => layoutWorkflow());
+  await assertSeparate();
+});
+
+test('floating comparison main input remains insertable and reduced-motion disables entrance animation', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate'];
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await page.locator('.floating-comparison > .workflow-node-card').evaluate(el => getComputedStyle(el).animationName), 'none');
+  const edge = page.locator('.comparison-link.parent .edge-hit');
+  await edge.focus(); await edge.press('Enter');
+  await page.locator('#drawer-modal.open').waitFor();
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'compare').parent_id === 'inserted');
+  assert.equal(await page.locator('.floating-comparison[data-comparison-id="compare"]').count(), 1);
+  assert.equal(await page.locator('.comparison-link .edge-hit[data-from="integrate"]').count(), 1);
+});
+
+test('nodes without figures or parameters still have usable actions and review warnings', async t => {
+  const { page } = await openFixture(t, undefined, state => {
+    state.nodes[0].figures = [];
+    state.nodes[0].status = 'needs_review';
+    state.nodes[0].status_reason = '测试警告，不得隐藏';
+  });
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  assert.equal(await page.locator('.empty-hint').count(), 1);
+  assert.equal(await page.locator('.status-strip').isVisible(), true);
+  assert.match(await page.locator('.status-strip').textContent(), /测试警告/);
+  assert.equal(await page.locator('.btn-snap-plus').isVisible(), true);
+});

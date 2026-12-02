@@ -11,3 +11,16 @@ def load_builtin_blocks() -> None:
         spectral_blocks,
         advisor_blocks,
     )
+    from ..block_spec import register_block
+    from ..scratch_blocks.partition_area import BLOCK_SPEC as area
+    from ..scratch_blocks.export_sink import BLOCK_SPEC as output
+    register_block(area)
+    register_block(output)
+    from ..scratch_blocks.ingest_zlp_reference import BLOCK_SPEC as reference
+    register_block(reference)
+    from ..scratch_blocks.zlp_vacuum import BLOCK_SPEC as vacuum
+    register_block(vacuum)
+    from ..scratch_blocks import (zlp_toolbox_pearson, zlp_exppoly2, zlp_exppoly3,
+                                  zlp_exppoly4, zlp_power, zlp_exp2)
+    for module in (zlp_toolbox_pearson, zlp_exppoly2, zlp_exppoly3, zlp_exppoly4, zlp_power, zlp_exp2):
+        register_block(module.BLOCK_SPEC)

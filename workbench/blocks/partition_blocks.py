@@ -43,25 +43,36 @@ def _simple_kmeans(features: np.ndarray, k: int, iters: int = 25) -> np.ndarray:
 def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     k = max(2, min(5, int(params.get("n_regions", 3))))
     method = str(params.get("method", "haadf_quantile"))
+    if method not in ("haadf_quantile", "spectral_kmeans"):
+        raise ValueError("未知分区方法")
+    warnings = list(pkt.warnings)
 
     if pkt.data.ndim < 3:
         raise ValueError("自动分区需要三维谱像数据 (例如 [y, x, E] 或 [z, q, E])")
 
-    sp_shape = pkt.data.shape[:-1]
-    n_e = pkt.data.shape[-1]
-    flat_cube = pkt.data.reshape(-1, n_e)
+    spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
+    sp_shape = spectra.shape[:-1]
+    n_e = spectra.shape[-1]
+    flat_cube = spectra.reshape(-1, n_e)
     valid_px = np.all(np.isfinite(flat_cube), axis=-1)
 
+    if not np.any(valid_px):
+        raise ValueError("自动分区没有完整有效谱，请先检查数据支持域")
     label_flat = np.full(flat_cube.shape[0], -1, dtype=int)
     if method == "haadf_quantile" and pkt.haadf is not None and pkt.haadf.shape == sp_shape:
         h_flat = pkt.haadf.reshape(-1)
         valid_px &= np.isfinite(h_flat)
         vals = h_flat[valid_px]
+        if not vals.size:
+            raise ValueError("HAADF 与 EELS 没有共同有效支持域")
         edges = np.percentile(vals, np.linspace(0, 100, k + 1))
         edges[0] -= 1e-9
         edges[-1] += 1e-9
         label_flat[valid_px] = np.clip(np.digitize(vals, edges) - 1, 0, k - 1)
     else:
+        if method == "haadf_quantile":
+            warnings.append("HAADF 缺失或网格不匹配；本次使用谱形聚类分区，需复核。")
+            method = "spectral_kmeans"
         # Spectral SVD feature clustering
         sub = flat_cube[valid_px]
         sub_centered = sub - np.mean(sub, axis=0, keepdims=True)
@@ -73,18 +84,22 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     label_map = label_flat.reshape(sp_shape)
     region_series: dict[str, np.ndarray] = {}
     new_masks = dict(pkt.masks)
-    names_3 = ["低衬度区 (基体)", "过渡界面区", "高衬度区 (富集相)"]
+    area_masks = {}
 
     for cid in range(k):
         mask_c = label_map == cid
+        area_masks[cid + 1] = mask_c
         if np.any(mask_c):
-            tag = names_3[cid] if k == 3 else f"分区 R{cid + 1}"
+            tag = f"area {cid + 1}"
             new_masks[tag] = mask_c
-            region_series[tag] = np.nanmean(pkt.data[mask_c], axis=0)
+            region_series[tag] = np.nanmean(spectra[mask_c], axis=0)
 
     meta = dict(pkt.meta)
     meta["partition_label_map"] = label_map.astype(float)
     meta["partition_count"] = k
+    meta["partition_method"] = method
+    meta["partition_source"] = pkt
+    meta["partition_area_masks"] = area_masks
 
     # Downstream sees reduced 1D multi-spectra + preserved masks & HAADF!
     mean_all = np.nanmean(flat_cube[valid_px], axis=0) if np.any(valid_px) else np.zeros(n_e)
@@ -96,6 +111,7 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         masks=new_masks,
         series=region_series,
         meta=meta,
+        warnings=warnings,
         provenance=pkt.provenance + [f"auto_partition_{method}_k{k}"],
     )
 
@@ -144,7 +160,7 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
         name: f"{100.0 * float(np.mean(m)):.1f}%"
         for name, m in pkt.masks.items()
     }
-    return figs, counts_summary, "ok", ""
+    return figs, counts_summary, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 register_block(
@@ -168,7 +184,7 @@ register_block(
                     {"value": "spectral_kmeans", "label": "EELS 谱形状聚类 (SVD + K-Means)"},
                 ],
             ),
-            ParamSpec("n_regions", "分区数量 k", kind="slider", tier="heavy", default=3, min_val=2, max_val=5, step=1),
+            ParamSpec("n_regions", "分区数量 k", kind="number", tier="heavy", default=3, min_val=2, max_val=5, step=1),
             ParamSpec("normalize", "峰值归一化叠谱 (实时)", kind="checkbox", tier="light", default=False),
             ParamSpec("stack_offset", "纵向瀑布错位间距 (实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=500.0, step=10.0),
         ],
@@ -187,26 +203,42 @@ def _extract_1d_curves(pkt: DataPacket, prefix: str = "") -> dict[str, np.ndarra
         if pkt.data.ndim == 1:
             return {f"{prefix}EELS 谱": pkt.data}
         sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-        return {f"{prefix}均值谱": np.nanmean(pkt.data, axis=sp)}
+        name = f"area {pkt.meta['area_index']}" if "area_index" in pkt.meta else "均值谱"
+        return {f"{prefix}{name}": np.nanmean(pkt.data, axis=sp)}
     return {}
 
 
 def _compute_cross_compare(pkt: DataPacket, params: dict[str, Any], ctx: dict[str, Any]) -> DataPacket:
-    ref_node_id = str(params.get("ref_node_id", "") or "").strip()
+    ref_ids = params.get("ref_node_ids")
+    if ref_ids is None:  # v1 recipes
+        ref_ids = [params["ref_node_id"]] if params.get("ref_node_id") else []
+    if not isinstance(ref_ids, list):
+        raise ValueError("对比输入须为节点列表")
     node_packets: dict[str, DataPacket] = ctx.get("node_packets", {})
 
     merged = dict(_extract_1d_curves(pkt, prefix=""))
     e_main = pkt.axis_values("E")
 
-    if ref_node_id and ref_node_id in node_packets:
+    for head, ref_node_id in enumerate(dict.fromkeys(ref_ids), start=2):
+        if ref_node_id not in node_packets:
+            raise ValueError(f"对比输入不存在或不可用: {ref_node_id}")
         ref_pkt = node_packets[ref_node_id]
+        if ref_pkt.meta.get("unavailable"):
+            raise ValueError(f"对比输入暂停: {ref_node_id}")
+        main_unit = pkt.coords["E"].unit if "E" in pkt.coords else "ch"
+        ref_unit = ref_pkt.coords["E"].unit if "E" in ref_pkt.coords else "ch"
+        if main_unit != ref_unit:
+            raise ValueError("对比输入能量单位不同，请先统一标尺")
         if "E" in ref_pkt.axes:
             e_ref = ref_pkt.axis_values("E")
-            for k, curve in _extract_1d_curves(ref_pkt, prefix="[对比分支] ").items():
+            for k, curve in _extract_1d_curves(ref_pkt, prefix=f"[输入 {head}] ").items():
                 if len(curve) == len(e_main) and np.allclose(e_ref, e_main, atol=1e-4):
                     merged[k] = curve
                 else:
-                    merged[k] = np.interp(e_main, e_ref, np.where(np.isfinite(curve), curve, 0.0), left=np.nan, right=np.nan)
+                    order = np.argsort(e_ref)
+                    if np.any(np.diff(e_ref[order]) <= 0):
+                        raise ValueError("对比分支能量标尺须包含不同的有效通道坐标")
+                    merged[k] = np.interp(e_main, e_ref[order], curve[order], left=np.nan, right=np.nan)
 
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
     base_1d = pkt.data if pkt.data.ndim == 1 else np.nanmean(pkt.data, axis=sp)
@@ -216,7 +248,7 @@ def _compute_cross_compare(pkt: DataPacket, params: dict[str, Any], ctx: dict[st
         data=base_1d,
         coords={"E": pkt.coords["E"]} if "E" in pkt.coords else {},
         series=merged,
-        provenance=pkt.provenance + [f"cross_compare_{ref_node_id or 'self'}"],
+        provenance=pkt.provenance + [f"cross_compare_{ref_ids or 'self'}"],
     )
 
 
@@ -263,17 +295,17 @@ register_block(
         block_id="cross_branch_compare",
         title="跨分支叠谱与差谱对比",
         category="partition",
-        summary="无需乱麻连线，直接从下拉引用槽选择树上任意另一分支节点，将多路 EELS 谱画在同一坐标系下归一化叠谱或求差谱",
+        summary="多头输入：主分支加上勾选的其他分支，在同一坐标系下叠谱；可选首末谱求差。所有输入参与依赖重算，禁止循环引用。",
         produces_desc="输出合并对比谱集与可选差谱图 [E]",
         requires_all_axes=["E"],
         params=[
             ParamSpec(
-                name="ref_node_id",
-                label="引用对比分支节点",
-                kind="node_ref",
+                name="ref_node_ids",
+                label="对比输入",
+                kind="node_refs",
                 tier="heavy",
-                default="",
-                description="点选画布上任意另一个含能量轴的节点",
+                default=[],
+                description="多选其他含 E 轴的分支；主输入为父节点。",
             ),
             ParamSpec("normalize", "峰值归一化对齐 (实时)", kind="checkbox", tier="light", default=True),
             ParamSpec("stack_offset", "纵向瀑布间距 (实时)", kind="slider", tier="light", default=0.25, min_val=0.0, max_val=2.0, step=0.05),

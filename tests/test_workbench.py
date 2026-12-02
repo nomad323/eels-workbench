@@ -6,7 +6,6 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from fastapi.testclient import TestClient
 import numpy as np
 from pptx import Presentation
 
@@ -90,7 +89,7 @@ class WorkbenchPipelineAndExportTests(unittest.TestCase):
         eng.set_dataset(items[0])  # Sequence_EELS_131
 
         state = eng.serialize_state()
-        self.assertEqual(len(state["nodes"]), 5)
+        self.assertEqual(len(state["nodes"]), 8)  # five processing nodes + three independent area ports
 
         # Verify light parameter update takes fast path without recomputing downstream
         align_nid = state["nodes"][1]["node_id"]
@@ -128,6 +127,7 @@ class WorkbenchPipelineAndExportTests(unittest.TestCase):
             validate_and_load_custom_block(bad_code, pkt)
 
     def test_fastapi_endpoints_and_bundle_export(self):
+        from fastapi.testclient import TestClient
         client = TestClient(app)
         r = client.get("/api/bootstrap")
         self.assertEqual(r.status_code, 200)

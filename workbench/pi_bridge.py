@@ -242,6 +242,21 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
         }
     ]
 
+    # Explicit toolbox requests create a safe draft: no borrowed fit windows or implicit calibration.
+    compact = "".join(g.split())
+    toolbox_aliases = [
+        (("toolbox-pearson", "toolboxpearson"), "zlp_toolbox_pearson"),
+        (("exppoly2",), "zlp_exppoly2"), (("exppoly3",), "zlp_exppoly3"),
+        (("exppoly4",), "zlp_exppoly4"), (("zlppower", "零峰幂律"), "zlp_power"),
+        (("exp2", "双指数"), "zlp_exp2"),
+    ]
+    for aliases, block_id in toolbox_aliases:
+        if any(alias in compact for alias in aliases):
+            nodes.append({"node_id": "n_toolbox_zlp", "parent_id": "n_root", "block_id": block_id,
+                          "params": {}, "checked_figures": {"zlp_toolbox_residual": 2}})
+            return {"schema": "eels-scratch-workflow-v1", "name": f"Agent 编排: {goal[:18]}",
+                    "description": goal + "；需核对校能与默认零点左右30通道窗，必要时手动或自动调整；替代窗可选", "nodes": nodes}
+
     last_spatial = "n_root"
     if active_modality != "EELS Image" or "对齐" in g or "align" in g:
         nodes.append(
@@ -250,7 +265,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
                 "block_id": "haadf_row_align",
                 "parent_id": "n_root",
                 "params": {"align_dim": "dim1_fast", "max_shift": 10, "ref_mode": "median_profile", "damping": 0.85, "inspect_row": 12, "cmap": "magma"},
-                "checked_figures": {"haadf_align_comparison": 1},
+                "checked_figures": {"aligned_haadf_clean": 1, "haadf_shift_trace": 1},
             }
         )
         last_spatial = "n_align"

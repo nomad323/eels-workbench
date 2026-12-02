@@ -140,12 +140,13 @@ def parse_sidecar_calibrations(
         return axes, coords, extra_info
 
     # 1. Nion Swift standard dimensional_calibrations list
-    dim_cals = meta.get("dimensional_calibrations") or meta.get("calibrations")
+    dim_cals = meta.get("dimensional_calibrations") or meta.get("spatial_calibrations") or meta.get("calibrations")
     if isinstance(dim_cals, list) and len(dim_cals) > 0:
         for idx, ax in enumerate(axes):
             if idx < len(dim_cals) and isinstance(dim_cals[idx], dict):
                 dc = dim_cals[idx]
-                scale = float(dc.get("scale", 1.0) or 1.0)
+                raw_scale = dc.get("scale", 1.0)
+                scale = float(1.0 if raw_scale is None else raw_scale)  # invalid zero must not silently become 1
                 offset = float(dc.get("offset", 0.0) or 0.0)
                 unit = str(dc.get("units", dc.get("unit", "")) or default_units.get(ax, "px")).strip()
                 if not unit:
@@ -153,6 +154,9 @@ def parse_sidecar_calibrations(
                 coords[ax] = AxisCoord(scale=scale, offset=offset, unit=unit)
                 if unit not in ("ch", "px", "frame") or scale != 1.0 or offset != 0.0:
                     extra_info["calibrated"] = True
+
+    if dim_cals:
+        extra_info["calibration_source"] = next((k for k in ("dimensional_calibrations", "spatial_calibrations", "calibrations") if meta.get(k)), "")
 
     # 2. Explicit flat or nested convenience keys (energy_offset, dispersion, pixel_size_nm, etc.)
     hw = meta.get("metadata", {}).get("hardware_source", {}) if isinstance(meta.get("metadata"), dict) else {}

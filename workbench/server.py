@@ -25,6 +25,7 @@ from .exporter import (
     build_interactive_html_report,
 )
 from .kernels.npy_io import scan_synchronized_directory
+from .workflow_export import build_workflow_exports
 from .pi_bridge import (
     compose_workflow_for_goal,
     detect_pi_environment,
@@ -43,10 +44,11 @@ ensure_demo_datasets(DATA_DIR)
 
 engine = WorkbenchEngine(ROOT_DIR)
 _initial_items = scan_synchronized_directory(DATA_DIR)
+engine.register_datasets(_initial_items)
 if _initial_items:
     engine.set_dataset(_initial_items[0])
     # Save default seed as a built-in example recipe too
-    if not (ROOT_DIR / "recipes" / "default_branching_demo.workflow.json").exists():
+    if not engine.list_recipes():
         engine.save_recipe("默认双分支对比线 (对齐+全谱+自动分区)", "导入 -> HAADF逐行对齐 -> 分支1整体EELS积分 + 分支2自动分区 -> 跨分支叠谱对比")
 
 
@@ -58,13 +60,30 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 class DatasetSelectReq(BaseModel):
     group_key: str
+    node_id: str | None = None
     directory: str | None = None
+
+
+class AddRootReq(BaseModel):
+    block_id: str = "ingest_synchronized"
+    group_key: str | None = None
+    directory: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class AddEndpointReq(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class AddNodeReq(BaseModel):
     parent_id: str
     block_id: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class InsertNodeReq(AddNodeReq):
+    child_id: str
+    edge_kind: str = "parent"
 
 
 class UpdateParamsReq(BaseModel):
@@ -138,8 +157,14 @@ def api_select_dataset(req: DatasetSelectReq) -> dict[str, Any]:
     match = next((d for d in datasets if d.group_key == req.group_key), None)
     if match is None:
         raise HTTPException(status_code=404, detail=f"未找到数据集: {req.group_key}")
-    engine.set_dataset(match)
-    return {"state": engine.serialize_state()}
+    try:
+        if req.node_id:
+            engine.set_root_dataset(req.node_id, match)
+        else:
+            engine.set_dataset(match)  # legacy global dataset-switch API
+        return {"state": engine.serialize_state()}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/upload-files")
@@ -151,12 +176,44 @@ async def api_upload_files(files: list[UploadFile] = File(...)) -> dict[str, Any
             continue
         dest = DATA_DIR / fname
         content = await f.read()
-        dest.write_bytes(content)
+        if dest.exists():
+            if dest.read_bytes() != content:
+                raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {fname}；本批此前已导入: {saved}")
+        else:
+            dest.write_bytes(content)
         saved.append(fname)
     datasets = scan_synchronized_directory(DATA_DIR)
+    engine.register_datasets(datasets)
     if datasets and engine.active_dataset is None:
         engine.set_dataset(datasets[0])
     return {"saved": saved, "datasets": [d.to_summary() for d in datasets], "state": engine.serialize_state()}
+
+
+@app.get("/api/root-catalog")
+def api_root_catalog() -> dict[str, Any]:
+    return {"blocks": [block.to_catalog_item() for block in BLOCK_REGISTRY.values() if block.is_root]}
+
+
+@app.post("/api/roots")
+def api_add_root(req: AddRootReq) -> dict[str, Any]:
+    try:
+        items = scan_synchronized_directory(Path(req.directory) if req.directory else DATA_DIR)
+        item = next((d for d in items if d.group_key == req.group_key), None) if req.group_key else engine.active_dataset
+        if item is None:
+            raise ValueError("请先上传或选择待导入的数据集")
+        node = engine.add_root_block(req.block_id, item, req.params)
+        return {"added_node_id": node.node_id, "state": engine.serialize_state()}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/endpoints")
+def api_add_endpoint(req: AddEndpointReq) -> dict[str, Any]:
+    try:
+        node = engine.add_endpoint(req.params)
+        return {"added_node_id": node.node_id, "state": engine.serialize_state()}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/catalog/{parent_id}")
@@ -167,7 +224,7 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
     items = [
         defn.to_catalog_item(pkt)
         for defn in BLOCK_REGISTRY.values()
-        if not defn.is_root
+        if not defn.is_root and defn.block_id not in ("partition_area", "export_sink") and engine.nodes[parent_id].block_id != "export_sink"
     ]
     return {
         "parent_id": parent_id,
@@ -181,6 +238,15 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
 def api_add_node(req: AddNodeReq) -> dict[str, Any]:
     try:
         node = engine.add_child_block(req.parent_id, req.block_id, req.params or None)
+        return {"added_node_id": node.node_id, "state": engine.serialize_state()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/edges/insert")
+def api_insert_node(req: InsertNodeReq) -> dict[str, Any]:
+    try:
+        node = engine.insert_on_edge(req.parent_id, req.child_id, req.block_id, req.params or None, req.edge_kind)
         return {"added_node_id": node.node_id, "state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -314,6 +380,16 @@ def _collect_runs(batch_same_modality: bool = False) -> list[dict[str, Any]]:
     all_items = scan_synchronized_directory(DATA_DIR)
     matched = [it for it in all_items if it.modality == engine.active_dataset.modality]
     return [engine.run_recipe_on_dataset(it) for it in matched]
+
+
+@app.post("/api/play")
+def api_play() -> Response:
+    try:
+        content = build_workflow_exports(engine, scan_synchronized_directory(DATA_DIR))
+        return Response(content=content, media_type="application/zip",
+                        headers={"Content-Disposition": 'attachment; filename="EELS_Outputs.zip"'})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/export/pptx")

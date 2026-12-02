@@ -10,99 +10,109 @@ from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
 
+def selected_axes(pkt: DataPacket, params: dict[str, Any]) -> list[str]:
+    """Named selections; retain v1 axes_mode until explicitly changed."""
+    chosen = params.get("axes")
+    if chosen is None:
+        spatial = [ax for ax in pkt.axes if ax != "E"]
+        legacy = params.get("axes_mode", "all_spatial")
+        return spatial[:1] if legacy == "dim0_only" else spatial[1:2] if legacy == "dim1_only" and len(spatial) > 1 else spatial
+    if not isinstance(chosen, list) or any(ax not in pkt.axes for ax in chosen):
+        raise ValueError(f"积分轴必须从当前输入 {pkt.axes} 中多选")
+    return list(dict.fromkeys(chosen))
+
+
 def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
-    target = str(params.get("axes_mode", "all_spatial"))
+    chosen = selected_axes(pkt, params)
     agg_mode = str(params.get("agg_mode", "mean_valid"))
-    q_lo_pct = float(params.get("subrange_lo_pct", 0.0)) / 100.0
-    q_hi_pct = float(params.get("subrange_hi_pct", 100.0)) / 100.0
-
-    work_data = pkt.data
-    # Optional sub-range crop along first non-E axis (or q axis for 4D-EELS!)
-    non_e_indices = [i for i, ax in enumerate(pkt.axes) if ax != "E"]
-    if non_e_indices and (q_lo_pct > 0.0 or q_hi_pct < 1.0):
-        target_ax_idx = pkt.axes.index("q") if "q" in pkt.axes else non_e_indices[-1]
-        n_len = work_data.shape[target_ax_idx]
-        i0 = max(0, int(round(q_lo_pct * n_len)))
-        i1 = min(n_len, max(i0 + 1, int(round(q_hi_pct * n_len))))
-        slicer = [slice(None)] * work_data.ndim
-        slicer[target_ax_idx] = slice(i0, i1)
-        work_data = work_data[tuple(slicer)]
-
-    if target == "all_spatial":
-        sum_axes = tuple(non_e_indices)
-    elif target == "dim0_only" and len(non_e_indices) >= 1:
-        sum_axes = (non_e_indices[0],)
-    elif target == "dim1_only" and len(non_e_indices) >= 2:
-        sum_axes = (non_e_indices[1],)
-    else:
-        sum_axes = tuple(non_e_indices)
-
-    reduced = strict_axis_sum(work_data, sum_axes, mode=agg_mode)
-    remaining_axes = [ax for i, ax in enumerate(pkt.axes) if i not in sum_axes]
-    new_coords = {ax: pkt.coords[ax] for ax in remaining_axes if ax in pkt.coords}
-    new_kind = "spectrum_1d" if remaining_axes == ["E"] else "eels_cube"
-
-    new_series = {}
-    if remaining_axes == ["E"]:
-        new_series[f"全域积分谱 ({pkt.sample_id})"] = reduced
-
+    lo, hi = float(params.get("subrange_lo_pct", 0)) / 100, float(params.get("subrange_hi_pct", 100)) / 100
+    if not 0 <= lo < hi <= 1:
+        raise ValueError("裁切起点须小于终点，且在 0–100% 内")
+    non_e = [i for i, ax in enumerate(pkt.axes) if ax != "E"]
+    slicer = [slice(None)] * pkt.data.ndim
+    coords = pkt.copy_with().coords
+    if non_e and (lo > 0 or hi < 1):
+        idx = pkt.axes.index("q") if "q" in pkt.axes else non_e[-1]
+        length = pkt.data.shape[idx]
+        start = min(length - 1, int(round(lo * length)))
+        stop = min(length, max(start + 1, int(round(hi * length))))
+        slicer[idx] = slice(start, stop)
+        if pkt.axes[idx] in coords:
+            coords[pkt.axes[idx]].offset += start * coords[pkt.axes[idx]].scale
+    sum_axes = tuple(pkt.axes.index(ax) for ax in chosen)
+    work = pkt.data[tuple(slicer)]
+    reduced = strict_axis_sum(work, sum_axes, mode=agg_mode) if sum_axes else work.copy()
+    remaining = [ax for ax in pkt.axes if ax not in chosen]
+    # Companions on the same non-E grid follow cropping and spatial projection.
+    spatial_shape = tuple(pkt.data.shape[i] for i in non_e)
+    spatial_slices = tuple(slicer[i] for i in non_e)
+    project_axes = tuple(j for j, i in enumerate(non_e) if pkt.axes[i] in chosen)
+    haadf = pkt.haadf
+    masks = dict(pkt.masks)
+    warnings = list(pkt.warnings)
+    meta = dict(pkt.meta)
+    spatial_changed = bool(project_axes) or any(s.start is not None for s in spatial_slices)
+    if haadf is not None and haadf.shape != spatial_shape and spatial_changed:
+        meta["unmapped_haadf"] = haadf
+        haadf = None
+        warnings.append("积分后无法将 HAADF 映射到当前网格；原图保留在上游及元数据，不作为已同步投影的图像。")
+    if haadf is not None and haadf.shape == spatial_shape:
+        haadf = haadf[spatial_slices]
+        if project_axes:
+            haadf = strict_axis_sum(haadf, project_axes, mode=agg_mode)
+    for name, mask in list(masks.items()):
+        if mask.shape == spatial_shape:
+            projected = mask[spatial_slices]
+            masks[name] = np.any(projected, axis=project_axes) if project_axes else projected.copy()
+        elif spatial_changed:
+            meta.setdefault("unmapped_masks", {})
+            meta["unmapped_masks"] = {**meta["unmapped_masks"], name: mask}
+            masks.pop(name)
+            warnings.append(f"掩膜 {name} 网格不匹配，保留在上游及元数据，未作投影。")
+    background = pkt.background
+    if background is not None and background.shape == pkt.data.shape:
+        cropped = background[tuple(slicer)]
+        background = strict_axis_sum(cropped, sum_axes, mode=agg_mode) if sum_axes else cropped.copy()
     return pkt.copy_with(
-        kind=new_kind,
-        axes=remaining_axes,
-        data=reduced,
-        coords=new_coords,
-        series=new_series,
-        provenance=pkt.provenance + [f"integrate_{target}"],
+        kind="spectrum_1d" if remaining == ["E"] else "image_2d" if "E" not in remaining else "eels_cube",
+        axes=remaining, data=reduced, coords={ax: coords[ax] for ax in remaining if ax in coords},
+        haadf=haadf, masks=masks, background=background, meta=meta, warnings=warnings,
+        series={f"积分谱 ({pkt.sample_id})": reduced} if remaining == ["E"] else {},
+        provenance=pkt.provenance + [f"integrate_axes_{chosen}_{agg_mode}"],
     )
 
 
 def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
-    weight_mode = str(params.get("weight_mode", "none"))
-    log_y = bool(params.get("log_y", False))
-    e_lo_pct = float(params.get("view_e_lo_pct", 0.0)) / 100.0
-    e_hi_pct = float(params.get("view_e_hi_pct", 100.0)) / 100.0
-
-    e_vals = pkt.axis_values("E")
-    e_min = float(e_vals[0] + e_lo_pct * (e_vals[-1] - e_vals[0]))
-    e_max = float(e_vals[0] + max(e_lo_pct + 0.02, e_hi_pct) * (e_vals[-1] - e_vals[0]))
-
-    if pkt.axes == ["E"]:
+    if pkt.data.ndim == 1:
+        axis = pkt.axes[0]
+        values = pkt.axis_values(axis)
+        lo, hi = float(params.get("view_e_lo_pct", 0)) / 100, float(params.get("view_e_hi_pct", 100)) / 100
         fig = make_spectra_figure(
-            e_vals,
-            pkt.series or {"积分 EELS 谱": pkt.data},
-            slot_id="integrated_eels_1d",
-            title=f"EELS 积分谱 ({pkt.sample_id})",
-            e_label=pkt.axis_label("E"),
-            e_range=(e_min, e_max),
-            weight_mode=weight_mode,
-            log_y=log_y,
+            values, pkt.series or {"积分结果": pkt.data},
+            slot_id="integrated_eels_1d" if axis == "E" else "integrated_profile_1d",
+            title=f"EELS 积分 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
+            e_range=(values[0] + lo * (values[-1] - values[0]), values[0] + hi * (values[-1] - values[0])),
+            weight_mode=str(params.get("weight_mode", "none")) if axis == "E" else "none", log_y=bool(params.get("log_y", False)),
         )
+    elif pkt.data.ndim == 0:
+        fig = make_image_figure(np.asarray(pkt.data).reshape(1, 1), slot_id="integrated_scalar", title="全轴聚合")
     else:
-        other_ax = pkt.axes[0]
-        fig = make_image_figure(
-            pkt.data,
-            slot_id="integrated_2d_profile",
-            title=f"单维投影谱像 ({other_ax}–E, {pkt.sample_id})",
-            x_vals=e_vals,
-            y_vals=pkt.axis_values(other_ax),
-            x_label=pkt.axis_label("E"),
-            y_label=pkt.axis_label(other_ax),
-            cmap="viridis",
-            norm_mode="asinh",
-        )
-
-    snr_est = 0.0
-    fin = pkt.data[np.isfinite(pkt.data)]
-    if fin.size > 8:
-        noise = float(np.median(np.abs(np.diff(fin))) * 1.4826)
-        snr_est = float(np.percentile( np.abs(fin), 95 ) / max(noise, 1e-9))
-
-    metrics = {
-        "输出维度": str(pkt.axes),
-        "通道总数": int(len(e_vals)),
-        "估计峰值信噪比": round(snr_est, 1),
-    }
-    return [fig], metrics, "ok", ""
+        # Projection is display-only; scientific axes not selected above are retained.
+        x_axis = "E" if "E" in pkt.axes else pkt.axes[-1]
+        candidates = [ax for ax in pkt.axes if ax != x_axis]
+        y_axis = "q" if "q" in candidates else candidates[-1]
+        image = np.moveaxis(pkt.data, (pkt.axes.index(y_axis), pkt.axes.index(x_axis)), (-2, -1))
+        if image.ndim > 2:
+            axes = tuple(range(image.ndim - 2))
+            count = np.sum(np.isfinite(image), axis=axes)
+            image = np.divide(np.nansum(image, axis=axes), count, out=np.full(image.shape[-2:], np.nan), where=count > 0)
+        fig = make_image_figure(image, slot_id="integrated_2d_profile", title=f"积分结果 {y_axis}–{x_axis}",
+                                x_vals=pkt.axis_values(x_axis), y_vals=pkt.axis_values(y_axis),
+                                x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh")
+    metrics = {"输出维度": str(pkt.axes)}
+    if pkt.data.ndim > 2:
+        metrics["预览"] = "仅显示二维均值投影，科学数据保留所有未勾选轴"
+    return [fig], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 register_block(
@@ -111,22 +121,11 @@ register_block(
         title="EELS 积分 (指定维度)",
         category="integrate",
         summary="沿选定空间/动量轴 (如维度 1,2 全积分，或仅单轴线扫/选定 q 区间) 求平均谱或总和谱",
-        produces_desc="降维至 [E] 整体谱或 [x,E] / [z,E] 剖面谱像",
+        produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
         requires_all_axes=["E"],
-        requires_min_spatial_dims=1,
+        requires_min_spatial_dims=0,
         params=[
-            ParamSpec(
-                name="axes_mode",
-                label="积分消除维度",
-                kind="select",
-                tier="heavy",
-                default="all_spatial",
-                options=[
-                    {"value": "all_spatial", "label": "全部非能量维 (如维度 1,2 -> 整体 1D EELS)"},
-                    {"value": "dim0_only", "label": "仅消除第 1 维 (保留横向/q 轴剖面)"},
-                    {"value": "dim1_only", "label": "仅消除第 2 维 (保留纵向/z 轴剖面)"},
-                ],
-            ),
+            ParamSpec("axes", "积分轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
             ParamSpec(
                 name="agg_mode",
                 label="有效像素聚合口径",

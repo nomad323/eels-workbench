@@ -51,11 +51,16 @@ class RenderedFigure:
     svg_bytes: bytes = b""
     interactive_trace: dict[str, Any] = field(default_factory=dict)
 
+    _preview_source: bytes | None = field(default=None, init=False, repr=False, compare=False)
+    _preview_url: str = field(default="", init=False, repr=False, compare=False)
+
     @property
     def png_data_url(self) -> str:
-        if not self.png_bytes:
-            return ""
-        return "data:image/png;base64," + base64.b64encode(self.png_bytes).decode("ascii")
+        # Bytes are immutable; changing the image invalidates this one-entry cache.
+        if self._preview_source is not self.png_bytes:
+            self._preview_url = "data:image/png;base64," + base64.b64encode(self.png_bytes).decode("ascii") if self.png_bytes else ""
+            self._preview_source = self.png_bytes
+        return self._preview_url
 
 
 def _export_figure(
@@ -270,6 +275,7 @@ def make_spectra_figure(
     stack_offset: float = 0.0,
     weight_mode: str = "none",
     log_y: bool = False,
+    y_label_override: str | None = None,
 ) -> RenderedFigure:
     fig = Figure(figsize=(5.8, 4.0), dpi=145, facecolor="#FFFFFF")
     ax = fig.add_subplot(111)
@@ -309,6 +315,7 @@ def make_spectra_figure(
 
     ax.set_title(title, fontsize=10.5, fontweight="bold", color="#18181B", pad=8)
     ax.set_xlabel(e_label, fontsize=9, color="#3F3F46")
+    y_label = y_label_override or y_label
     ax.set_ylabel(y_label, fontsize=9, color="#3F3F46")
     ax.tick_params(labelsize=8, colors="#52525B")
     ax.grid(True, alpha=0.22, linestyle="-")

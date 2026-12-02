@@ -90,13 +90,14 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
     pct = float(params.get("percentile", 99.5))
 
     if pkt.haadf is not None and pkt.haadf.ndim >= 2:
-        y_ax = pkt.axes[0] if len(pkt.axes) >= 2 else "y"
-        x_ax = pkt.axes[1] if len(pkt.axes) >= 3 else "x"
-        yv = pkt.axis_values(y_ax) if y_ax in pkt.axes and pkt.haadf.shape[0] == pkt.data.shape[pkt.axes.index(y_ax)] else None
-        xv = pkt.axis_values(x_ax) if x_ax in pkt.axes and pkt.haadf.shape[1] == pkt.data.shape[pkt.axes.index(x_ax)] else None
+        spatial = [ax for ax in pkt.axes if ax not in ("E", "q")]
+        y_ax, x_ax = (spatial[-2:] if len(spatial) >= 2 else ("y", spatial[0] if spatial else "x"))
+        image = pkt.haadf if pkt.haadf.ndim == 2 else np.nanmean(pkt.haadf, axis=tuple(range(pkt.haadf.ndim - 2)))
+        yv = pkt.axis_values(y_ax) if y_ax in pkt.axes and image.shape[0] == pkt.data.shape[pkt.axes.index(y_ax)] else None
+        xv = pkt.axis_values(x_ax) if x_ax in pkt.axes and image.shape[1] == pkt.data.shape[pkt.axes.index(x_ax)] else None
         figs.append(
             make_image_figure(
-                pkt.haadf if pkt.haadf.ndim == 2 else np.nanmean(pkt.haadf, axis=0),
+                image,
                 slot_id="raw_haadf",
                 title=f"同谱 HAADF ({pkt.sample_id})",
                 x_vals=xv,
@@ -159,6 +160,8 @@ register_block(
         produces_desc="输出命名语义轴数据包 [y,x,E] 或 [z,q,E]",
         is_root=True,
         params=[
+            ParamSpec("dataset_key", "固定数据源", kind="hidden", default="",
+                      description="空值随主数据集重放；额外起点固定引用已导入的数据键，不从配方读取任意文件路径。"),
             ParamSpec(
                 name="rows",
                 label="扫描行选择 (rows)",

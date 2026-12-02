@@ -5,104 +5,119 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
 from ..kernels.spectral import align_energy, centers
 from ..packet import DataPacket
-from ..plotting import make_comparison_image_figure, make_image_figure, make_spectra_figure
+from ..plotting import make_image_figure, make_spectra_figure
+
+
+def haadf_spatial_axes(pkt):
+    if "y" in pkt.axes and "x" in pkt.axes:
+        return ["y", "x"]
+    axes = [ax for ax in pkt.axes if ax not in ("E", "t")]
+    return axes[:2]
+
+
+def haadf_align_axis(pkt: DataPacket, choice: Any) -> int:
+    plane = haadf_spatial_axes(pkt)
+    value = str(choice)
+    legacy = {"dim1_fast": 1, "dim0_slow": 0, "0": 0, "1": 1}
+    name = plane[legacy[value]] if value in legacy and len(plane) == 2 else value
+    if len(plane) != 2 or name not in plane:
+        raise ValueError(f"对齐轴须为两个命名空间轴之一，当前选择: {choice}")
+    return pkt.axes.index(name)
 
 
 def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
-    axis_choice = str(params.get("align_dim", "dim1_fast"))
-    max_shift = int(params.get("max_shift", 10))
-    damping = float(params.get("damping", 0.85))
-    ref_mode = str(params.get("ref_mode", "median_profile"))
+    align_index = haadf_align_axis(pkt, params.get("align_dim", "dim1_fast"))
+    plane = haadf_spatial_axes(pkt)
+    align_axis = plane.index(pkt.axes[align_index])
+    non_e = [a for a in pkt.axes if a != "E"]
 
-    # Use paired HAADF if available, otherwise total EELS intensity image
-    if pkt.haadf is not None and pkt.haadf.ndim == 2:
-        guide = pkt.haadf
-    elif pkt.data.ndim >= 3:
-        guide = np.nanmean(pkt.data, axis=-1)
+    def warp(array, names):
+        indices = tuple(names.index(a) for a in plane)
+        front = np.moveaxis(array, indices, (0, 1))
+        shape = front.shape
+        result = align_along_axis(front.reshape(*shape[:2], -1), shifts, align_axis=align_axis)
+        return np.moveaxis(result.reshape(shape), (0, 1), indices)
+
+    def guide_mean(array, names):
+        moved = np.moveaxis(array, tuple(names.index(a) for a in plane), (0, 1))
+        if moved.ndim == 2:
+            return moved
+        valid = np.isfinite(moved)
+        dims = tuple(range(2, moved.ndim))
+        return np.divide(np.where(valid, moved, 0.).sum(axis=dims), valid.sum(axis=dims),
+                         out=np.full(moved.shape[:2], np.nan), where=valid.sum(axis=dims) > 0)
+
+    plane_shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in plane)
+    haadf_names = None
+    if pkt.haadf is not None:
+        if pkt.haadf.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in non_e):
+            haadf_names = non_e
+        elif pkt.haadf.shape == plane_shape:
+            haadf_names = plane
+        else:
+            raise ValueError("HAADF 与 EELS 命名空间网格不匹配，不能同步对齐；请先确认配对与标尺")
+        guide = guide_mean(pkt.haadf, haadf_names)
     else:
-        raise ValueError("HAADF 对齐需要二维空间网格或配对 HAADF 图像")
-
-    align_axis = 1 if axis_choice == "dim1_fast" else 0
+        guide = guide_mean(pkt.data, pkt.axes)
     work_guide = guide if align_axis == 1 else guide.T
-    shifts = estimate_row_shifts_1d(work_guide, max_shift=max_shift, reference_mode=ref_mode, damping=damping)
-
-    aligned_haadf = align_along_axis(guide, shifts, align_axis=align_axis) if guide is not None else None
-    aligned_data = pkt.data
-    if pkt.data.ndim == 3 and pkt.data.shape[:2] == guide.shape:
-        aligned_data = align_along_axis(pkt.data, shifts, align_axis=align_axis)
-    elif pkt.data.ndim == 4 and pkt.data.shape[:2] == guide.shape:
-        # 4D cube (y, x, q, E): reshape (y, x, q*E), warp, restore
-        ny, nx, nq, ne = pkt.data.shape
-        flat3 = pkt.data.reshape(ny, nx, nq * ne)
-        aligned_data = align_along_axis(flat3, shifts, align_axis=align_axis).reshape(ny, nx, nq, ne)
-
-    new_masks = {
-        k: (align_along_axis(m.astype(float), shifts, align_axis=align_axis) > 0.5)
-        for k, m in pkt.masks.items()
-        if m.shape == guide.shape
-    }
-    meta = dict(pkt.meta)
-    meta["before_haadf_preview"] = guide
-    meta["row_shifts_px"] = shifts
-    meta["aligned_axis"] = pkt.axes[align_axis] if align_axis < len(pkt.axes) else str(align_axis)
-
-    return pkt.copy_with(
-        data=aligned_data,
-        haadf=aligned_haadf,
-        masks=new_masks,
-        meta=meta,
-        provenance=pkt.provenance + [f"haadf_align_{meta['aligned_axis']}"],
-    )
+    shifts = estimate_row_shifts_1d(work_guide, max_shift=int(params.get("max_shift", 10)),
+        reference_mode=str(params.get("ref_mode", "median_profile")), damping=float(params.get("damping", .85)))
+    aligned_guide = align_along_axis(guide, shifts, align_axis=align_axis)
+    masks, warnings = dict(pkt.masks), list(pkt.warnings)
+    for key, mask in masks.items():
+        names = non_e if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in non_e) else plane
+        if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in names):
+            transformed = warp(mask.astype(float), names)
+            masks[key] = np.isfinite(transformed) & (transformed > .5)
+        else:
+            warnings.append(f"掩膜 {key} 网格不匹配，未作对齐；请复核。")
+    background = pkt.background
+    if background is not None:
+        if background.shape != pkt.data.shape:
+            raise ValueError("背景与 EELS 网格不匹配，不能同步对齐")
+        background = warp(background, pkt.axes)
+    meta = {**pkt.meta, "aligned_guide": aligned_guide, "row_shifts_px": shifts,
+            "aligned_axis": pkt.axes[align_index], "aligned_axis_index": align_index,
+            "aligned_plane_axes": plane, "guide_policy": "valid mean of companion frames; one shared spatial warp"}
+    return pkt.copy_with(data=warp(pkt.data, pkt.axes),
+        haadf=warp(pkt.haadf, haadf_names) if haadf_names else None,
+        masks=masks, background=background, meta=meta, warnings=warnings,
+        provenance=pkt.provenance + [f"haadf_align_{pkt.axes[align_index]}"])
 
 
 def _render_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
-    before = pkt.meta.get("before_haadf_preview", pkt.haadf)
-    after = pkt.haadf if pkt.haadf is not None else np.nanmean(pkt.data, axis=-1)
-    shifts = pkt.meta.get("row_shifts_px")
-    cmap = str(params.get("cmap", "magma"))
-    inspect_row = int(params.get("inspect_row", 0))
-
-    fig_comp = make_comparison_image_figure(
-        before,
-        after,
-        shifts,
-        slot_id="haadf_align_comparison",
-        title=f"HAADF 几何对齐 ({pkt.sample_id}, 轴: {pkt.meta.get('aligned_axis', 'x')})",
-        x_label=pkt.axis_label(pkt.axes[1]) if len(pkt.axes) > 1 else "X",
-        y_label=pkt.axis_label(pkt.axes[0]) if len(pkt.axes) > 0 else "Y",
-        cmap=cmap,
-    )
-    figs = [fig_comp]
-
-    if after is not None and after.ndim == 2:
-        r_idx = min(max(0, inspect_row), after.shape[0] - 1)
-        figs.append(
-            make_image_figure(
-                after,
-                slot_id="aligned_haadf_clean",
-                title=f"对齐后 HAADF 净图 (检视行 y={r_idx})",
-                x_vals=pkt.axis_values(pkt.axes[1]) if len(pkt.axes) > 1 and pkt.data.shape[1] == after.shape[1] else None,
-                y_vals=pkt.axis_values(pkt.axes[0]) if len(pkt.axes) > 0 and pkt.data.shape[0] == after.shape[0] else None,
-                x_label=pkt.axis_label(pkt.axes[1]) if len(pkt.axes) > 1 else "X",
-                y_label=pkt.axis_label(pkt.axes[0]) if len(pkt.axes) > 0 else "Y",
-                cmap=cmap,
-                highlight_row=r_idx,
-            )
-        )
-
-    max_abs = float(np.nanmax(np.abs(shifts))) if shifts is not None and len(shifts) else 0.0
-    std_s = float(np.nanstd(shifts)) if shifts is not None and len(shifts) else 0.0
+    after = pkt.meta["aligned_guide"]
+    shifts = pkt.meta["row_shifts_px"]
+    axis = int(pkt.meta["aligned_axis_index"])
+    axis_name = pkt.axes[axis]
+    plane = pkt.meta.get("aligned_plane_axes", pkt.axes[:2])
+    trace_axis = plane[1 - plane.index(axis_name)]
+    row = min(max(0, int(params.get("inspect_row", 0))), after.shape[0] - 1)
+    figs = [
+        make_image_figure(
+            after, slot_id="aligned_haadf_clean",
+            title=f"HAADF Align · {axis_name}" if pkt.haadf is not None else f"EELS intensity Align · {axis_name}",
+            x_vals=pkt.axis_values(plane[1]), y_vals=pkt.axis_values(plane[0]),
+            x_label=pkt.axis_label(plane[1]), y_label=pkt.axis_label(plane[0]),
+            cmap=str(params.get("cmap", "magma")), highlight_row=row,
+        ),
+        make_spectra_figure(
+            pkt.axis_values(trace_axis), {f"Δ{axis_name}": shifts},
+            slot_id="haadf_shift_trace", title=f"Shift trace · {axis_name}",
+            e_label=pkt.axis_label(trace_axis), y_label_override=f"Δ{axis_name} (px)",
+        ),
+    ]
     metrics = {
-        "对齐维度": str(pkt.meta.get("aligned_axis", "x")),
-        "最大行校正量 (px)": round(max_abs, 3),
-        "行抖动标准差 (px)": round(std_s, 3),
-        "有效空间覆盖率": f"{100.0 * float(np.mean(np.isfinite(after))):.1f}%",
+        "对齐维度": axis_name, "最大校正量 (px)": round(float(np.nanmax(np.abs(shifts))), 3),
+        "位移标准差 (px)": round(float(np.nanstd(shifts)), 3),
+        "有效空间覆盖率": f"{100 * float(np.mean(np.isfinite(after))):.1f}%",
     }
-    return figs, metrics, "ok", ""
+    return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 register_block(
@@ -188,57 +203,99 @@ register_block(
 # --- Block 2: 7-point Log-Quadratic ZLP / Elastic Peak Energy Alignment ---
 
 def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
+    if params.get("ref_node_id"):
+        from ..reference_align import bind_reference
+        return bind_reference(pkt, params, _ctx)
+    coord = pkt.coords.get("E")
     e_vals = pkt.axis_values("E")
+    mode = params.get("alignment_mode", "local")
+    if mode not in ("auto", "local", "binding"):
+        raise ValueError("未知能量校准模式")
+    if mode == "binding" or (mode == "auto" and coord is not None and coord.unit in ("eV", "meV") and not e_vals.min() <= 0 <= e_vals.max()):
+        reason = "请选择零峰绑定参考；当前测量谱不直接寻零峰。也可明确切换为本谱寻峰。"
+        return pkt.copy_with(series={}, meta={**pkt.meta, "unavailable": True}, warnings=pkt.warnings + [reason])
     n_ch = len(e_vals)
     frac_lo = float(params.get("search_lo_pct", 5.0)) / 100.0
     frac_hi = float(params.get("search_hi_pct", 45.0)) / 100.0
     lo_ch = max(3, int(round(frac_lo * n_ch)))
     hi_ch = min(n_ch - 3, max(lo_ch + 4, int(round(frac_hi * n_ch))))
 
-    peak_ch, good = centers(pkt.data, lo_ch, hi_ch)
+    e_axis = pkt.axes.index("E")
+    spectra = np.moveaxis(pkt.data, e_axis, -1)
+    peak_ch, good = centers(spectra, lo_ch, hi_ch)
     if not np.any(good):
         raise ValueError("在当前搜索区间内未检测到信噪比达标的零损失峰/弹性峰，请调整搜索区间滑块")
 
     ref_ch = float(np.nanmedian(peak_ch[good]))
     fill_ch = np.where(good, peak_ch, ref_ch)
-    aligned = align_energy(pkt.data, fill_ch, ref_ch)
+    aligned = np.moveaxis(align_energy(spectra, fill_ch, ref_ch), -1, e_axis)
+    background = pkt.background
+    if background is not None:
+        if background.shape != pkt.data.shape:
+            raise ValueError("背景与 EELS 网格不匹配，不能同步校能")
+        background = np.moveaxis(align_energy(np.moveaxis(background, e_axis, -1), fill_ch, ref_ch), -1, e_axis)
 
-    new_coords = dict(pkt.coords)
-    if bool(params.get("rezero_axis", True)) and "E" in new_coords:
-        de = new_coords["E"].scale
-        new_coords["E"].offset = -ref_ch * de
+    # Never mutate the upstream calibration (other branches still use it).
+    new_coords = {key: AxisCoord(coord.scale, coord.offset, coord.unit) for key, coord in pkt.coords.items()}
+    new_coords.setdefault("E", AxisCoord(1.0, 0.0, "ch"))
+    if bool(params.get("rezero_axis", True)):
+        new_coords["E"].offset = -ref_ch * new_coords["E"].scale
 
     meta = dict(pkt.meta)
     meta["zlp_shift_eV"] = (peak_ch - ref_ch) * (new_coords["E"].scale if "E" in new_coords else 1.0)
     meta["zlp_good_fraction"] = float(np.mean(good))
-    meta["before_mean_spec"] = np.nanmean(pkt.data, axis=tuple(range(pkt.data.ndim - 1))) if pkt.data.ndim > 1 else pkt.data
+    meta["zlp_axis_rezeroed"] = bool(params.get("rezero_axis", True))
+    meta["zlp_valid"] = good.copy()
+    meta["before_mean_spec"] = np.nanmean(spectra, axis=tuple(range(spectra.ndim - 1))) if spectra.ndim > 1 else spectra
+    warnings = list(pkt.warnings)
+    if not np.all(good):
+        warnings.append(f"ZLP Align：{int(np.size(good) - np.count_nonzero(good))} 条谱寻峰失败，未作局部位移校正，不能视为已归零；请调整寻峰窗。")
 
+    series = dict(pkt.series)
+    if series and np.ndim(peak_ch) > 0 and np.ptp(fill_ch) > 0:
+        series = {}
+        warnings.append("逐位置校能后原附带积分谱不能直接沿用，已移除；请在对齐后重新积分，原谱保留上游。")
     return pkt.copy_with(
-        data=aligned,
+        data=aligned, background=background, series=series,
         coords=new_coords,
         meta=meta,
+        warnings=warnings,
         provenance=pkt.provenance + ["zlp_energy_align"],
     )
 
 
 def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
+    if pkt.meta.get("unavailable"):
+        return [], {}, "needs_review", "; ".join(pkt.warnings)
     e_vals = pkt.axis_values("E")
-    sp_axes = tuple(range(pkt.data.ndim - 1))
+    sp_axes = tuple(i for i, axis in enumerate(pkt.axes) if axis != "E")
     after_spec = np.nanmean(pkt.data, axis=sp_axes) if sp_axes else pkt.data
-    before_spec = pkt.meta.get("before_mean_spec", after_spec)
 
     zoom_width = float(params.get("zoom_halfwidth", 15.0))
     center_e = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(after_spec))])
-    figs = [
+    figs = []
+    if "q" in pkt.axes:
+        # Each (position, q) spectrum was aligned independently; average only other axes for display.
+        qe = np.moveaxis(pkt.data, (pkt.axes.index("q"), pkt.axes.index("E")), (-2, -1))
+        eq_map = np.nanmean(qe, axis=tuple(range(qe.ndim - 2))) if qe.ndim > 2 else qe
+        display = np.abs(e_vals - center_e) <= zoom_width
+        if np.count_nonzero(display) < 2:
+            display = np.ones(len(e_vals), dtype=bool)
+        figs.append(make_image_figure(
+            eq_map[:, display], slot_id="zlp_aligned_eq", title=f"ZLP Align · q–E ({pkt.sample_id})",
+            x_vals=e_vals[display], y_vals=pkt.axis_values("q"),
+            x_label=pkt.axis_label("E"), y_label=pkt.axis_label("q"), norm_mode="asinh",
+        ))
+    figs.append(
         make_spectra_figure(
             e_vals,
-            {"校准前平均谱": before_spec, "校准后平均谱": after_spec},
+            {"校准后 EELS": after_spec},
             slot_id="zlp_aligned_spectra",
-            title=f"零损失峰/弹性峰能量校准 ({pkt.sample_id})",
+            title=f"ZLP Align · EELS ({pkt.sample_id})",
             e_label=pkt.axis_label("E"),
             e_range=(center_e - zoom_width, center_e + zoom_width),
         )
-    ]
+    )
 
     shift_map = pkt.meta.get("zlp_shift_eV")
     if isinstance(shift_map, np.ndarray) and shift_map.ndim == 2:
@@ -246,10 +303,10 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
             make_image_figure(
                 shift_map,
                 slot_id="zlp_shift_map",
-                title="逐像素能量漂移分布 ΔE₀",
+                title="逐像素能量漂移分布 ΔE0",
                 cmap="RdBu_r",
-                x_label=pkt.axis_label(pkt.axes[1]),
-                y_label=pkt.axis_label(pkt.axes[0]),
+                x_label=pkt.axis_label([axis for axis in pkt.axes if axis != "E"][1]),
+                y_label=pkt.axis_label([axis for axis in pkt.axes if axis != "E"][0]),
             )
         )
 
@@ -258,22 +315,31 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
         "有效寻峰像素占比": f"{100.0 * pkt.meta.get('zlp_good_fraction', 1.0):.1f}%",
         "能量漂移峰谷差": f"{ptp_shift:.4g} {pkt.coords['E'].unit if 'E' in pkt.coords else 'ch'}",
     }
-    return figs, metrics, "ok", ""
+    return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 register_block(
     BlockDefinition(
         block_id="zlp_energy_align",
-        title="零损失峰定位与能量校准",
+        title="ZLP Align",
         category="geometry",
-        summary="七点对数二次亚通道寻峰 + 非循环能量插值对齐，可选将弹性峰重定为 0 eV",
+        summary="EELS：零峰校准；含 q 轴的色散信号：逐位置、逐动量点独立寻峰并归零。七点对数二次寻峰 + 非循环插值，保持原维度；寻峰窗须包含零峰，失败谱会标记需复核。",
         produces_desc="消除逐位置能量漂移，保持原维度",
         requires_all_axes=["E"],
         params=[
-            ParamSpec("search_lo_pct", "寻峰起点位置 (%)", kind="slider", tier="heavy", default=2.0, min_val=0.0, max_val=60.0, step=1.0),
-            ParamSpec("search_hi_pct", "寻峰终点位置 (%)", kind="slider", tier="heavy", default=35.0, min_val=5.0, max_val=95.0, step=1.0),
-            ParamSpec("rezero_axis", "将峰位重定为 ΔE = 0", kind="checkbox", tier="heavy", default=True),
-            ParamSpec("zoom_halfwidth", "峰区放大预览半宽 (实时)", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0),
+            ParamSpec("alignment_mode", "校能模式", kind="select", default="auto", options=[
+                {"value": "auto", "label": "含标尺零点时本谱寻峰，否则等待绑定"},
+                {"value": "local", "label": "明确使用本谱寻峰"},
+                {"value": "binding", "label": "仅使用绑定参考"}]),
+            ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="只借用参考零峰能量位置，不拟合/缩放其背景；默认空值为本谱寻峰。"),
+            ParamSpec("binding_max_shift", "绑定空间搜索范围 (px)", kind="number", default=10, min_val=0, step=1, advanced=True),
+            ParamSpec("binding_min_ncc", "绑定最低 HAADF 相关性", kind="number", default=.2, min_val=0, max_val=1, advanced=True),
+            ParamSpec("reference_search_lo_pct", "参考寻峰起点 (%)", kind="number", default=0., min_val=0, max_val=100, advanced=True),
+            ParamSpec("reference_search_hi_pct", "参考寻峰终点 (%)", kind="number", default=100., min_val=0, max_val=100, advanced=True),
+            ParamSpec("search_lo_pct", "寻峰起点 (%)", kind="slider", tier="heavy", default=2.0, min_val=0.0, max_val=60.0, step=1.0),
+            ParamSpec("search_hi_pct", "寻峰终点 (%)", kind="slider", tier="heavy", default=35.0, min_val=5.0, max_val=95.0, step=1.0),
+            ParamSpec("rezero_axis", "零峰归零", kind="checkbox", tier="heavy", default=True),
+            ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
         ],
         compute_fn=_compute_zlp_align,
         render_fn=_render_zlp_align,

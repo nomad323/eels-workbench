@@ -13,6 +13,7 @@ from ..kernels.fitting_kk import (
     fourier_log_deconv,
 )
 from ..packet import DataPacket
+from ..fit_windows import window_params
 from ..plotting import make_image_figure, make_spectra_figure
 
 
@@ -113,6 +114,13 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
             )
         )
 
+    # A 1D input has no map/region output: provide its net spectrum without forcing a before/after overlay.
+    if not pkt.series and len(pkt.spatial_axes) < 2:
+        figs.append(make_spectra_figure(
+            e_vals, {"净 EELS": net_m}, slot_id="powerlaw_net_spectrum",
+            title=f"Power-law BG · EELS ({pkt.sample_id})", e_label=pkt.axis_label("E"),
+        ))
+
     neg_f = info.get("negative_post_edge_fraction", 0.0)
     status = "needs_review" if neg_f > 0.08 else "ok"
     reason = f"边后负值率 {100*neg_f:.1f}% > 8%" if status == "needs_review" else ""
@@ -129,7 +137,7 @@ register_block(
         block_id="powerlaw_background",
         title="幂律 Power-Law 扣背景与成图",
         category="spectral",
-        summary="拟合 A·E^(-r) 前置背景并提取净电离边谱及元素衬度图；若上游接有 AI 直觉参谋块，可自动采纳推荐窗口",
+        summary="B(E)=A·E^(−r)，E>0。拟合 core-loss 前置背景并提取净电离边谱及元素衬度图；不是 Pearson 或专用零峰拟合；若上游接有 AI 直觉参谋块，可自动采纳推荐窗口",
         produces_desc="输出净残差谱/立方体 + 拟合诊断图 + 净信号元素分布图",
         requires_all_axes=["E"],
         params=[
@@ -159,12 +167,24 @@ register_block(
 # --- Block 2: Pearson VII Elastic Envelope Subtraction (from eels_core/models.py + robust.py) ---
 
 def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
+    if pkt.meta.get("source_role") == "alignment_reference":
+        raise ValueError("零峰绑定仅用于能量对齐，不参与背景拟合")
     e_vals = pkt.axis_values("E")
     span = float(e_vals[-1] - e_vals[0])
     w1_lo = float(e_vals[0] + float(params.get("left_win_lo_pct", 5.0)) / 100.0 * span)
     w1_hi = float(e_vals[0] + float(params.get("left_win_hi_pct", 22.0)) / 100.0 * span)
     w2_lo = float(e_vals[0] + float(params.get("right_win_lo_pct", 68.0)) / 100.0 * span)
     w2_hi = float(e_vals[0] + float(params.get("right_win_hi_pct", 92.0)) / 100.0 * span)
+    windows = [(w1_lo, max(w1_lo + 1e-6, w1_hi)), (w2_lo, max(w2_lo + 1e-6, w2_hi))]
+    editor, notes, alternate = None, [], None
+    if params.get("window_mode", "legacy") != "legacy":
+        from ..fit_windows import resolve_windows
+        primary, alternate, editor, notes = resolve_windows(pkt, params)
+        if primary is None:
+            reason = editor.get("reason", "请在积分谱选择主拟合区间")
+            return pkt.copy_with(series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor}, warnings=pkt.warnings + [reason])
+        factor = 1000. if pkt.coords["E"].unit == "eV" else 1.
+        windows = [(lo / factor, hi / factor) for lo, hi in primary]
     asymmetric = bool(params.get("asymmetric", True))
     neg_penalty = float(params.get("neg_penalty", 4.0))
 
@@ -173,38 +193,68 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     bg_1d, res_1d, info = fit_pearson_background_1d(
         e_vals,
         y_pool,
-        [(w1_lo, max(w1_lo + 1e-6, w1_hi)), (w2_lo, max(w2_lo + 1e-6, w2_hi))],
+        windows,
         asymmetric=asymmetric,
         neg_penalty=neg_penalty,
     )
 
-    # Scale fitted unit elastic profile per pixel/row for cubes
+    fit_mask = np.zeros(len(e_vals), bool)
+    for lo, hi in windows:
+        fit_mask |= (e_vals >= lo) & (e_vals <= hi)
+    def scaled_background(values):
+        valid = np.isfinite(values) & np.isfinite(bg_1d) & fit_mask
+        numerator = np.where(valid, values * bg_1d, 0.).sum(axis=-1)
+        denominator = np.where(valid, bg_1d ** 2, 0.).sum(axis=-1)
+        scale = np.divide(numerator, denominator, out=np.full(np.shape(numerator), np.nan), where=denominator > 0)
+        return np.where(np.isfinite(values), scale[..., None] * bg_1d, np.nan)
     if pkt.data.ndim > 1:
-        fit_mask = ((e_vals >= w1_lo) & (e_vals <= w1_hi)) | ((e_vals >= w2_lo) & (e_vals <= w2_hi))
-        denom = max(float(np.nansum(bg_1d[fit_mask] ** 2)), 1e-12)
-        scale_map = np.nansum(np.where(np.isfinite(pkt.data[..., fit_mask]), pkt.data[..., fit_mask], 0.0) * bg_1d[fit_mask], axis=-1) / denom
-        bg_full = scale_map[..., None] * bg_1d
+        moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
+        bg_full = np.moveaxis(scaled_background(moved), -1, pkt.axes.index("E"))
         res_full = pkt.data - bg_full
     else:
         bg_full, res_full = bg_1d, res_1d
+    series = {}
+    for name, curve in pkt.series.items():
+        if np.shape(curve) != e_vals.shape:
+            raise ValueError("附带谱与 E 轴不匹配")
+        series[name] = curve - scaled_background(np.asarray(curve))
 
     meta = dict(pkt.meta)
+    if alternate is not None:
+        alternate_native = [(lo / factor, hi / factor) for lo, hi in alternate]
+        try:
+            alt_bg, _, alt_info = fit_pearson_background_1d(e_vals, y_pool, alternate_native, asymmetric=asymmetric, neg_penalty=neg_penalty)
+            if not alt_info.get("converged"):
+                notes.append("替代 Pearson 求解未收敛，需复核")
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            alt_bg, alt_info = np.full_like(e_vals, np.nan), {"failure": str(exc)}
+            notes.append("替代 Pearson 拟合失败，敏感性保留 NaN: " + str(exc))
+        meta.update(pearson_alternate_bg_1d=alt_bg, pearson_alternate_info=alt_info,
+                    pearson_window_delta_1d=alt_bg - bg_1d)
+    else:
+        for key in ("pearson_alternate_bg_1d", "pearson_alternate_info", "pearson_window_delta_1d"):
+            meta.pop(key, None)
     meta.update(
-        pearson_windows=[(w1_lo, w1_hi), (w2_lo, w2_hi)],
+        pearson_windows=windows,
         pearson_raw_1d=y_pool,
         pearson_bg_1d=bg_1d,
         pearson_res_1d=res_1d,
         pearson_info=info,
     )
+    if editor is not None:
+        meta["window_editor"] = editor
+    meta["unavailable"] = not bool(np.isfinite(res_full).any())
     return pkt.copy_with(
-        data=res_full,
+        data=res_full, series=series,
         background=bg_full,
-        meta=meta,
+        meta=meta, warnings=pkt.warnings + notes,
         provenance=pkt.provenance + ["pearson_vii_envelope"],
     )
 
 
 def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
+    if pkt.meta.get("unavailable"):
+        return [], {}, "needs_review", "; ".join(pkt.warnings)
     e_vals = pkt.axis_values("E")
     raw_1d = pkt.meta.get("pearson_raw_1d", pkt.data)
     bg_1d = pkt.meta.get("pearson_bg_1d", np.zeros_like(e_vals))
@@ -217,7 +267,8 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     figs = [
         make_spectra_figure(
             e_vals,
-            {"原始谱": raw_1d, "Pearson VII 弹性包络": bg_1d},
+            {"原始谱": raw_1d, "Pearson VII 弹性包络": bg_1d,
+             **({"替代窗背景": pkt.meta["pearson_alternate_bg_1d"]} if "pearson_alternate_bg_1d" in pkt.meta else {})},
             slot_id="pearson_envelope_fit",
             title=f"Pearson VII 弹性尾包络拟合 ({pkt.sample_id})",
             e_label=pkt.axis_label("E"),
@@ -236,8 +287,11 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
 
     if pkt.data.ndim >= 2:
         # E-q or x-E 2D residual map with RdBu_r + asinh (directly inspired by eels toolbox!)
-        map_2d = pkt.data if pkt.data.ndim == 2 else np.nanmean(pkt.data, axis=0)
-        other_ax = pkt.axes[-2]
+        other_ax = "q" if "q" in pkt.axes else [ax for ax in pkt.axes if ax != "E"][-1]
+        data = np.moveaxis(pkt.data, (pkt.axes.index(other_ax), pkt.axes.index("E")), (-2, -1))
+        dims = tuple(range(data.ndim - 2))
+        count = np.isfinite(data).sum(axis=dims) if dims else None
+        map_2d = np.divide(np.nansum(data, axis=dims), count, out=np.full(data.shape[-2:], np.nan), where=count > 0) if dims else data
         figs.append(
             make_image_figure(
                 map_2d,
@@ -252,29 +306,33 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
             )
         )
 
+    if params.get("show_sensitivity") and "pearson_window_delta_1d" in pkt.meta:
+        figs.append(make_spectra_figure(e_vals, {"替代背景 − 主背景 (非误差条)": pkt.meta["pearson_window_delta_1d"]},
+                    slot_id="pearson_window_sensitivity", title="Pearson 窗口敏感性", e_label=pkt.axis_label("E")))
     metrics = {
         "求解器收敛": "是" if info.get("converged") else info.get("stop_reason", ""),
         "拟合半高宽": f"{info.get('fwhm_left', 0.0):.3g}",
         "Pearson 指数 m": round(float(info.get("shape_m", 2.0)), 3),
     }
-    return figs, metrics, "ok", ""
+    return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 register_block(
     BlockDefinition(
         block_id="pearson_background",
         title="Pearson VII 弹性峰包络扣除",
-        category="spectral",
-        summary="复用解析雅可比与有界阻尼软 L1 求解器拟合对称/非对称零损失峰长尾，支持 E²/Bose 权重与 asinh 双极残差图",
+        category="zlp",
+        summary="B(E)=C+A·[1+(2^(1/m)−1)·(2(E−μ)/w(E))²]^(−m)；w(E) 左侧为 wL，右侧为 wR，对称时 wL=wR，C 为估计的常数底。复用解析雅可比与有界阻尼软 L1 求解器拟合零损失峰长尾；支持 E²/Bose 显示权重与 asinh 双极残差图",
         produces_desc="保留有符号残差谱/谱像，显示加权与科学数据严格分离",
         requires_all_axes=["E"],
-        params=[
+        params=window_params() + [
+            ParamSpec("show_sensitivity", "显示窗口敏感性", kind="checkbox", tier="light", default=False),
             ParamSpec("asymmetric", "启用左右非对称展宽 (Asymmetric)", kind="checkbox", tier="heavy", default=True),
             ParamSpec("neg_penalty", "过拟合穿模惩罚权重", kind="slider", tier="heavy", default=4.0, min_val=1.0, max_val=10.0, step=0.5),
-            ParamSpec("left_win_lo_pct", "左侧拟合窗起点 (%)", kind="slider", tier="heavy", default=6.0, min_val=0.0, max_val=40.0, step=1.0),
-            ParamSpec("left_win_hi_pct", "左侧拟合窗终点 (%)", kind="slider", tier="heavy", default=22.0, min_val=5.0, max_val=50.0, step=1.0),
-            ParamSpec("right_win_lo_pct", "右侧拟合窗起点 (%)", kind="slider", tier="heavy", default=70.0, min_val=40.0, max_val=95.0, step=1.0),
-            ParamSpec("right_win_hi_pct", "右侧拟合窗终点 (%)", kind="slider", tier="heavy", default=92.0, min_val=50.0, max_val=100.0, step=1.0),
+            ParamSpec("left_win_lo_pct", "旧左侧拟合窗起点 (%)", kind="slider", tier="heavy", default=6.0, min_val=0.0, max_val=40.0, step=1.0, advanced=True),
+            ParamSpec("left_win_hi_pct", "旧左侧拟合窗终点 (%)", kind="slider", tier="heavy", default=22.0, min_val=5.0, max_val=50.0, step=1.0, advanced=True),
+            ParamSpec("right_win_lo_pct", "旧右侧拟合窗起点 (%)", kind="slider", tier="heavy", default=70.0, min_val=40.0, max_val=95.0, step=1.0, advanced=True),
+            ParamSpec("right_win_hi_pct", "旧右侧拟合窗终点 (%)", kind="slider", tier="heavy", default=92.0, min_val=50.0, max_val=100.0, step=1.0, advanced=True),
             ParamSpec(
                 name="weight_mode",
                 label="残差显示权重 (实时)",
@@ -360,7 +418,7 @@ register_block(
     BlockDefinition(
         block_id="fourier_kk_transform",
         title="Fourier-Log 去卷积 / 有限带 KK",
-        category="spectral",
+        category="physics",
         summary="提供正则化 Fourier-Log 单散射去卷积 (含相对厚度 t/λ 估计) 与有限带分段常数 Kramers-Kronig 主值算子",
         produces_desc="输出单散射分布或 KK 实部代理曲线",
         requires_all_axes=["E"],
