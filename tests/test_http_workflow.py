@@ -682,6 +682,30 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertNotEqual(path.parent, source.parent)
         self.assertFalse((path.parent / '.workbench-imports.json').exists())
 
+    def test_directory_upload_name_clash_is_a_client_error(self):
+        boundary = "workbench-directory-clash-boundary"
+        buffer = io.BytesIO(); np.save(buffer, np.ones((2, 3, 8), np.float32))
+        def upload(name):
+            body = (f'--{boundary}\r\nContent-Disposition: form-data; name="combination"\r\n\r\neels\r\n'
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\n'
+                    'Content-Type: application/octet-stream\r\n\r\n').encode() + buffer.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
+            request = Request(self.origin + "/api/imports/upload-directory", data=body, method="POST",
+                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            with urlopen(request, timeout=30) as response:
+                return json.loads(response.read())
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "session"; folder.mkdir()
+            with patch.multiple(self.module, engine=WorkbenchEngine(temporary), DATA_DIR=folder, IMPORT_QUEUE=None):
+                upload("clash.npy")
+                # A later relative path that needs "clash.npy" to be a directory, or a name the
+                # filesystem refuses, is a bad request rather than an unhandled server error.
+                for name in ("clash.npy/inner.npy", "d" * 300 + "/x.npy"):
+                    with self.subTest(name=name[:20]), self.assertRaises(HTTPError) as error:
+                        upload(name)
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertIn("无法创建上传目录", error.exception.read().decode())
+                    error.exception.close()
+
     def test_independent_source_root_selection_comparison_and_export_provenance(self):
         recipe = self.engine.export_recipe_dict()
         try:

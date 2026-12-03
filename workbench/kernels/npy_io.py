@@ -33,7 +33,14 @@ def read_npy_header(fp) -> tuple[tuple[int, ...], np.dtype]:
     }
     if version not in readers:
         raise ValueError(f"Unsupported NPY version {version}")
-    shape, fortran, dtype = readers[version](fp)
+    try:
+        shape, fortran, dtype = readers[version](fp)
+    except ValueError:
+        raise
+    except Exception as exc:  # a crafted header can raise TypeError, MemoryError, TokenError...
+        raise ValueError(f"Invalid NPY header: {type(exc).__name__}") from exc
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in shape):
+        raise ValueError("Invalid NPY shape")
     if fortran or dtype.hasobject or dtype.kind not in "biufc":
         raise ValueError("Only C-order numeric arrays accepted")
     return shape, dtype
@@ -107,6 +114,19 @@ class AxisCoord:
         return {"scale": float(self.scale), "offset": float(self.offset), "unit": str(self.unit)}
 
 
+def _calibration_number(value: Any, name: str) -> float:
+    """A finite number from sidecar JSON; other types and NaN/Inf are errors, not defaults."""
+    if isinstance(value, (list, dict)):
+        raise ValueError(f"标尺 JSON 的 {name} 须为数值")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"标尺 JSON 的 {name} 须为数值") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"标尺 JSON 的 {name} 须为有限数值")
+    return number
+
+
 def parse_sidecar_calibrations(
     meta: dict[str, Any] | None,
     ndim: int,
@@ -114,8 +134,12 @@ def parse_sidecar_calibrations(
 ) -> tuple[list[str], dict[str, AxisCoord], dict[str, Any]]:
     """Extract axis names and physical calibrations from Nion Swift or custom sidecar JSON.
 
-    Gracefully degrades to channel/pixel coordinates when sidecar JSON is absent or partial.
+    Degrades to channel/pixel coordinates when sidecar JSON is absent or lacks calibrations.
+    A calibration list that does not match the array dimensions, or a non-numeric/non-finite
+    value, is an error: applying it by position would put physical units on the wrong axes.
     """
+    if meta is not None and not isinstance(meta, dict):
+        raise ValueError("标尺 JSON 顶层须为对象")
     is_seq = bool(meta.get("is_sequence", False)) if meta else False
     # Determine canonical axis names from dimensionality and modality
     norm_mod = modality.upper().strip()
@@ -153,12 +177,15 @@ def parse_sidecar_calibrations(
     # 1. Nion Swift standard dimensional_calibrations list
     dim_cals = meta.get("dimensional_calibrations") or meta.get("spatial_calibrations") or meta.get("calibrations")
     if isinstance(dim_cals, list) and len(dim_cals) > 0:
+        if len(dim_cals) != ndim:
+            raise ValueError(f"标尺 JSON 有 {len(dim_cals)} 条维度标定，数组为 {ndim} 维；请确认 JSON 与数据文件对应")
         for idx, ax in enumerate(axes):
             if idx < len(dim_cals) and isinstance(dim_cals[idx], dict):
                 dc = dim_cals[idx]
                 raw_scale = dc.get("scale", 1.0)
-                scale = float(1.0 if raw_scale is None else raw_scale)  # invalid zero must not silently become 1
-                offset = float(dc.get("offset", 0.0) or 0.0)
+                # invalid zero must not silently become 1; the ingest block rejects it
+                scale = _calibration_number(1.0 if raw_scale is None else raw_scale, f"第 {idx + 1} 维 scale")
+                offset = _calibration_number(dc.get("offset", 0.0) or 0.0, f"第 {idx + 1} 维 offset")
                 unit = str(dc.get("units", dc.get("unit", "")) or default_units.get(ax, "px")).strip()
                 if not unit:
                     unit = default_units.get(ax, "px")
@@ -171,6 +198,8 @@ def parse_sidecar_calibrations(
 
     # 2. Explicit flat or nested convenience keys (energy_offset, dispersion, pixel_size_nm, etc.)
     hw = meta.get("metadata", {}).get("hardware_source", {}) if isinstance(meta.get("metadata"), dict) else {}
+    if not isinstance(hw, dict):
+        hw = {}
     flat_sources = [meta, hw]
     for src in flat_sources:
         if not isinstance(src, dict):
@@ -180,12 +209,12 @@ def parse_sidecar_calibrations(
             e_off = src.get("energy_offset") if "energy_offset" in src else src.get("e_offset")
             e_unit = src.get("energy_unit") or src.get("energy_units")
             if disp is not None:
-                coords["E"].scale = float(disp)
+                coords["E"].scale = _calibration_number(disp, "dispersion")
                 if coords["E"].unit == "ch":
                     coords["E"].unit = str(e_unit or "eV")
                 extra_info["calibrated"] = True
             if e_off is not None:
-                coords["E"].offset = float(e_off)
+                coords["E"].offset = _calibration_number(e_off, "energy_offset")
                 if coords["E"].unit == "ch":
                     coords["E"].unit = str(e_unit or "eV")
                 extra_info["calibrated"] = True
@@ -193,7 +222,7 @@ def parse_sidecar_calibrations(
             if sp_ax in coords:
                 px = src.get("pixel_size") or src.get("pixel_size_nm") or src.get(f"{sp_ax}_scale")
                 if px is not None:
-                    coords[sp_ax].scale = float(px)
+                    coords[sp_ax].scale = _calibration_number(px, "pixel_size")
                     if coords[sp_ax].unit == "px":
                         coords[sp_ax].unit = str(src.get("spatial_unit", "nm"))
                     extra_info["calibrated"] = True
