@@ -327,6 +327,87 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertIn(terminal.node_id, self.engine.nodes)
         self.assertNotIn(area5, self.engine._dependencies(terminal))
 
+    def test_independent_image_data_ppt_checks_global_formats_and_recipe_roundtrip(self):
+        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        for node in self.engine.nodes.values():
+            node.checked_figures.clear()
+        terminal = self.engine.add_endpoint()
+        self.assertEqual(terminal.params["selection_mode"], "per_figure")
+        self.engine.toggle_figure_check(self.root.node_id, "mean", True, target="image")
+        self.engine.toggle_figure_check(integral.node_id, "integrated_eels_1d", True, target="data")
+        self.engine.toggle_figure_check(self.root.node_id, "mean", True, 3, target="ppt")
+        packet = self.engine.cached_packets[integral.node_id]
+        recipe = self.engine.export_recipe_dict()
+        self.engine.load_recipe_dict(recipe)
+        self.assertEqual(self.engine.export_recipe_dict(), recipe)
+        for image_format, data_format in (("png", "npy"), ("svg", "mat")):
+            cached = self.engine.cached_packets[integral.node_id]
+            self.engine.update_export_settings({"image_format": image_format, "data_format": data_format})
+            self.assertIs(self.engine.cached_packets[integral.node_id], cached)
+            with zipfile.ZipFile(io.BytesIO(build_workflow_exports(self.engine, [self.item]))) as archive:
+                files = archive.namelist()
+                self.assertEqual(len([f for f in files if f.endswith("." + image_format)]), 1)
+                self.assertTrue(any(f.endswith("_mean." + image_format) for f in files))
+                self.assertFalse(any(f.endswith("_mean." + data_format) for f in files))
+                self.assertTrue(any(f.endswith("_integrated_eels_1d." + data_format) for f in files))
+                manifest = json.loads(archive.read("outputs.json"))[0]
+                self.assertEqual(set(manifest["figure_formats"][f"{self.root.node_id}::mean"]), {image_format, "pptx"})
+                self.assertEqual(manifest["figure_formats"][f"{integral.node_id}::integrated_eels_1d"], [data_format])
+                ppt = next(f for f in files if f.endswith(".pptx"))
+                self.assertEqual(len(Presentation(io.BytesIO(archive.read(ppt))).slides), 1)
+        self.assertEqual(self.engine.cached_packets[integral.node_id].data.shape, packet.data.shape)
+        self.engine.toggle_figure_check(self.root.node_id, "mean", False, target="ppt")
+        self.engine.toggle_figure_check(self.root.node_id, "mean", False, target="image")
+        with zipfile.ZipFile(io.BytesIO(build_workflow_exports(self.engine, [self.item]))) as archive:
+            self.assertFalse(any(f.endswith((".png", ".svg", ".pptx")) for f in archive.namelist()))
+            self.assertTrue(any(f.endswith(".mat") for f in archive.namelist()))
+        self.engine.toggle_figure_check(integral.node_id, "integrated_eels_1d", False, target="data")
+        with self.assertRaisesRegex(ValueError, "至少需要一项输出"):
+            build_workflow_exports(self.engine, [self.item])
+
+    def test_global_export_settings_and_checks_are_validated_frozen_and_transactional(self):
+        self.engine.toggle_figure_check(self.root.node_id, "mean", True, target="data")
+        frozen = self.engine.snapshot()
+        self.engine.toggle_figure_check(self.root.node_id, "mean", False, target="data")
+        self.engine.update_export_settings({"data_format": "txt"})
+        self.assertEqual(frozen.export_settings["data_format"], "npy")
+        self.assertEqual(frozen.nodes[self.root.node_id].checked_exports["mean"], ["data"])
+        before = self.engine.export_recipe_dict()
+        with self.assertRaises(ValueError):
+            self.engine.update_export_settings({"image_format": "pdf", "data_format": "mat"})
+        self.assertEqual(self.engine.export_recipe_dict(), before)
+        invalid = self.engine.export_recipe_dict()
+        invalid["export_settings"] = {"data_format": "mat"}
+        invalid["nodes"][0]["checked_exports"] = {"mean": ["unsupported"]}
+        with self.assertRaises(ValueError):
+            self.engine.load_recipe_dict(invalid)
+        self.assertEqual(self.engine.export_recipe_dict(), before)
+
+    def test_play_numeric_formats_share_one_sidecar_and_keep_independent_sample_sources(self):
+        key = f"{self.root.node_id}::mean"
+        terminal = self.engine.add_endpoint({"formats": ["mat", "txt", "npy"], "figure_keys": [key], "scope": "batch"})
+        item2 = self.dataset("sample_B", self.packet.copy_with(sample_id="synthetic_B", data=self.packet.data + .12345678901234567))
+        before = self.engine.export_recipe_dict()
+        with zipfile.ZipFile(io.BytesIO(build_workflow_exports(self.engine, [self.item, item2]))) as archive:
+            files = archive.namelist()
+            self.assertEqual(len([f for f in files if f.endswith(".mat")]), 2)
+            self.assertEqual(len([f for f in files if f.endswith(".txt")]), 2)
+            self.assertFalse(any(f.endswith((".png", ".svg", ".pptx")) for f in files))
+            sidecars = [f for f in files if f.endswith(".json") and f not in ("outputs.json", "pipeline.workflow.json")]
+            self.assertEqual(len(sidecars), 2)
+            for path in sidecars:
+                metadata = json.loads(archive.read(path))
+                context = metadata["context"]
+                expected_item = self.item if context["sample_id"] == "synthetic" else item2
+                self.assertEqual(context["root_datasets"][self.root.node_id]["group_key"], expected_item.group_key)
+                self.assertEqual(context["node_id"], self.root.node_id)
+                self.assertEqual(context["workflow"], before)
+                primary = metadata["arrays"]["curve_1"]["npy_file"]
+                array = np.load(io.BytesIO(archive.read(path.rsplit("/", 1)[0] + "/" + primary)), allow_pickle=False)
+                np.testing.assert_array_equal(array, np.mean(expected_item.packet.data, axis=(0, 1)))
+            self.assertIn(terminal.node_id, self.engine.nodes)
+        self.assertEqual(self.engine.export_recipe_dict(), before)
+
     def test_play_multiple_ppts_images_and_batch_have_independent_selections(self):
         integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
         key1 = f"{self.root.node_id}::mean"

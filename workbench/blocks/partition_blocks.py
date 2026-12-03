@@ -54,13 +54,19 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
 
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
     sp_shape = spectra.shape[:-1]
+    # A pixel takes part when it has any measured channel. Requiring every
+    # channel would reject all spectra after a non-wrapping energy shift
+    # (ZLP Align) or a background fit, which leave NaN at the ends of each spectrum.
     valid_grid = np.empty(sp_shape, dtype=bool)
+    partial = np.zeros(spectra.shape[-1], dtype=bool)  # NaN in at least one participating pixel
     for tile in _spectrum_tiles(spectra.shape):
-        valid_grid[tile] = np.isfinite(spectra[tile]).all(axis=-1)
+        finite = np.isfinite(spectra[tile])
+        valid_grid[tile] = finite.any(axis=-1)
+        partial |= (~finite & valid_grid[tile][..., None]).reshape(-1, spectra.shape[-1]).any(axis=0)
     valid_px = valid_grid.ravel()
 
     if not np.any(valid_px):
-        raise ValueError("自动分区没有完整有效谱，请先检查数据支持域")
+        raise ValueError("自动分区没有有效谱，请先检查数据支持域")
     label_flat = np.full(valid_px.shape, -1, dtype=int)
     if method == "haadf_quantile" and pkt.haadf is not None and pkt.haadf.shape == sp_shape:
         h_flat = pkt.haadf.reshape(-1)
@@ -78,10 +84,15 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
             method = "spectral_kmeans"
         # A full deterministic SVD is not streamable in this implementation.
         # Account for the gather, LAPACK copy, reduced U/V and gesdd workspace.
-        m, n = int(valid_px.sum()), spectra.shape[-1]
+        # Cluster only on channels measured in every participating pixel.
+        common = np.flatnonzero(~partial)
+        if common.size < 2:
+            raise ValueError("各谱没有共同的有效能量通道，无法按谱形分区；请先裁剪或积分")
+        channels = slice(common[0], common[-1] + 1) if common[-1] - common[0] + 1 == common.size else common
+        m, n = int(valid_px.sum()), common.size
         rank = min(m, n)
         check_dense_work(8 * (2*m*n + (m+n)*rank + 4*rank**2), '谱分区完整 SVD')
-        sub = spectra[valid_grid]  # owned gather, not a reshaped copy of the full input
+        sub = spectra[..., channels][valid_grid]  # owned gather, not a reshaped copy of the full input
         sub -= np.mean(sub, axis=0, keepdims=True)
         u, s, _ = np.linalg.svd(sub, full_matrices=False)
         n_comp = min(4, u.shape[1])
@@ -104,17 +115,26 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
 
     # Only gather tile-sized sets of complete rows. Do not materialize a copy
     # of every valid spectrum just to compute the all-region mean.
+    # Per-channel means over the pixels measured at that channel (NaN where none).
     mean_all = np.zeros(spectra.shape[-1])
+    counts = {None: np.zeros(spectra.shape[-1], dtype=np.intp),
+              **{tag: np.zeros(spectra.shape[-1], dtype=np.intp) for tag in region_series}}
+
+    def accumulate(total, key, rows):
+        use = np.isfinite(rows)
+        total += np.sum(rows, axis=0, where=use, dtype=np.float64)
+        counts[key] += use.sum(axis=0)
+
     for tile in _spectrum_tiles(spectra.shape):
         part = spectra[tile]
-        mean_all += part[valid_grid[tile]].sum(axis=0, dtype=np.float64)
+        accumulate(mean_all, None, part[valid_grid[tile]])
         for cid, mask in area_masks.items():
             tag = f'area {cid}'
             if tag in region_series:
-                region_series[tag] += part[mask[tile]].sum(axis=0, dtype=np.float64)
-    mean_all /= np.count_nonzero(valid_grid)
-    for tag, total in region_series.items():
-        total /= np.count_nonzero(new_masks[tag])
+                accumulate(region_series[tag], tag, part[mask[tile]])
+    for key, total in ((None, mean_all), *region_series.items()):
+        np.divide(total, counts[key], out=total, where=counts[key] > 0)
+        total[counts[key] == 0] = np.nan
 
     meta = dict(pkt.meta)
     meta["partition_label_map"] = label_map.astype(float)

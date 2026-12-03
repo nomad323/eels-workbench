@@ -58,9 +58,11 @@ def generate_scratch_block_template(prompt: str, packet_summary: dict[str, Any])
             pass
 
     # Built-in smart domain template synthesizer (works offline immediately & teaches exact Block Spec!)
+    # The prompt is free text: emit it as Python literals so quotes, newlines or backslashes stay data.
+    doc, summary, fig_title = repr("临时块：" + prompt), repr(prompt), repr(prompt[:28])
     p_low = prompt.lower()
     if any(k in p_low for k in ("比值", "白线", "l3", "l2", "ratio", "价态")):
-        return f'''"""临时块：{prompt}"""
+        return f'''{doc}
 import numpy as np
 from workbench.block_spec import BlockDefinition, ParamSpec
 from workbench.plotting import make_image_figure, make_spectra_figure
@@ -103,7 +105,7 @@ BLOCK_SPEC = BlockDefinition(
     block_id="{slug}",
     title="双峰比值 / 价态映射 (临时块)",
     category="spectral",
-    summary="{prompt}",
+    summary={summary},
     requires_all_axes=["E"],
     produces_desc="计算两特征能量窗积分比值并保留原数据包",
     params=[
@@ -118,7 +120,7 @@ BLOCK_SPEC = BlockDefinition(
 '''
 
     # Default versatile custom block: Gaussian spectral smoothing / derivative / waterfall slice
-    return f'''"""临时块：{prompt}"""
+    return f'''{doc}
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from workbench.block_spec import BlockDefinition, ParamSpec
@@ -143,7 +145,7 @@ def render(pkt, params, ctx):
     fig = make_spectra_figure(
         e_vals, curves,
         slot_id="{slug}_spec",
-        title="{prompt[:28]}",
+        title={fig_title},
         e_label=pkt.axis_label("E"),
         normalize=bool(params["normalize"]),
     )
@@ -153,7 +155,7 @@ BLOCK_SPEC = BlockDefinition(
     block_id="{slug}",
     title="定制谱滤波与导数精细结构 (临时块)",
     category="spectral",
-    summary="{prompt}",
+    summary={summary},
     requires_all_axes=["E"],
     produces_desc="沿能量轴执行可控高斯平滑或一阶/二阶导数增强 ELNES 精细结构",
     params=[
@@ -180,10 +182,12 @@ def promote_block_to_official(
 
     defn, _, hardcoded = validate_and_load_custom_block(code_str, sample_packet, is_temporary=False)
     clean_id = re.sub(r"^tmp_", "custom_", defn.block_id)
-    promoted_code = code_str.replace(f'block_id="{defn.block_id}"', f'block_id="{clean_id}"')
+    # Assign the promoted identity after the definition. Rewriting the source text renamed the
+    # first `title="..."` it found (often a figure) and broke on quotes or backslashes in the title.
+    overrides = [f"BLOCK_SPEC.block_id = {clean_id!r}", f"BLOCK_SPEC.category = {category!r}"]
     if new_title.strip():
-        promoted_code = re.sub(r'title="[^"]*"', f'title="{new_title.strip()}"', promoted_code, count=1)
-    promoted_code = re.sub(r'category="[^"]*"', f'category="{category}"', promoted_code, count=1)
+        overrides.append(f"BLOCK_SPEC.title = {new_title.strip()!r}")
+    promoted_code = code_str.rstrip() + "\n\n# Set when the block was promoted to the official library.\n" + "\n".join(overrides) + "\n"
 
     scratch_dir = workspace_dir / "workbench" / "scratch_blocks"
     scratch_dir.mkdir(parents=True, exist_ok=True)

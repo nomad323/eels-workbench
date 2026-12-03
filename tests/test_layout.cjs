@@ -38,7 +38,7 @@ after(async () => {
 function figure(slot, revision = 0) {
   const title = `${slot} · revision ${revision}`;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#eef4ff"/><text x="40" y="250">${title}</text></svg>`;
-  return { slot_id: slot, title, data_url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`, checked: false, slide_page: 1 };
+  return { slot_id: slot, title, data_url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`, checked: false, image_checked: false, data_checked: false, slide_page: 1 };
 }
 
 function fixture(suffix = '') {
@@ -65,7 +65,7 @@ function fixture(suffix = '') {
   align.figures = [figure('comparison'), figure('row', 12)];
   align.metrics = { '更新版本': 0 };
   nodes[0].figures[0].checked = true;
-  return { nodes, export_cart: [] };
+  return { nodes, export_cart: [], export_settings: {image_format:'png',data_format:'npy'} };
 }
 
 async function openFixture(t, viewport = { width: 1366, height: 768 }, configure = () => {}, initialNode = 'align') {
@@ -78,7 +78,7 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
   page.on('pageerror', err => errors.push(err.message));
   t.after(() => assert.deepEqual(errors, []));
   const syncCart = () => {
-    state.export_cart = state.nodes.flatMap(n => n.figures.filter(f => f.checked).map(f => ({ ...f, node_id: n.node_id })));
+    state.export_cart = state.nodes.flatMap(n => n.figures.filter(f => f.checked || f.image_checked || f.data_checked).map(f => ({ ...f, node_id: n.node_id })));
   };
   await page.route('**/api/**', async route => {
     const req = route.request(), url = new URL(req.url()).pathname;
@@ -148,9 +148,12 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       if (Object.hasOwn(body.params, 'show_diff')) node.figures = body.params.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
       syncCart();
       result = { state };
+    } else if (url === '/api/export/settings') {
+      Object.assign(state.export_settings, body); result = {state};
     } else if (url.endsWith('/check-figure')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
-      Object.assign(node.figures.find(f => f.slot_id === body.slot_id), { checked: body.checked, slide_page: body.slide_page });
+      const field = !body.target || body.target === 'ppt' ? 'checked' : body.target + '_checked';
+      Object.assign(node.figures.find(f => f.slot_id === body.slot_id), { [field]: body.checked, slide_page: body.slide_page });
       syncCart();
       result = { state };
     } else if (req.method() === 'DELETE') {
@@ -306,18 +309,20 @@ test('long parameter lists scroll independently of the preview', async t => {
   await assertFits(page);
 });
 
-test('figure export checks and page numbers live in the inspector and survive navigation', async t => {
+test('each figure owns image data and PPT checks and page numbers outside the inspector', async t => {
   const { page } = await openFixture(t);
-  await page.locator('.figure-options > summary').click();
+  assert.equal(await page.locator('.params-panel .fig-toolbar, .figure-options').count(), 0);
+  assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
   const row = page.locator('.fig-toolbar[data-slot-id="row"]');
   await row.locator('input[type="number"]').fill('3');
   await row.locator('input[type="number"]').press('Tab');
   await page.waitForFunction(() => APP_STATE.export_cart.length === 2);
   await page.locator('.workflow-node[data-node-id="root"]').click();
   await page.locator('.workflow-node[data-node-id="align"]').click();
-  assert.equal(await row.locator('input[type="checkbox"]').isChecked(), true);
+  assert.equal(await row.locator('input[data-target="ppt"]').isChecked(), true);
   assert.equal(await row.locator('input[type="number"]').inputValue(), '3');
-  assert.equal(await page.locator('.block-card input, .block-card select, .block-card h3').count(), 0);
+  assert.equal(await row.locator('input[type="checkbox"]').count(), 3);
+  assert.equal(await page.locator('.params-panel .figure-page, .params-panel .figure-data-download').count(), 0);
 });
 
 test('deleting nodes selects the surviving parent; a replaced workflow chooses a valid node', async t => {
@@ -608,7 +613,8 @@ test('light preview position recovers figures from an initially unsupported loca
     await page.waitForFunction(v => document.querySelectorAll('.fig-item').length === (v === '0' ? 0 : 2), value);
     assert.equal(await page.evaluate(el => el.isConnected, original), true);
   }
-  assert.equal(await page.locator('.figure-options > summary').count(), 1);
+  assert.equal(await page.locator('.figure-options').count(), 0);
+  assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
 });
 
 test('legacy JSON window arrays from a recipe display as editable numeric ranges without brackets', async t => {
@@ -726,6 +732,131 @@ test('multihead compare shows input ports and real cross-branch connectors; titl
     return [a.x + a.width / 2, b.x + b.width / 2];
   });
   assert.ok(Math.abs(centers[0] - centers[1]) < 2);
+});
+
+test('image data and PPT automation checks are independent and survive node navigation', async t => {
+  const {page,requests} = await openFixture(t);
+  const row = page.locator('.fig-item[data-slot-id="row"]');
+  const image = row.locator('input[data-target="image"]');
+  const data = row.locator('input[data-target="data"]');
+  const ppt = row.locator('input[data-target="ppt"]');
+  let downloads = 0; page.on('download', () => downloads++);
+  await image.check();
+  await page.waitForFunction(() => APP_STATE.nodes[1].figures[1].image_checked);
+  assert.equal(await data.isChecked(), false); assert.equal(await ppt.isChecked(), false);
+  await data.check();
+  await page.waitForFunction(() => APP_STATE.nodes[1].figures[1].data_checked);
+  await image.uncheck();
+  await page.waitForFunction(() => !APP_STATE.nodes[1].figures[1].image_checked);
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  assert.equal(await data.isChecked(), true); assert.equal(await image.isChecked(), false);
+  assert.equal(await ppt.isChecked(), false);
+  assert.equal(downloads, 0);
+  assert.equal(requests.some(([method,url]) => url === '/api/play' || url.includes('/figures/')), false);
+  assert.equal(await page.locator('.params-panel input[data-target], .params-panel .figure-page').count(), 0);
+});
+
+test('failed automation checks and global settings restore the last acknowledged controls', async t => {
+  const {page} = await openFixture(t);
+  await page.route('**/api/nodes/align/check-figure', route => route.fulfill({status:400,json:{detail:'synthetic check failure'}}));
+  const check = page.locator('.fig-item[data-slot-id="row"] input[data-target="data"]');
+  await check.check();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic check failure'));
+  assert.equal(await check.isChecked(), false);
+  await page.locator('#export-options > summary').click();
+  await page.route('**/api/export/settings', route => route.fulfill({status:400,json:{detail:'synthetic settings failure'}}));
+  await page.getByLabel('全局数据导出格式').selectOption('mat');
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic settings failure'));
+  assert.equal(await page.getByLabel('全局数据导出格式').inputValue(), 'npy');
+  assert.equal(await page.getByLabel('全局数据导出格式').isEnabled(), true);
+});
+
+test('each figure downloads MAT TXT NPY plus JSON without a terminal or PPT selection', async t => {
+  const {page, requests} = await openFixture(t, {width:900,height:700});
+  const downloads = [];
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    downloads.push(new URL(route.request().url()));
+    await route.fulfill({contentType:'application/zip',body:'Synthetic UI download; actual numerical roundtrips are Python tests'});
+  });
+  assert.equal(await page.locator('.figure-data-download').count(), 2);
+  assert.equal(await page.locator('.figure-image-download').count(), 2);
+  assert.deepEqual(await page.locator('.figure-data-download').allTextContents(), ['导出数据','导出数据']);
+  await page.locator('#export-options > summary').click();
+  assert.equal(await page.getByLabel('全局图片导出格式').inputValue(), 'png');
+  assert.equal(await page.getByLabel('全局数据导出格式').inputValue(), 'npy');
+  for (const format of ['npy','mat','txt']) {
+    await page.getByLabel('全局数据导出格式').selectOption(format);
+    await page.waitForFunction(value => APP_STATE.export_settings.data_format === value, format);
+    const download = page.waitForEvent('download');
+    await page.locator('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
+    assert.equal((await download).suggestedFilename(), `EELS_Figure_${format}.zip`);
+    assert.equal(downloads.at(-1).pathname, '/api/nodes/align/figures/row/export');
+    assert.equal(downloads.at(-1).searchParams.get('format'), format);
+  }
+  for (const format of ['png','svg']) {
+    await page.getByLabel('全局图片导出格式').selectOption(format);
+    await page.waitForFunction(value => APP_STATE.export_settings.image_format === value, format);
+    const download = page.waitForEvent('download');
+    await page.locator('.fig-toolbar[data-slot-id="row"] .figure-image-download').click();
+    assert.equal((await download).suggestedFilename(), `EELS_Figure.${format}`);
+    assert.equal(downloads.at(-1).searchParams.get('format'), format);
+  }
+  assert.equal(requests.some(([method,url]) => url.endsWith('/check-figure') || url === '/api/play' || url === '/api/endpoints'), false);
+  assert.equal(await page.locator('.fig-check-label input:checked').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+});
+
+test('figure data export flushes pending light and fit updates before requesting numeric files', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    const slider = structuredClone(state.nodes[1].params_schema.find(p => p.name === 'inspect_row'));
+    linkedSpectrum(state);
+    state.nodes[1].params_schema.push(slider);
+    state.nodes[1].params_values.inspect_row = 12;
+  });
+  let committed;
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    requests.push(['GET',new URL(route.request().url()).pathname]);
+    committed = await page.evaluate(() => structuredClone(APP_STATE.nodes[1].params_values));
+    await route.fulfill({contentType:'application/zip',body:'Synthetic download'});
+  });
+  await dragFitWindow(page);
+  const download = page.waitForEvent('download');
+  await page.evaluate(() => {
+    const slider = document.querySelector('#param-align-inspect_row');
+    slider.value = '20'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
+  });
+  await download;
+  assert.equal(committed.inspect_row, 20);
+  assert.ok(Math.abs(committed.primary_windows[0][0] + 50) < .1);
+  const exportIndex = requests.findIndex(([method,url]) => method === 'GET' && url.includes('/figures/'));
+  assert.ok(requests.slice(0,exportIndex).filter(([method]) => method === 'PATCH').length >= 2);
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+});
+
+test('figure download errors restore buttons and a failed pending update prevents export', async t => {
+  const {page} = await openFixture(t);
+  let exports = 0, downloads = 0;
+  page.on('download', () => downloads++);
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    exports++;
+    await route.fulfill({status:400,json:{detail:'synthetic export disk failure'}});
+  });
+  const button = page.locator('.fig-toolbar[data-slot-id="row"] .figure-data-download');
+  await button.click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic export disk failure'));
+  assert.equal(await button.isEnabled(), true);
+  assert.equal(exports, 1);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic update failure'}}));
+  await page.evaluate(() => {
+    const slider = document.querySelector('#param-align-inspect_row');
+    slider.value = '21'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
+  });
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('参数未成功应用'));
+  assert.equal(exports, 1);
+  assert.equal(downloads, 0);
 });
 
 test('export is a terminal node, and Play downloads the outputs without toolbar export buttons', async t => {
@@ -1046,6 +1177,62 @@ test('HAADF marker selects a local spectrum while point requests never mutate sc
   await page.screenshot({path:'/tmp/eels-linked-haadf-spectrum.png'});
 });
 
+for (const scale of ['linear', 'asinh', 'log']) {
+  test(`fit overlay keeps the zero-loss spectrum scale and clips out-of-range curves (${scale})`, async t => {
+    // Exercise the viewer alone; unrelated workbench controls must not gate this regression.
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const page = await context.newPage(), errors = [], requests = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => { if (request.url().includes('/api/')) requests.push(request.method()); });
+    t.after(() => assert.deepEqual(errors, []));
+    await page.route('**/spectrum-fixture', route => route.fulfill({contentType:'text/html',
+      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/spectrum-view.js"></script>'}));
+    const x = Array.from({length:9}, (_, i) => i - 4);
+    const raw = [null, 0, -10, 20, 1000, 20, -10, 0, null];
+    let fit = raw.map(v => v === null ? null : v * .8);
+    await page.route('**/api/nodes/fit/spectrum', route => route.fulfill({json:{
+      x, energy_unit:'meV', indices:{}, axes:[], note:'Synthetic clipping regression',
+      display:{scale}, curves:{'原始谱':raw, '拟合谱':fit,
+        '残差':raw.map((v, i) => v === null ? null : v - fit[i])},
+    }}));
+    await page.goto(origin + '/spectrum-fixture');
+    await page.evaluate(() => document.body.appendChild(SpectrumView.create({node_id:'fit'}, () => {
+      throw new Error('Display-only previews must not commit parameters');
+    })));
+    await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Synthetic clipping'));
+    const original = page.locator('[data-curve="原始谱"]');
+    const originalPath = await original.getAttribute('d');
+    const rawTicks = () => page.locator('.plot-y-tick').evaluateAll(nodes =>
+      nodes.filter(n => Number(n.getAttribute('y')) < 200).map(n => n.textContent));
+    const originalTicks = await rawTicks();
+    const oldFit = await page.locator('[data-curve="拟合谱"]').getAttribute('d');
+
+    fit = raw.map((v, i) => v === null ? null : (i % 2 ? 1 : -1) * 1e9);
+    await page.evaluate(() => document.querySelector('.spectrum-view').previewWindows([[-3,-2],[2,3]]));
+    await page.waitForFunction(previous => document.querySelector('[data-curve="拟合谱"]').getAttribute('d') !== previous, oldFit);
+    assert.equal(await original.getAttribute('d'), originalPath, 'The model must not rescale the measured ZLP');
+    assert.deepEqual(await rawTicks(), originalTicks);
+
+    for (const [name, top, height] of [['原始谱',33,147], ['拟合谱',33,147], ['残差',215,75]]) {
+      const clip = await page.locator(`[data-curve="${name}"]`).evaluate(path => {
+        const match = /^url\(#(.+)\)$/.exec(path.getAttribute('clip-path') || '');
+        const rect = match && document.getElementById(match[1])?.querySelector('rect');
+        return rect ? ['x','y','width','height'].map(key => Number(rect.getAttribute(key))) : null;
+      });
+      assert.deepEqual(clip, [48,top,570,height], `${name} must stay inside its own axes`);
+    }
+    const modelTop = await page.locator('[data-curve="拟合谱"]').evaluate(path => path.getBBox().y);
+    assert.ok(modelTop < 33, 'Out-of-range model coordinates remain intact, only rendering is clipped');
+    assert.ok(await page.locator('[data-curve="残差"]').getAttribute('d'), 'Signed residuals remain visible separately');
+    assert.equal(requests.filter(method => method === 'PATCH').length, 0);
+
+    await page.evaluate(() => document.querySelector('.spectrum-view').clearPreviewWindows());
+    await page.waitForFunction(() => !document.querySelector('.plot-title').textContent.includes('预拟合'));
+    assert.equal(await original.getAttribute('d'), originalPath, 'Formal refresh must use the same ZLP-based scale');
+  });
+}
+
 test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexed curves', async t => {
   const {page, requests} = await openFixture(t, undefined, state => {
     Object.assign(state.nodes[0], {spectrum_preview:true, axes:['y','x','q','E'], shape:[36,48,7,201]});
@@ -1081,6 +1268,39 @@ test('q-E-only import displays its map without HAADF or redundant index controls
   assert.equal(await page.locator('.plot-y-tick').count(), 1);
 });
 
+test('fit-window boundaries stay thin when zoomed and focused while drag targets remain wide', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('.fit-window-boundary').first().waitFor({state:'attached'});
+  const svg = page.locator('.local-spectrum-plot');
+  const handle = page.locator('.fit-window-handle').first();
+  for (const zoomed of [false, true]) {
+    if (zoomed) { await svg.focus(); await page.keyboard.press('Enter'); }
+    const boundaries = await page.locator('.fit-window-boundary').evaluateAll(lines => lines.map(line => {
+      const hit = line.previousElementSibling, style = getComputedStyle(line);
+      return {width:style.strokeWidth, effect:style.vectorEffect, events:style.pointerEvents,
+        x:Number(line.getAttribute('x1')), endX:Number(line.getAttribute('x2')),
+        hitX:Number(hit.getAttribute('x')), hitWidth:Number(hit.getAttribute('width')),
+        hitFill:getComputedStyle(hit).fill};
+    }));
+    assert.equal(boundaries.length, 4);
+    for (const boundary of boundaries) {
+      assert.equal(boundary.width, '1px');
+      assert.equal(boundary.effect, 'non-scaling-stroke');
+      assert.equal(boundary.events, 'none');
+      assert.equal(boundary.endX, boundary.x);
+      assert.equal(boundary.hitFill, 'rgba(0, 0, 0, 0)');
+      assert.equal(boundary.hitWidth, 8);
+      assert.equal(boundary.x, boundary.hitX + boundary.hitWidth / 2);
+    }
+    await handle.focus();
+    assert.deepEqual(await handle.evaluate(hit => [getComputedStyle(hit).stroke,
+      getComputedStyle(hit.nextElementSibling).stroke, getComputedStyle(hit.nextElementSibling).strokeWidth]),
+      ['none', 'rgb(15, 23, 42)', '1px']);
+  }
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), [[-60,-20],[20,60]]);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
 test('absolute windows translate, resize, and keep numeric focus through Enter and repeated arrow updates', async t => {
   const {page} = await openFixture(t, undefined, linkedSpectrum);
   await page.locator('.haadf-marker').waitFor();
@@ -1099,7 +1319,8 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   let values=await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0]);
   assert.ok(Math.abs(values[1]+10)<.1);
   assert.ok(Math.abs(Number(await input.inputValue())+52)<.1);
-  const start=await svgPoint(svg,at(values[1]),120),end=await svgPoint(svg,at(0),120);
+  // Resize from the invisible hit area, not directly on the one-pixel boundary.
+  const start=await svgPoint(svg,at(values[1])+3,120),end=await svgPoint(svg,at(0)+3,120);
   await page.mouse.move(start.x,start.y);await page.mouse.down();await page.mouse.move(end.x,end.y,{steps:6});await page.mouse.up();
   await page.waitForFunction(()=>Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][1])<.1);
   assert.equal(await page.locator('[data-curve]').count(),3);
@@ -1136,7 +1357,7 @@ async function assertFitDraft(page, start) {
   assert.match(await page.locator('.plot-title').textContent(), /预拟合/);
 }
 
-test('fit draft survives an older response while its commit is queued and a newer drag during the commit', async t => {
+test('fit draft survives an older response while its commit is queued and a newer drag during the commit', {timeout:20000}, async t => {
   const {page} = await openFixture(t, undefined, state => {
     linkedSpectrum(state);
     state.nodes[1].params_values.primary_windows = '';
@@ -1145,7 +1366,12 @@ test('fit draft survives an older response while its commit is queued and a newe
   });
   const original = await page.evaluate(() => structuredClone(APP_STATE));
   const patches = [];
-  await page.route('**/api/nodes/align/params', route => { patches.push(route); });
+  let thirdRouteArrived;
+  const thirdRoute = new Promise(resolve => { thirdRouteArrived = resolve; });
+  await page.route('**/api/nodes/align/params', route => {
+    patches.push(route);
+    if (patches.length === 3) thirdRouteArrived();
+  });
   // Hold an earlier display update, so the fit commit waits in API_WRITE_QUEUE.
   const displayRequest = page.waitForRequest(req => req.method() === 'PATCH');
   await page.evaluate(() => { void patchNodeParam('align', {spectrum_scale:'asinh'}, true); });
@@ -1167,6 +1393,8 @@ test('fit draft survives an older response while its commit is queued and a newe
   await page.waitForFunction(() => !FIT_WINDOW_UPDATES.get('align')?.running);
   await assertFitDraft(page, -45);
   await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
+  // running marks queued work before Playwright has necessarily routed HTTP.
+  await thirdRoute;
   assert.equal(patches.length, 3);
   const latest = patches[2].request().postDataJSON().params;
   assert.ok(Math.abs(latest.primary_windows[0][0] + 45) < .1);
@@ -1285,6 +1513,71 @@ test('Play is not blocked by a draft of a replaced block or by an earlier failed
   assert.equal(requests.filter(([m, url]) => m === 'PATCH' && url.includes('/align/')).length, 0);
 });
 
+for (const action of ['switching window mode', 'replacing the workflow']) {
+  test(`cancelling an in-flight fit while ${action} never revives its failed draft`, {timeout:15000}, async t => {
+    const {page, requests} = await openFixture(t, undefined, state => {
+      linkedSpectrum(state);
+      state.nodes[1].params_schema.unshift({name:'window_mode',label:'选窗方式',kind:'select',tier:'heavy',
+        options:['manual','default','auto'].map(value => ({value,label:value}))});
+    });
+    let held;
+    const arrived = new Promise(resolve => { held = resolve; });
+    await page.route('**/api/nodes/align/params', route => {
+      if (route.request().postDataJSON().params.window_mode === 'manual') held(route);
+      else return route.fallback();
+    });
+    await dragFitWindow(page);
+    await page.evaluate(() => {
+      window.cancelledFitResult = 'pending';
+      void flushFitWindows('align').then(() => { window.cancelledFitResult = 'ok'; },
+        error => { window.cancelledFitResult = error.message; });
+    });
+    const route = await arrived;
+    if (action === 'switching window mode') {
+      await page.getByLabel('选窗方式', {exact:true}).selectOption('default');
+    } else {
+      await page.evaluate(() => {
+        const next = structuredClone(APP_STATE); next.nodes = next.nodes.filter(n => n.node_id === 'root'); applyState(next);
+      });
+    }
+    assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+    await route.fulfill({status:400,json:{detail:'synthetic cancelled fit failure'}});
+    await page.waitForFunction(() => window.cancelledFitResult !== 'pending');
+    if (action === 'switching window mode')
+      await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
+    assert.deepEqual(await page.evaluate(() => [FIT_WINDOW_UPDATES.size, PENDING_LIGHT_UPDATES.size]), [0,0]);
+    assert.equal(await page.evaluate(() => window.cancelledFitResult), 'ok');
+    const download = page.waitForEvent('download'); await page.locator('#btn-play').click(); await download;
+    assert.equal(requests.filter(([,url]) => url === '/api/play').length, 1);
+  });
+}
+
+test('single-figure export recovers after an earlier reported write failure', async t => {
+  const {page} = await openFixture(t);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic earlier write failure'}}), {times:1});
+  assert.equal(await page.evaluate(() => patchNodeParam('align', {cmap:'magma'}, true)), false);
+  let exports = 0;
+  await page.route('**/api/nodes/align/figures/row/export?*', route => {
+    exports++; return route.fulfill({contentType:'application/zip',body:'Synthetic figure export'});
+  });
+  const download = page.waitForEvent('download');
+  await page.locator('.fig-item[data-slot-id="row"] .figure-data-download').click(); await download;
+  assert.equal(exports, 1);
+});
+
+test('a failed current fit blocks Play until its draft is successfully retried', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic current fit failure'}}), {times:1});
+  await dragFitWindow(page);
+  await page.locator('#btn-play').click();
+  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed && !document.getElementById('btn-play').disabled);
+  assert.equal(requests.filter(([,url]) => url === '/api/play').length, 0);
+  await assertFitDraft(page, -50);
+  const download = page.waitForEvent('download'); await page.locator('#btn-play').click(); await download;
+  assert.equal(requests.filter(([,url]) => url === '/api/play').length, 1);
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
+});
+
 test('tree clear is confirmed, preserves upload controls, and does not reset a demo tree', async t => {
   const {page,requests}=await openFixture(t);
   await page.locator('#btn-clear-tree').click();
@@ -1306,6 +1599,32 @@ test('tree delete-selected can remove the primary import with its confirmed depe
   await page.locator('#btn-confirm-delete').click();await page.waitForFunction(()=>APP_STATE.nodes.length===0);
   assert.equal(requests.filter(([m,url])=>m==='DELETE'&&url==='/api/nodes/root').length,1);
   assert.equal(await page.locator('#dataset-controls').isVisible(),true);
+});
+
+test('workshop keeps edited code when reopened or when a slow generation returns', async t => {
+  const {page} = await openFixture(t);
+  const pending = [];
+  await page.route('**/api/agent/forge-template', route => { pending.push(route); });
+  const editor = page.locator('#smith-code-editor'), generate = page.locator('#btn-smith-generate');
+  await page.getByRole('button', {name: '工坊'}).click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await pending[0].fulfill({json: {code: 'generated 1'}});
+  await page.waitForFunction(() => document.getElementById('smith-code-editor').value === 'generated 1');
+  await editor.fill('edited by hand');
+  await page.locator('#btn-close-smith').click();
+  await page.getByRole('button', {name: '工坊'}).click();
+  assert.equal(await editor.inputValue(), 'edited by hand');
+  assert.equal(pending.length, 1);
+  await generate.click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await editor.fill('edited while generating');
+  await pending[1].fulfill({json: {code: 'generated 2'}});
+  await page.waitForFunction(() => !document.getElementById('btn-smith-generate').disabled);
+  assert.equal(await editor.inputValue(), 'edited while generating');
+  await generate.click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await pending[2].fulfill({json: {code: 'generated 3'}});
+  await page.waitForFunction(() => document.getElementById('smith-code-editor').value === 'generated 3');
 });
 
 test('per-role uploads are explicit, JSON is optional, and applying replaces the selected root', async t => {

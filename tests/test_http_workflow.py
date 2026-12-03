@@ -67,6 +67,111 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_global_export_settings_independent_checks_and_single_images_over_http(self):
+        recipe = self.engine.export_recipe_dict()
+        try:
+            self.request("/api/recipes/load", {"recipe": {"nodes": [
+                {"node_id": "controls", "block_id": "ingest_synchronized", "parent_id": None}]}})
+            figure = self.engine.cached_results["controls"].figures[0]
+            slot = figure.slot_id
+            before = self.engine.export_recipe_dict()
+            for fmt, expected, content_type in (("png", figure.png_bytes, "image/png"),
+                                                ("svg", figure.svg_bytes, "image/svg+xml")):
+                with urlopen(self.origin + f"/api/nodes/controls/figures/{slot}/export?format={fmt}", timeout=60) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertIn(content_type, response.headers["Content-Type"])
+                    self.assertIn(f"EELS_Figure.{fmt}", response.headers["Content-Disposition"])
+                    self.assertEqual(response.read(), expected)
+            self.assertEqual(self.engine.export_recipe_dict(), before)
+            for target in ("image", "data"):
+                result = self.request("/api/nodes/controls/check-figure", {"slot_id": slot, "checked": True, "target": target})
+            ui = next(n for n in result["state"]["nodes"] if n["node_id"] == "controls")["figures"][0]
+            self.assertTrue(ui["image_checked"] and ui["data_checked"])
+            self.assertFalse(ui["checked"])
+            endpoint = self.request("/api/endpoints", {})["added_node_id"]
+            with zipfile.ZipFile(io.BytesIO(self.request("/api/play", {}, binary=True))) as archive:
+                self.assertTrue(any(f.endswith(".png") for f in archive.namelist()))
+                self.assertTrue(any(f.endswith(".npy") for f in archive.namelist()))
+                self.assertFalse(any(f.endswith(".pptx") for f in archive.namelist()))
+            packet = self.engine.cached_packets["controls"]
+            changed = self.request("/api/export/settings", {"image_format": "svg", "data_format": "mat"}, "PATCH")
+            self.assertEqual(changed["state"]["export_settings"], {"image_format": "svg", "data_format": "mat"})
+            self.assertIs(self.engine.cached_packets["controls"], packet)
+            with zipfile.ZipFile(io.BytesIO(self.request("/api/play", {}, binary=True))) as archive:
+                self.assertTrue(any(f.endswith(".svg") for f in archive.namelist()))
+                self.assertTrue(any(f.endswith(".mat") for f in archive.namelist()))
+                self.assertFalse(any(f.endswith((".png", ".npy", ".pptx")) for f in archive.namelist()))
+            saved = self.engine.export_recipe_dict()
+            for path, body in (("/api/export/settings", {"image_format": "invalid"}),
+                               ("/api/nodes/controls/check-figure", {"slot_id": slot, "checked": True, "target": "invalid"})):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(path, body, "PATCH" if path.endswith("settings") else "POST")
+                self.assertEqual(error.exception.code, 400); error.exception.close()
+            self.assertEqual(self.engine.export_recipe_dict(), saved)
+            self.request("/api/recipes/load", {"recipe": saved})
+            self.assertEqual(self.engine.export_recipe_dict(), saved)
+            self.assertEqual(self.engine.nodes[endpoint].params["selection_mode"], "per_figure")
+        finally:
+            self.engine.load_recipe_dict(recipe)
+
+    def test_single_figure_numeric_downloads_and_failures_are_atomic_over_http(self):
+        from scipy.io import loadmat
+
+        recipe = self.engine.export_recipe_dict()
+        try:
+            result = self.request("/api/recipes/load", {"recipe": {"nodes": [
+                {"node_id": "data_export", "block_id": "ingest_synchronized", "parent_id": None}]}})
+            node = next(n for n in result["state"]["nodes"] if n["node_id"] == "data_export")
+            self.assertTrue(all(f["data_export_available"] for f in node["figures"]))
+            figure = self.engine.cached_results["data_export"].figures[0]
+            self.engine.nodes["data_export"].checked_figures.clear()
+            before = self.engine.export_recipe_dict()
+            url = f"/api/nodes/data_export/figures/{figure.slot_id}/export"
+            directory = self.module.session_directory()
+            for fmt in ("mat", "txt", "npy"):
+                with urlopen(self.origin + url + "?format=" + fmt, timeout=60) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertIn("application/zip", response.headers["Content-Type"])
+                    self.assertIn(f"EELS_Figure_{fmt}.zip", response.headers["Content-Disposition"])
+                    payload = response.read()
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    sidecars = [name for name in archive.namelist() if name.endswith(".json")]
+                    self.assertEqual(len(sidecars), 1)
+                    metadata = json.loads(archive.read(sidecars[0]))
+                    self.assertEqual(metadata["context"]["workflow"], before)
+                    self.assertEqual(metadata["slot_id"], figure.slot_id)
+                    self.assertEqual(metadata["context"]["node_id"], "data_export")
+                    self.assertEqual(set(metadata["arrays"]), set(figure.data_arrays))
+                    self.assertIsNone(archive.testzip())
+                    if fmt == "mat":
+                        values = loadmat(io.BytesIO(archive.read(sidecars[0][:-5] + ".mat")))
+                        for key, expected in figure.data_arrays.items():
+                            np.testing.assert_array_equal(values[key].reshape(expected.shape), expected)
+                    elif fmt == "npy":
+                        for key, expected in figure.data_arrays.items():
+                            values = np.load(io.BytesIO(archive.read(metadata["arrays"][key]["npy_file"])), allow_pickle=False)
+                            np.testing.assert_array_equal(values, expected)
+            for path, code in ((url + "?format=npz", 400),
+                               ("/api/nodes/missing/figures/missing/export?format=npy", 404),
+                               ("/api/nodes/data_export/figures/missing/export?format=mat", 404)):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(path, binary=True)
+                self.assertEqual(error.exception.code, code)
+                error.exception.close()
+            with patch.object(self.module, "build_figure_data_export", side_effect=OSError("synthetic disk failure")):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(url, binary=True)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+            deadline = time.monotonic() + 2
+            while list(directory.glob(".figure-*")) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(list(directory.glob(".figure-*")))
+            self.assertEqual(self.engine.export_recipe_dict(), before)
+            self.assertFalse(list(self.engine.workspace_dir.glob("*.zip")))
+        finally:
+            self.engine.load_recipe_dict(recipe)
+
     def test_local_spectrum_endpoint_and_absolute_background_windows(self):
         recipe = self.engine.export_recipe_dict()
         try:
@@ -538,6 +643,22 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertEqual(manifest.read_text(), '[]')
                 self.assertFalse(isolated.datasets)
 
+    def test_bootstrap_and_direct_export_endpoints_with_demo_session(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            isolated = WorkbenchEngine(temporary)
+            items = scan_synchronized_directory(self.data_dir)
+            isolated.register_datasets(items)
+            isolated.set_dataset(items[0])
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=self.data_dir, IMPORT_QUEUE=None):
+                boot = self.request("/api/bootstrap")
+                self.assertGreaterEqual(len(boot["datasets"]), 3)
+                self.assertGreaterEqual(len(boot["state"]["nodes"]), 5)
+                # Both EELS demo acquisitions are replayed; each contributes two checked pages.
+                deck = self.request("/api/export/pptx?batch=true&name=UnitTestLine", binary=True)
+                self.assertEqual(len(Presentation(io.BytesIO(deck)).slides), 4)
+                report = self.request("/api/export/html?batch=false&name=UnitTestLine", binary=True)
+                self.assertIn("TRACES", report.decode())
+
     def test_upload_is_idempotent_and_never_overwrites_different_existing_input(self):
         source = self.data_dir / "Sequence Synchronized EELS 131.json"
         path = self.module.DATA_DIR / source.name
@@ -560,6 +681,30 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), before)
         self.assertNotEqual(path.parent, source.parent)
         self.assertFalse((path.parent / '.workbench-imports.json').exists())
+
+    def test_directory_upload_name_clash_is_a_client_error(self):
+        boundary = "workbench-directory-clash-boundary"
+        buffer = io.BytesIO(); np.save(buffer, np.ones((2, 3, 8), np.float32))
+        def upload(name):
+            body = (f'--{boundary}\r\nContent-Disposition: form-data; name="combination"\r\n\r\neels\r\n'
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\n'
+                    'Content-Type: application/octet-stream\r\n\r\n').encode() + buffer.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
+            request = Request(self.origin + "/api/imports/upload-directory", data=body, method="POST",
+                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            with urlopen(request, timeout=30) as response:
+                return json.loads(response.read())
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "session"; folder.mkdir()
+            with patch.multiple(self.module, engine=WorkbenchEngine(temporary), DATA_DIR=folder, IMPORT_QUEUE=None):
+                upload("clash.npy")
+                # A later relative path that needs "clash.npy" to be a directory, or a name the
+                # filesystem refuses, is a bad request rather than an unhandled server error.
+                for name in ("clash.npy/inner.npy", "d" * 300 + "/x.npy"):
+                    with self.subTest(name=name[:20]), self.assertRaises(HTTPError) as error:
+                        upload(name)
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertIn("无法创建上传目录", error.exception.read().decode())
+                    error.exception.close()
 
     def test_independent_source_root_selection_comparison_and_export_provenance(self):
         recipe = self.engine.export_recipe_dict()
@@ -599,6 +744,24 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertFalse(list(Path(self.tmp.name).rglob("*.workflow.json")))
         finally:
             self.engine.load_recipe_dict(recipe)
+
+    def test_compose_failure_is_a_client_error_and_keeps_the_current_workflow(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            isolated = WorkbenchEngine(temporary)
+            item = scan_synchronized_directory(self.data_dir)[0]
+            isolated.register_datasets([item])
+            isolated.set_dataset(item)
+            before = sorted(isolated.nodes)
+            with patch.multiple(self.module, engine=isolated):
+                # The synthetic core-loss demo has no zero-loss peak, so the phonon chain cannot run.
+                with self.assertRaises(HTTPError) as error:
+                    self.request("/api/agent/compose-workflow", {"goal": "声子"})
+                self.assertEqual(error.exception.code, 400)
+                self.assertIn("零损失峰", json.loads(error.exception.read())["detail"])
+                error.exception.close()
+                self.assertEqual(sorted(isolated.nodes), before)
+                composed = self.request("/api/agent/compose-workflow", {"goal": "exppoly2"})
+                self.assertEqual([n["block_id"] for n in composed["state"]["nodes"]], ["ingest_synchronized", "zlp_exppoly2"])
 
     def test_real_add_axis_multiselect_multihead_play_ppt_and_images(self):
         boot = self.request("/api/bootstrap")

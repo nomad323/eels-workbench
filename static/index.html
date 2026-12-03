@@ -16,7 +16,19 @@
           <progress id="project-progress" max="100" hidden aria-label="当前任务进度"></progress>
         </section>
       </aside>
-      <div id="active-node-root" class="active-node-root"></div>
+      <div class="figure-stage">
+        <div class="figure-stage-head">
+          <details id="export-options" class="global-export-options">
+            <summary>导出设置</summary>
+            <div class="export-options-panel">
+              <label>图片格式<select id="export-image-format" aria-label="全局图片导出格式"><option value="png">PNG</option><option value="svg">SVG</option></select></label>
+              <label>数据格式<select id="export-data-format" aria-label="全局数据导出格式"><option value="npy">NPY</option><option value="mat">MAT</option><option value="txt">TXT</option></select></label>
+              <p>即时导出与流程导出共用；数据附说明 JSON。</p>
+            </div>
+          </details>
+        </div>
+        <div id="active-node-root" class="active-node-root"></div>
+      </div>
     </section>
     <section class="workflow-pane" aria-label="积木树">
       <div class="workflow-head">
@@ -35,7 +47,7 @@
             <button id="btn-agent-compose" class="btn btn-primary" type="button">生成</button>
           </div>
         </details>
-        <button id="btn-play" class="btn btn-teal" type="button" title="执行所有终点，下载所选 PPT / 图片">▶ Play</button>
+        <button id="btn-play" class="btn btn-teal" type="button" title="执行所有终点，下载图旁勾选的图片、数据与 PPT">▶ Play</button>
       </div>
       <nav id="tree-canvas-root" class="tree-root" aria-label="积木流程节点"></nav>
     </section>

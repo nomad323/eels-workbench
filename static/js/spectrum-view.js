@@ -3,6 +3,7 @@
  */
 (function (root) {
   const positions = new Map();
+  let nextClip = 0;
   const el = (tag, cls, value = '') => { const n = document.createElement(tag); n.className = cls; n.textContent = value; return n; };
   const ns = 'http://www.w3.org/2000/svg';
   const sv = (tag, attrs = {}) => { const n = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
@@ -30,6 +31,7 @@
     imageBox.appendChild(image);
     const spectrum = sv('svg', { viewBox: '0 0 640 360', role: 'img', 'aria-label': '局部 EELS、拟合谱和残差及绝对能量拟合窗' });
     spectrum.classList.add('local-spectrum-plot');
+    const clipPrefix = 'local-spectrum-clip-' + nextClip++;
     plots.append(imageBox, spectrum);
     const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
     const closeZoom = el('button', 'btn close-plot-zoom', '关闭放大（Esc）');
@@ -230,26 +232,37 @@
         spectrum.appendChild(sv('rect',{x:48,y:top,width:570,height:bottom-top,fill:'none',stroke:'#18181b','stroke-width':.8,'pointer-events':'none',class:'plot-frame'}));
         const label=residual?(config.residual_label || 'Residual (a.u.)'):(config.y_label || 'Counts / Intensity (a.u.)');
         text(12,(top+bottom)/2,label+(scale==='asinh'?' · asinh':''),{transform:`rotate(-90 12 ${(top+bottom)/2})`,class:'plot-y-label'});
-        return py;
+        const clipId = clipPrefix + (residual ? '-residual' : '-raw');
+        const defs = sv('defs'), clip = sv('clipPath', {id:clipId, clipPathUnits:'userSpaceOnUse'});
+        clip.appendChild(sv('rect', {x:48, y:top, width:570, height:bottom-top}));
+        defs.appendChild(clip); spectrum.appendChild(defs);
+        return {py, clipId};
       };
       const selected = values => (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=lo&&x[i]<=hi);
-      const rawValues=['原始谱','拟合谱'].flatMap(k=>selected(curves[k]).map(v=>transform(v)));
-      const rawY=axis(rawValues,33,hasResidual?180:290), residualY=hasResidual?axis(selected(curves['残差']).map(v=>transform(v,true)),215,290,true):null;
+      // Keep the measured ZLP as the reference; model extrapolation must not flatten it.
+      const rawValues=selected(curves['原始谱']).map(v=>transform(v));
+      const rawAxis=axis(rawValues,33,hasResidual?180:290), residualAxis=hasResidual?axis(selected(curves['残差']).map(v=>transform(v,true)),215,290,true):null;
       for (const [i, pair] of windows.entries()) {
         const a=Math.max(lo,pair[0]),b=Math.min(hi,pair[1]);if(a>=b)continue;
         spectrum.appendChild(sv('rect',{x:px(a),y:33,width:px(b)-px(a),height:257,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
-        for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi)spectrum.appendChild(sv('rect',{
-          x:px(pair[side])-4,y:33,width:8,height:257,class:'fit-window-handle','data-window':i,'data-side':side,
-          fill:'#2563eb70',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
-          'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+        for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi){
+          const boundaryX=px(pair[side]);
+          // Keep a generous invisible drag target around the thin, exact boundary.
+          spectrum.appendChild(sv('rect',{
+            x:boundaryX-4,y:33,width:8,height:257,class:'fit-window-handle','data-window':i,'data-side':side,
+            fill:'transparent',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
+            'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+          spectrum.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:33,y2:290,class:'fit-window-boundary',
+            stroke:'#2563eb','stroke-width':1,'vector-effect':'non-scaling-stroke','pointer-events':'none'}));
+        }
         text(px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
       }
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
         if(!Object.hasOwn(curves,name))continue;
-        const py=name==='残差'?residualY:rawY;let d='',previous=false;
-        curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i])&&x[i]>=lo&&x[i]<=hi;
+        const plot=name==='残差'?residualAxis:rawAxis;let d='',previous=false;
+        curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?plot.py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i])&&x[i]>=lo&&x[i]<=hi;
           if(good)d+=`${previous?'L':'M'}${px(x[i])},${y} `;previous=good;});
-        spectrum.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none','pointer-events':'none','data-curve':name}));
+        spectrum.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none','pointer-events':'none','data-curve':name,'clip-path':`url(#${plot.clipId})`}));
         const legendX={'原始谱':80,'拟合谱':220,'残差':360}[name];
         spectrum.appendChild(sv('path',{d:`M${legendX-25},343h20`,stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none'}));
         const extrapolated = data.extrapolated?.some(Boolean);

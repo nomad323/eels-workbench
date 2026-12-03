@@ -31,6 +31,7 @@ from .kernels.npy_io import scan_synchronized_directory
 from .import_data import available_files, item_from_selection, resolve_import
 from .import_queue import DirectoryImportQueue, upload_relative_path
 from .workflow_export import build_workflow_exports
+from .figure_data_export import build_figure_data_export, figure_image_export
 from .pi_bridge import (
     compose_workflow_for_goal,
     detect_pi_environment,
@@ -138,6 +139,7 @@ class ToggleCheckReq(BaseModel):
     slot_id: str
     checked: bool
     slide_page: int = 1
+    target: str | None = None
 
 
 class SaveRecipeReq(BaseModel):
@@ -264,14 +266,17 @@ async def save_uploads(files, directory, *, relative=False):
         dest = directory / path
         # The session owns these directories; never follow an injected symlink.
         current = directory
-        for part in path.parts[:-1]:
-            if current.is_symlink():
-                raise HTTPException(status_code=409, detail="上传目录是符号链接")
+        try:
+            for part in path.parts[:-1]:
+                if current.is_symlink():
+                    raise HTTPException(status_code=409, detail="上传目录是符号链接")
+                current.mkdir(parents=True, exist_ok=True)
+                current = current / part
+            if current.is_symlink() or dest.is_symlink():
+                raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {path}")
             current.mkdir(parents=True, exist_ok=True)
-            current = current / part
-        if current.is_symlink() or dest.is_symlink():
-            raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {path}")
-        current.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # a file already has that directory name, or the name is too long
+            raise HTTPException(status_code=400, detail=f"无法创建上传目录: {path.parent.as_posix()}: {exc.strerror or exc}；本批已暂存: {saved}") from exc
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=current, prefix=".upload-", suffix=".tmp", delete=False) as stream:
@@ -463,7 +468,7 @@ def api_spectrum_preview(node_id: str, indices: dict[str, Any]) -> dict[str, Any
 @app.post("/api/nodes/{node_id}/check-figure")
 def api_check_figure(node_id: str, req: ToggleCheckReq) -> dict[str, Any]:
     try:
-        engine.toggle_figure_check(node_id, req.slot_id, req.checked, req.slide_page)
+        engine.toggle_figure_check(node_id, req.slot_id, req.checked, req.slide_page, req.target)
         return {"state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -564,7 +569,10 @@ def api_promote_block(req: PromoteBlockReq) -> dict[str, Any]:
 def api_agent_compose(req: AgentComposeReq) -> dict[str, Any]:
     modality = engine.active_dataset.modality if engine.active_dataset else "EELS"
     recipe = compose_workflow_for_goal(req.goal, active_modality=modality)
-    engine.load_recipe_dict(recipe)
+    try:
+        engine.load_recipe_dict(recipe)  # transactional: the current workflow survives a failure
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"编排出的流程无法在当前数据上运行，已保留原流程: {exc}") from exc
     return {"recipe": recipe, "state": engine.serialize_state()}
 
 
@@ -587,6 +595,34 @@ class _SessionDownload(FileResponse):
             await super().__call__(scope, receive, send)
         finally:
             Path(self.path).unlink(missing_ok=True)  # also on interrupted sends
+
+
+@app.patch("/api/export/settings")
+def api_export_settings(settings: dict[str, str]) -> dict[str, Any]:
+    try:
+        engine.update_export_settings(settings)
+        return {"state": engine.serialize_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
+def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat") -> Response:
+    path = None
+    try:
+        if format in ("png", "svg"):
+            payload = figure_image_export(engine, node_id, slot_id, format)
+            return Response(payload, media_type="image/png" if format == "png" else "image/svg+xml",
+                            headers={"Content-Disposition": f'attachment; filename="EELS_Figure.{format}"'})
+        with tempfile.NamedTemporaryFile(dir=session_directory(), prefix=".figure-", suffix=".tmp", delete=False) as fp:
+            path = Path(fp.name)
+            build_figure_data_export(engine, node_id, slot_id, format, destination=fp)
+        return _SessionDownload(path, media_type="application/zip", filename=f"EELS_Figure_{format}.zip")
+    except Exception as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        code = 404 if isinstance(exc, KeyError) else 400
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.post("/api/play")

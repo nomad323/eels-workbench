@@ -54,6 +54,7 @@ BLOCK_SPEC = BlockDefinition(
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；仅对齐后图 + shift trace 两张图，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): 普通 EELS 零峰校准；含 q 轴时逐位置、逐动量点寻峰归零，默认预览校准后 q–E 图；七点对数二次寻峰与非循环插值，失败谱标记需复核；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
+- `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性平移配准；逐帧 HAADF 优先，无 HAADF 时使用 EELS 强度投影。参考帧可选（默认 0），同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。非循环、逐通道所有帧共同有效域，掩膜取共同覆盖；低相关/无纹理/错网格拒绝叠加，触界提示。分块提升为 float64，无完整已对齐多帧副本；静态 HAADF 不冒充逐帧采集，旧积分谱/网格诊断需重算。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
 - `spatial_crop` (Crop · 空间裁剪, 分类 `geometry`): x/y/z 像素索引起止，左闭右开，终点 0 到轴末端；同步 HAADF/背景/掩膜及坐标原点，E/q/t 不裁切。定义：`workbench/scratch_blocks/spatial_crop.py`
 - `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。两块不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。
 - `eels_spatial_integrate` (降维, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
