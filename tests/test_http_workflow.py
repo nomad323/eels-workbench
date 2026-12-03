@@ -596,6 +596,22 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertEqual(manifest.read_text(), '[]')
                 self.assertFalse(isolated.datasets)
 
+    def test_bootstrap_and_direct_export_endpoints_with_demo_session(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            isolated = WorkbenchEngine(temporary)
+            items = scan_synchronized_directory(self.data_dir)
+            isolated.register_datasets(items)
+            isolated.set_dataset(items[0])
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=self.data_dir, IMPORT_QUEUE=None):
+                boot = self.request("/api/bootstrap")
+                self.assertGreaterEqual(len(boot["datasets"]), 3)
+                self.assertGreaterEqual(len(boot["state"]["nodes"]), 5)
+                # Both EELS demo acquisitions are replayed; each contributes two checked pages.
+                deck = self.request("/api/export/pptx?batch=true&name=UnitTestLine", binary=True)
+                self.assertEqual(len(Presentation(io.BytesIO(deck)).slides), 4)
+                report = self.request("/api/export/html?batch=false&name=UnitTestLine", binary=True)
+                self.assertIn("TRACES", report.decode())
+
     def test_upload_is_idempotent_and_never_overwrites_different_existing_input(self):
         source = self.data_dir / "Sequence Synchronized EELS 131.json"
         path = self.module.DATA_DIR / source.name
