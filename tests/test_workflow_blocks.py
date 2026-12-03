@@ -327,6 +327,31 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertIn(terminal.node_id, self.engine.nodes)
         self.assertNotIn(area5, self.engine._dependencies(terminal))
 
+    def test_play_numeric_formats_share_one_sidecar_and_keep_independent_sample_sources(self):
+        key = f"{self.root.node_id}::mean"
+        terminal = self.engine.add_endpoint({"formats": ["mat", "txt", "npy"], "figure_keys": [key], "scope": "batch"})
+        item2 = self.dataset("sample_B", self.packet.copy_with(sample_id="synthetic_B", data=self.packet.data + .12345678901234567))
+        before = self.engine.export_recipe_dict()
+        with zipfile.ZipFile(io.BytesIO(build_workflow_exports(self.engine, [self.item, item2]))) as archive:
+            files = archive.namelist()
+            self.assertEqual(len([f for f in files if f.endswith(".mat")]), 2)
+            self.assertEqual(len([f for f in files if f.endswith(".txt")]), 2)
+            self.assertFalse(any(f.endswith((".png", ".svg", ".pptx")) for f in files))
+            sidecars = [f for f in files if f.endswith(".json") and f not in ("outputs.json", "pipeline.workflow.json")]
+            self.assertEqual(len(sidecars), 2)
+            for path in sidecars:
+                metadata = json.loads(archive.read(path))
+                context = metadata["context"]
+                expected_item = self.item if context["sample_id"] == "synthetic" else item2
+                self.assertEqual(context["root_datasets"][self.root.node_id]["group_key"], expected_item.group_key)
+                self.assertEqual(context["node_id"], self.root.node_id)
+                self.assertEqual(context["workflow"], before)
+                primary = metadata["arrays"]["curve_1"]["npy_file"]
+                array = np.load(io.BytesIO(archive.read(path.rsplit("/", 1)[0] + "/" + primary)), allow_pickle=False)
+                np.testing.assert_array_equal(array, np.mean(expected_item.packet.data, axis=(0, 1)))
+            self.assertIn(terminal.node_id, self.engine.nodes)
+        self.assertEqual(self.engine.export_recipe_dict(), before)
+
     def test_play_multiple_ppts_images_and_batch_have_independent_selections(self):
         integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
         key1 = f"{self.root.node_id}::mean"

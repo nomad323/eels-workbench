@@ -68,9 +68,15 @@ python run.py --port 8765
 
 在积木的参数卡片勾选图件，并填写 PPT 页码：
 - 单页 1~9 张图自动套用死板可靠的固定网格：`1` 居中、`2` 并列、`3` 并列、`4` (2×2)、`5` (2+3)、`6` (3+3)、`7` (3+4)、`8` (4+4)、`9` (3×3)；
-- 从工具栏 **＋ 终点** 添加右侧出口，仅各分支最末端块连入；图件仍按原有全树勾选/明确选择收集。设置文件名、格式（PPTX / PNG / SVG / HTML 可多选）及范围（当前样品 / 同模态批量）。终点没有处理下游，其收集连线也不用于插入数值处理步骤。
+- 从工具栏 **＋ 终点** 添加右侧出口，仅各分支最末端块连入；图件仍按原有全树勾选/明确选择收集。设置文件名、格式（PPTX / PNG / SVG / HTML / MAT / TXT / NPY 可多选，数值附 JSON）及范围（当前样品 / 同模态批量）。终点没有处理下游，其收集连线也不用于插入数值处理步骤。
 - 每个终点可单独多选图件；空选时使用全树已勾选图件及页码。多个终点可保留不同交付配置；超过九图自动续页。删除某个处理分支不会删除终点配置；失效图件引用保留并在导出时披露。
 - 点击 **▶ Play**，等待待应用参数后冻结配置，下载 `EELS_Outputs.zip`。各终点独立目录，内含所选格式；根目录的 `outputs.json` 记录图件选择/逐起点来源/警告，`pipeline.workflow.json` 保存可重放配置。缺失/暂停图件会披露，完全没有可用图件的终点会阻止导出。旧 `export_sink` ID、参数及勾选页码保留，只将旧导出篮呈现为全局终点；不改写原配方文件。详见 [`docs/workflow_endpoints.md`](docs/workflow_endpoints.md)。
+
+### 单图数值文件（MAT / TXT / NPY + JSON）
+
+选中节点，展开参数栏 **PPT / 导出 · 页码**，在目标图件下点击 **.mat / .txt / .npy + JSON**，下载该图的数值与同名说明 JSON（ZIP）。无需添加终点，也无需勾选加入 PPT；终点也可选择这些数值格式，由 Play 按原图件选择和批量范围导出。
+
+保留完整精度、NaN/Inf、负值及图件叠加掩膜；谱图分别提供未加显示权重的输入曲线和未舍入的绘制曲线，图像导出未作显示归一化的矩阵与坐标。NPY 主数组用同名 `.npy`，坐标/其他曲线用 `__变量名.npy`，各自保留形状与 dtype；不是伪装成 NPY 的 NPZ。JSON 记录变量含义、坐标单位、形状、处理参数、来源和警告。导出前先应用待提交拟合窗/显示参数；导出对象是**节点图件**，不是只随拖点变化的临时局部预览，也不是整个三/四维数据包。格式、读取示例及限制见 [`docs/figure_data_export.md`](docs/figure_data_export.md)。
 
 旧配方的 `axes_mode`、`ref_node_id` 可继续载入；新配方记录命名轴、多输入列表、area 输出和导出配置。旧版程序不识别新增的区域 / 导出块。服务启动不再覆盖已有配方。
 
@@ -84,7 +90,7 @@ ExpPoly 2/3/4 与零峰幂律的显示名直接使用 `C·e^(ax+bx²…)` / `C·
 
 ```bash
 node --test tests/test_layout.cjs tests/test_workflow_geometry.cjs
-.venv/bin/python -m unittest tests.test_haadf_align tests.test_zlp_align tests.test_result_previews tests.test_workflow_blocks tests.test_http_workflow tests.test_state_efficiency tests.test_block_categories tests.test_toolbox_zlp tests.test_multi_ingest tests.test_reference_zlp tests.test_spectrum_preview tests.test_import_data tests.test_import_queue tests.test_spatial_blocks -v
+.venv/bin/python -m unittest tests.test_figure_data_export tests.test_haadf_align tests.test_zlp_align tests.test_result_previews tests.test_workflow_blocks tests.test_http_workflow tests.test_state_efficiency tests.test_block_categories tests.test_toolbox_zlp tests.test_multi_ingest tests.test_reference_zlp tests.test_spectrum_preview tests.test_import_data tests.test_import_queue tests.test_spatial_blocks -v
 ```
 
 若 Playwright 不在项目的模块搜索路径中，可用 `PLAYWRIGHT_MODULE=/绝对路径/到/playwright` 指定已有安装目录。测试启动临时的本机静态服务并模拟 API，不写配方、不访问实验数组；覆盖常驻图侧参数、双击积木说明、交互图放大/拖动、顶部状态进度、目录多编号缓存/刷新与单项补充、Esc、并排图、轴多选、连线插入、多余区域删除、多头连接、Play 下载、桌面/窄屏尺寸、滑块焦点、独立滚动与导出状态。`tests/test_zlp_align.py` 使用合成谱检查 EELS/逐 q 点归零、标尺隔离、NaN 边界、失败寻峰提示和结果预览；`tests/test_result_previews.py` 检查净谱预览不混入原始谱、不丢弃负残差。`tests/test_haadf_align.py` 检查命名 / 旧轴值一致、x→y→x 输出与坐标、3D/4D 同步变换。`tests/test_workflow_blocks.py` 检查区域隔离、轴聚合、依赖重算、配方兼容与多篮实际文件；`tests/test_http_workflow.py` 使用临时合成数据、本机随机端口和标准库 HTTP 客户端验证真实 API 与 PPT/PNG，不依赖 TestClient，也不写项目配方。原管线检查仍在 `tests/test_workbench.py`；其 TestClient 用例在当前环境缺 `httpx2`，不能据此声称全套测试已通过。

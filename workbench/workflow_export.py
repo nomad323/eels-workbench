@@ -7,6 +7,7 @@ import zipfile
 
 from .exporter import build_accumulated_pptx, build_interactive_html_report
 from .block_spec import BLOCK_REGISTRY
+from .figure_data_export import write_figure_data
 
 
 def _safe_name(value):
@@ -79,6 +80,8 @@ def build_workflow_exports(engine, datasets, *, destination=None):
                             archive.writestr(f"{stem}.png", fig.png_bytes, compress_type=zipfile.ZIP_STORED)
                         if "svg" in formats:
                             archive.writestr(f"{stem}.svg", fig.svg_bytes)
+                        write_figure_data(archive, stem, fig, formats,
+                                          {**entry.get("data_context", {}), "run_warnings": run["warnings"]})
             manifest.append({"node_id": node.node_id, "folder": folder, "formats": formats, "figure_keys": sorted(keys),
                              "samples": [{"sample_id": run["sample_id"], "warnings": run["warnings"],
                                           "root_datasets": run.get("root_datasets", {})} for run in selected_runs]})

@@ -728,6 +728,81 @@ test('multihead compare shows input ports and real cross-branch connectors; titl
   assert.ok(Math.abs(centers[0] - centers[1]) < 2);
 });
 
+test('each figure downloads MAT TXT NPY plus JSON without a terminal or PPT selection', async t => {
+  const {page, requests} = await openFixture(t, {width:900,height:700});
+  const downloads = [];
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    downloads.push(new URL(route.request().url()));
+    await route.fulfill({contentType:'application/zip',body:'Synthetic UI download; actual numerical roundtrips are Python tests'});
+  });
+  await page.locator('.figure-options > summary').click();
+  assert.equal(await page.locator('.figure-data-download').count(), 6);
+  for (const format of ['mat','txt','npy']) {
+    const download = page.waitForEvent('download');
+    await page.locator(`.fig-toolbar[data-slot-id="row"] [data-format="${format}"]`).click();
+    assert.equal((await download).suggestedFilename(), `EELS_Figure_${format}.zip`);
+    assert.equal(downloads.at(-1).pathname, '/api/nodes/align/figures/row/export');
+    assert.equal(downloads.at(-1).searchParams.get('format'), format);
+  }
+  assert.equal(requests.some(([method,url]) => url.endsWith('/check-figure') || url === '/api/play' || url === '/api/endpoints'), false);
+  assert.equal(await page.locator('.fig-check-label input:checked').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+});
+
+test('figure data export flushes pending light and fit updates before requesting numeric files', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    const slider = structuredClone(state.nodes[1].params_schema.find(p => p.name === 'inspect_row'));
+    linkedSpectrum(state);
+    state.nodes[1].params_schema.push(slider);
+    state.nodes[1].params_values.inspect_row = 12;
+  });
+  let committed;
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    requests.push(['GET',new URL(route.request().url()).pathname]);
+    committed = await page.evaluate(() => structuredClone(APP_STATE.nodes[1].params_values));
+    await route.fulfill({contentType:'application/zip',body:'Synthetic download'});
+  });
+  await page.locator('.figure-options > summary').click();
+  await dragFitWindow(page);
+  const download = page.waitForEvent('download');
+  await page.evaluate(() => {
+    const slider = document.querySelector('#param-align-inspect_row');
+    slider.value = '20'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    document.querySelector('.fig-toolbar[data-slot-id="row"] [data-format="npy"]').click();
+  });
+  await download;
+  assert.equal(committed.inspect_row, 20);
+  assert.ok(Math.abs(committed.primary_windows[0][0] + 50) < .1);
+  const exportIndex = requests.findIndex(([method,url]) => method === 'GET' && url.includes('/figures/'));
+  assert.ok(requests.slice(0,exportIndex).filter(([method]) => method === 'PATCH').length >= 2);
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+});
+
+test('figure download errors restore buttons and a failed pending update prevents export', async t => {
+  const {page} = await openFixture(t);
+  let exports = 0, downloads = 0;
+  page.on('download', () => downloads++);
+  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
+    exports++;
+    await route.fulfill({status:400,json:{detail:'synthetic export disk failure'}});
+  });
+  await page.locator('.figure-options > summary').click();
+  const button = page.locator('.fig-toolbar[data-slot-id="row"] [data-format="npy"]');
+  await button.click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic export disk failure'));
+  assert.equal(await button.isEnabled(), true);
+  assert.equal(exports, 1);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic update failure'}}));
+  await page.evaluate(() => {
+    const slider = document.querySelector('#param-align-inspect_row');
+    slider.value = '21'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    document.querySelector('.fig-toolbar[data-slot-id="row"] [data-format="npy"]').click();
+  });
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('参数未成功应用'));
+  assert.equal(exports, 1);
+  assert.equal(downloads, 0);
+});
+
 test('export is a terminal node, and Play downloads the outputs without toolbar export buttons', async t => {
   const { page, requests } = await openFixture(t, undefined, state => {
     state.nodes.push({ ...state.nodes[2], node_id: 'out', parent_id: 'integrate', block_id: 'export_sink', title: '导出篮', figures: [],
