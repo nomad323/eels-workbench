@@ -431,8 +431,12 @@ def _compute_kk_deconv(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         hw = max(0.04 * span, float(np.median(np.diff(e_vals))) * 3.0)
         c0 = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(reduce_array(spectra, tuple(range(spectra.ndim - 1)), 'nanmean')))])
         ssd, info = fourier_log_deconv(spectra, e_vals - c0, zlp_window=(-hw, hw), damping_ratio=damping)
-        meta = dict(pkt.meta, kk_mode="fourier_log", kk_info=info)
-        return pkt.copy_with(data=np.moveaxis(ssd, -1, axis), meta=meta, provenance=pkt.provenance + ["fourier_log_ssd"])
+        meta = dict(pkt.meta, kk_mode="fourier_log", kk_info=info, unavailable=not info["valid_spectra"])
+        warnings = list(pkt.warnings)
+        if meta["unavailable"]:
+            warnings.append("Fourier-Log 没有可用谱：零峰窗内须有正计数，且零峰窗和测量区间内部不能有缺测通道（仅两端缺测可接受）")
+        return pkt.copy_with(data=np.moveaxis(ssd, -1, axis), meta=meta, warnings=warnings,
+                             provenance=pkt.provenance + ["fourier_log_ssd"])
 
     # FiniteCellKK Cauchy PV transform on positive energy axis
     de = float(np.median(np.diff(e_vals)))
@@ -456,6 +460,8 @@ def _compute_kk_deconv(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
 
 
 def _render_kk_deconv(pkt: DataPacket, _params: dict[str, Any], _ctx: dict[str, Any]):
+    if pkt.meta.get("unavailable"):
+        return [], {}, "needs_review", "; ".join(pkt.warnings)
     e_vals = pkt.axis_values("E")
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
     curve = reduce_array(pkt.data, sp, 'nanmean') if sp else pkt.data
