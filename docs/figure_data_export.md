@@ -2,13 +2,14 @@
 
 ## 使用
 
-1. 选中节点，展开参数栏的 **PPT / 导出 · 页码**。
-2. 找到目标图件，点击 **.mat + JSON**、**.txt + JSON** 或 **.npy + JSON**。
-3. 浏览器下载 ZIP，内含该图对应数值和同名 `.json` 说明。无需添加终点，也无需勾选加入 PPT。
+1. 选中节点，在目标图件旁找到一对独立入口：**导出图片**、**导出数据**。PPT 勾选及页码也在该图旁，不在参数栏/折叠框中。
+2. 点击按钮立即下载，不要求添加终点或勾选，也不会改变流程勾选。默认图片 PNG、数据 NPY；按钮不写格式或“+ JSON”。图片直接下载，数据仍以 ZIP 附同名 `.json`。
+3. 格式只在图区右上角唯一 **导出设置** 中选择：图片 PNG/SVG，数据 NPY/MAT/TXT；即时下载与终点流程共用，随自动线保存。
+4. 图片、数据、PPT 的 checkbox 分别控制 **末尾自动导出**，不触发即时下载。PPT 页码不会替图片/数据作选择。
 
-终点的格式选项也支持 **MAT / TXT / NPY + JSON**，可多选或与 PNG/PPTX 等混用。仍由 Play 执行，沿用终点独立图件选择、页码和 current/batch 范围；同一图选择多个数值格式时只附一份 JSON。增加终点或调整参数本身不写导出文件。
+新终点由 Play 按这三个独立勾选收集输出，文件名与 current/batch 范围保留；不勾选数据就不输出其数据文件/JSON，不勾选图片也不会因勾选数据而生成图片。增加终点或调整参数本身不写导出文件。旧配方的显式终点格式/图件选择仍可载入，使用新式勾选或修改全局设置后切换为独立选择契约；不改写原配方文件。
 
-下载前等待已有参数写入，并提交待应用的拟合窗口和显示参数。失败时提示错误，不下载旧结果冒充成功。导出的是**节点图件**：只改变 HAADF 拖点位置的临时局部查看器不会改变节点导出图件；可在“节点导出图件预览”核对。
+下载前等待已有参数写入，并提交待应用的拟合窗口和显示参数。失败时提示错误，不下载旧结果冒充成功。导出的是**节点图件**：只改变 HAADF 拖点位置的临时局部查看器不会改变节点导出图件；图旁控制对应其上方的节点图件，须与辅助的临时局部查看器区别。
 
 ## 导出对象与科学边界
 
@@ -69,7 +70,12 @@ Schema 为 `eels-figure-data-v1`，包含：图件 ID/名称、变量 shape/dtyp
 - `workbench/plotting.py`：绘图时保留独立、完整精度的数值；不引用整个父 cube，不将数组放入 UI state。仅导出图片时不额外保留数值数组。
 - `workbench/figure_data_export.py`：三种格式、严格 JSON、来源与单图 ZIP。
 - `GET /api/nodes/{node_id}/figures/{slot_id}/export?format=mat|txt|npy`：读取当前已提交图件，不要求 PPT 勾选。未知节点/图件返回 404，无效格式或无数值数据返回 400。
-- HTTP 与 Play 都先在会话临时目录构建完整 ZIP，失败/下载结束清理临时文件，API 返回 `Cache-Control: no-store`；不写项目结果、不改实验源文件。正常下载/失败清理已有测试；强杀进程仍不承诺清理。
-- 自定义块使用三个标准绘图 helper 即自动支持数值导出；自行创建、没有 `data_arrays` 的 `RenderedFigure` 不从图片反推数据，单图按钮禁用，终点数值导出明确报错。
+- 同一路径的 `format=png|svg` 直接返回当前已提交图件图片；即时下载不改变任何勾选。`PATCH /api/export/settings` 更新全局格式，`check-figure` 的 target=ppt/image/data 分别更新独立勾选；旧 API 不带 target 时保留旧行为。
+- 数据 HTTP 与 Play 都先在会话临时目录构建完整 ZIP，失败/下载结束清理临时文件，API 返回 `Cache-Control: no-store`；不写项目结果、不改实验源文件。正常下载/失败清理已有测试；强杀进程仍不承诺清理。
+- 自定义块使用三个标准绘图 helper 即自动支持数值导出；自行创建、没有 `data_arrays` 的 `RenderedFigure` 不从图片反推数据，单图的数据按钮禁用（图片按钮不受影响），终点数值导出明确报错。
 
-本次执行了 `tests.test_figure_data_export`、`tests.test_workflow_blocks`、`tests.test_http_workflow`、`tests.test_result_previews`、`tests.test_state_efficiency`：51 项中 50 通过，1 项默认关闭的多 GiB HTTP 测试跳过。所选 9 项 Playwright 回归通过，包含三格式单图下载、参数/拟合窗先提交、失败恢复、PPT/终点兼容及相关布局。另通过 JS 语法和 `git diff --check`。先前一个新增 UI 测试因夹具未提供滑块失败，补齐夹具后复跑通过。均为合成数据的软件检查，不是实验验证，也未宣称全套测试或真实浏览器人工验收。
+初版在 `tests.test_figure_data_export`、`tests.test_workflow_blocks`、`tests.test_http_workflow`、`tests.test_result_previews`、`tests.test_state_efficiency` 中执行 51 项，50 通过、1 项多 GiB HTTP 测试跳过；所选 9 项 Playwright 回归通过。初版一个新增 UI 测试因夹具未提供滑块失败，补齐夹具后复跑通过。
+
+逐图控件改版复跑上述 5 个 Python 模块：54 项中 53 通过、1 项默认关闭的多 GiB HTTP 测试跳过。完整 `tests/test_layout.cjs` 当前 78 项通过，包含逐图布局/六种屏幕尺寸、图片/数据/PPT 独立勾选、两类即时下载、全局格式切换、失败回退、导航保持和先提交拟合窗；新增后端检查验证实际 PNG/SVG、数据文件、PPT 筛选、配方往返与快照。首次整文件 UI 检查为 77/78：既有异步拟合测试在请求进入队列后过早断言 HTTP 已到达，单独复跑通过；改为等待第三个实际路由到达、保留原请求数/草稿断言后，整文件复跑 78/78。JS 语法与 `git diff --check` 通过。
+
+均为合成数据的软件检查；检查时工作区另有并行的空间处理/查看器修改，保留且未在本任务中改写。不构成实验验证，未宣称全项目测试或真实浏览器人工验收，未重启运行中的服务。

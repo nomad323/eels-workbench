@@ -1323,7 +1323,7 @@ async function assertFitDraft(page, start) {
   assert.match(await page.locator('.plot-title').textContent(), /预拟合/);
 }
 
-test('fit draft survives an older response while its commit is queued and a newer drag during the commit', async t => {
+test('fit draft survives an older response while its commit is queued and a newer drag during the commit', {timeout:20000}, async t => {
   const {page} = await openFixture(t, undefined, state => {
     linkedSpectrum(state);
     state.nodes[1].params_values.primary_windows = '';
@@ -1332,7 +1332,12 @@ test('fit draft survives an older response while its commit is queued and a newe
   });
   const original = await page.evaluate(() => structuredClone(APP_STATE));
   const patches = [];
-  await page.route('**/api/nodes/align/params', route => { patches.push(route); });
+  let thirdRouteArrived;
+  const thirdRoute = new Promise(resolve => { thirdRouteArrived = resolve; });
+  await page.route('**/api/nodes/align/params', route => {
+    patches.push(route);
+    if (patches.length === 3) thirdRouteArrived();
+  });
   // Hold an earlier display update, so the fit commit waits in API_WRITE_QUEUE.
   const displayRequest = page.waitForRequest(req => req.method() === 'PATCH');
   await page.evaluate(() => { void patchNodeParam('align', {spectrum_scale:'asinh'}, true); });
@@ -1354,6 +1359,8 @@ test('fit draft survives an older response while its commit is queued and a newe
   await page.waitForFunction(() => !FIT_WINDOW_UPDATES.get('align')?.running);
   await assertFitDraft(page, -45);
   await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
+  // running marks queued work before Playwright has necessarily routed HTTP.
+  await thirdRoute;
   assert.equal(patches.length, 3);
   const latest = patches[2].request().postDataJSON().params;
   assert.ok(Math.abs(latest.primary_windows[0][0] + 45) < .1);

@@ -41,7 +41,7 @@
 ## 针对性检查
 
 ```bash
-.venv/bin/python -m unittest tests.test_frame_stack tests.test_haadf_align tests.test_reference_zlp.ReferenceAlignmentTests tests.test_spatial_blocks tests.test_block_categories -v
+.venv/bin/python -m unittest tests.test_frame_stack tests.test_frame_stack_http tests.test_haadf_align tests.test_reference_zlp.ReferenceAlignmentTests tests.test_spatial_blocks tests.test_block_categories -v
 ```
 
-`tests/test_frame_stack.py` 使用合成数据检查整数/亚像素位移、求和/平均、可选参考帧、任意轴顺序、E/q 保留、逐通道缺测、共享与逐 q 掩膜、背景/HAADF 同步、线扫描、EELS-only/HAADF-only、边界/失败拒绝、分块磁盘结果、原数组不变、真实临时 NPY+JSON 序列导入、图件数值、配方重放、失败回退和下游重算。这些是软件与合成数值检查，不代表实验数据验收。
+`tests/test_frame_stack.py` 使用合成数据检查整数/亚像素位移、求和/平均、可选参考帧、任意轴顺序、E/q 保留、逐通道缺测、共享与逐 q 掩膜、背景/HAADF 同步、线扫描、EELS-only/HAADF-only、边界/失败拒绝、分块磁盘结果、原数组不变、真实临时 NPY+JSON 序列导入、图件数值、配方重放、失败回退和下游重算。`tests/test_frame_stack_http.py` 另外通过本机临时 HTTP 服务验证分类、添加、参数失败回退、配方重放和两张图件的全精度 NPY+JSON 下载。这些是软件与合成数值检查，不代表实验数据验收。

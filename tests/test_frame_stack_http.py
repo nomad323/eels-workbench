@@ -1,0 +1,108 @@
+"""Real localhost API and lossless downloads for the synthetic frame-stack block."""
+import importlib
+import io
+import json
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+import zipfile
+
+import numpy as np
+import uvicorn
+
+from tests.test_frame_stack import packet
+from workbench.engine import WorkbenchEngine
+from workbench.kernels.npy_io import scan_synchronized_directory
+
+
+class FrameStackHTTPTests(unittest.TestCase):
+    def test_catalog_add_replay_numeric_export_and_failed_update_over_real_http(self):
+        with patch("workbench.engine.WorkbenchEngine.save_recipe"):
+            module = importlib.import_module("workbench.server")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inputs = root / "inputs"
+            inputs.mkdir()
+            pkt = packet()
+            for role, array, axes in (("EELS Image", pkt.data, pkt.axes),
+                                      ("HAADF", pkt.haadf, ["t", "y", "x"])):
+                stem = inputs / f"Sequence Synchronized {role} 779"
+                np.save(str(stem) + ".npy", array)
+                Path(str(stem) + ".json").write_text(json.dumps({"is_sequence": True,
+                    "spatial_calibrations": [pkt.coords[a].to_dict() for a in axes]}), encoding="utf-8")
+            engine = WorkbenchEngine(root)
+            source = engine.add_root_block(item=scan_synchronized_directory(inputs)[0])
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
+            server = uvicorn.Server(uvicorn.Config(module.app, log_level="error"))
+            thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+
+            def request(path, body=None, method=None, binary=False):
+                data = json.dumps(body).encode() if body is not None else None
+                req = Request(origin + path, data=data, method=method, headers={"Content-Type": "application/json"})
+                with urlopen(req, timeout=30) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    payload = response.read()
+                    return payload if binary else json.loads(payload)
+
+            with patch.multiple(module, engine=engine, ROOT_DIR=root):
+                try:
+                    thread.start()
+                    deadline = time.monotonic() + 10
+                    while not server.started:
+                        if not thread.is_alive() or time.monotonic() > deadline:
+                            self.fail("synthetic HTTP service did not start")
+                        time.sleep(.02)
+                    catalog = request(f"/api/catalog/{source.node_id}")
+                    block = next(b for b in catalog["blocks"] if b["block_id"] == "frame_stack")
+                    self.assertTrue(block["compatible"])
+                    self.assertEqual(block["title"], "叠谱")
+                    self.assertEqual(block["category_group"], "image")
+                    added = request("/api/nodes", {"parent_id": source.node_id, "block_id": "frame_stack", "params": {"max_shift": 3}})
+                    nid = added["added_node_id"]
+                    ui = next(n for n in added["state"]["nodes"] if n["node_id"] == nid)
+                    self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
+                    self.assertEqual(ui["shape"], [12, 16, 2, 5])
+                    self.assertEqual(ui["params_schema"][0]["max_val"], 2)
+                    output = engine.cached_packets[nid]
+                    figures = engine.cached_results[nid].figures
+                    for figure in figures:
+                        payload = request(f"/api/nodes/{nid}/figures/{figure.slot_id}/export?format=npy", binary=True)
+                        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                            metadata = json.loads(archive.read(next(f for f in archive.namelist() if f.endswith(".json"))))
+                            self.assertEqual(metadata["context"]["block_id"], "frame_stack")
+                            self.assertEqual(metadata["context"]["packet_axes"], output.axes)
+                            self.assertEqual(metadata["context"]["params"]["stack_mode"], "sum")
+                            for key, array in figure.data_arrays.items():
+                                actual = np.load(io.BytesIO(archive.read(metadata["arrays"][key]["npy_file"])), allow_pickle=False)
+                                np.testing.assert_array_equal(actual, array)
+                            self.assertIsNone(archive.testzip())
+                    before = engine.export_recipe_dict()
+                    with self.assertRaises(HTTPError) as error:
+                        request(f"/api/nodes/{nid}/params", {"params": {"reference_frame": 99}}, "PATCH")
+                    self.assertEqual(error.exception.code, 400)
+                    error.exception.close()
+                    self.assertEqual(engine.export_recipe_dict(), before)
+                    self.assertIs(engine.cached_packets[nid], output)
+                    request("/api/recipes/load", {"recipe": before})
+                    np.testing.assert_array_equal(engine.cached_packets[nid].data, output.data)
+                    request(f"/api/nodes/{nid}/params", {"params": {"stack_mode": "mean"}}, "PATCH")
+                    np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
+                    after = request(f"/api/catalog/{nid}")
+                    self.assertFalse(next(b for b in after["blocks"] if b["block_id"] == "frame_stack")["compatible"])
+                    self.assertFalse(list(engine.recipes_dir.iterdir()))
+                finally:
+                    server.should_exit = True
+                    thread.join(timeout=10)
+                    sock.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

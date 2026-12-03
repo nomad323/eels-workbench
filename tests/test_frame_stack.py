@@ -60,6 +60,7 @@ class FrameStackTests(unittest.TestCase):
         self.assertTrue(out.masks["area"][3:8, 4:10].all())
         for axis in out.axes:
             self.assertEqual(out.coords[axis], pkt.coords[axis])
+            self.assertIsNot(out.coords[axis], pkt.coords[axis])
         self.assertNotIn("t", out.coords)
         self.assertFalse(out.series)
         for key in ("partition_labels", "zlp_valid", "row_shifts_px"):

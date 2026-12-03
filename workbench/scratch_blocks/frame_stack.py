@@ -176,7 +176,8 @@ def compute(pkt, params, ctx):
         "sample_shifts_px": shifts, "registration": reports, "mode": mode,
         "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
-    return pkt.copy_with(data=data, axes=remaining, coords={a: c for a, c in pkt.coords.items() if a != "t"},
+    coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
+    return pkt.copy_with(data=data, axes=remaining, coords=coords,
         kind="eels_4d" if "q" in remaining and "E" in remaining else "eels_cube" if "E" in remaining else "image_2d",
         haadf=haadf, masks=masks, background=background, series={}, meta=meta,
         warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"])
