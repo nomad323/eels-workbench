@@ -1226,6 +1226,65 @@ test('switching nodes flushes the latest pending fit window without waiting for 
   await page.waitForTimeout(2100);assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
 });
 
+test('clicking a fit window without dragging creates no draft and keeps the selection mode', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    state.nodes[1].params_values.window_mode = 'split'; state.nodes[1].window_editor.mode = 'split';
+  });
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const svg = page.locator('.local-spectrum-plot'), at = e => 48 + (e + 100) / 200 * 570;
+  const band = await svgPoint(svg, at(-40), 190);
+  await page.mouse.move(band.x, band.y); await page.mouse.down(); await page.mouse.up();
+  // One screen pixel of jitter while pressing is still a click.
+  await page.mouse.down(); await page.mouse.move(band.x + 1, band.y); await page.mouse.up();
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+  await page.waitForTimeout(2300);
+  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'split');
+  assert.doesNotMatch(await page.locator('.plot-title').textContent(), /预拟合/);
+  // A real drag still edits the window.
+  await dragFitWindow(page);
+  await page.waitForFunction(() => Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][0] + 50) < .1);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'manual');
+});
+
+test('choosing default windows discards a queued manual draft instead of being overridden by it', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    const n = state.nodes[1];
+    n.params_schema = [{ name: 'window_mode', label: '选窗方式', kind: 'select', options: ['manual','default','auto'].map(value => ({value,label:value})) },
+                       { name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'windows' }];
+    n.params_values = { window_mode: 'manual', primary_windows: [[-30,30]], alternate_windows: '' };
+  });
+  const patches = []; page.on('request', req => { if (req.method() === 'PATCH') patches.push(req.postDataJSON().params); });
+  const group = page.getByRole('group', { name: '主拟合窗 (meV)' });
+  await group.locator('input').nth(0).fill('-20'); await group.locator('input').nth(0).press('Enter');
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), true);
+  await page.getByLabel('选窗方式', { exact: true }).selectOption('default');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
+  await page.waitForTimeout(2300);
+  assert.deepEqual(patches.map(p => p.window_mode), ['default']);
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'default');
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
+});
+
+test('Play is not blocked by a draft of a replaced block or by an earlier failed write', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status: 404, json: {detail: 'synthetic: block no longer exists'}}));
+  await dragFitWindow(page);
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), true);
+  // A loaded recipe or composed workflow replaces every block.
+  await page.evaluate(() => { const next = structuredClone(APP_STATE); next.nodes = next.nodes.filter(n => n.node_id === 'root'); applyState(next); });
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
+  await page.route('**/api/nodes/root/params', route => route.fulfill({status: 400, json: {detail: 'synthetic write failure'}}), {times: 1});
+  assert.equal(await page.evaluate(() => patchNodeParam('root', {cmap: 'magma'}, true)), false);
+  const download = page.waitForEvent('download');
+  await page.locator('#btn-play').click();
+  await download;
+  assert.equal(requests.filter(([, url]) => url === '/api/play').length, 1);
+  await page.waitForTimeout(2300);
+  assert.equal(requests.filter(([m, url]) => m === 'PATCH' && url.includes('/align/')).length, 0);
+});
+
 test('tree clear is confirmed, preserves upload controls, and does not reset a demo tree', async t => {
   const {page,requests}=await openFixture(t);
   await page.locator('#btn-clear-tree').click();

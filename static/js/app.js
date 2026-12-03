@@ -171,6 +171,9 @@ function applyState(state, preferredNode = null) {
   if (!ACTIVE_NODE_ID) {
     ACTIVE_NODE_ID = nodes[0]?.node_id || null;
   }
+  // Drafts of blocks that no longer exist can never be committed; left queued they block Play.
+  const kept = new Set(nodes.map(n => n.node_id));
+  cancelNodeUpdates((APP_STATE?.nodes || []).filter(n => !kept.has(n.node_id)));
   APP_STATE = state;
   renderScratchTree(nodes);
   renderActiveNode();
@@ -706,6 +709,8 @@ function buildParamControlDOM(nodeId, spec, value) {
       const patch = { [spec.name]: sel.value };
       if (spec.name === "window_mode" && ["split", "default", "auto"].includes(sel.value)) {
         patch.primary_windows = ""; patch.alternate_windows = "";
+        // A queued manual draft would otherwise switch the mode back two seconds later.
+        cancelFitWindows(nodeId);
       }
       patchNodeParam(nodeId, patch, spec.tier === "light");
     });
@@ -845,6 +850,14 @@ async function commitFitJob(nodeId, job, force = false) {
       document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
     }
   }
+}
+
+function cancelFitWindows(nodeId) {
+  const job = FIT_WINDOW_UPDATES.get(nodeId), key = `${nodeId}_fit_windows`;
+  if (!job) return;
+  clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
+  job.cancelled = true; job.pending = null; FIT_WINDOW_UPDATES.delete(nodeId);
+  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
 }
 
 async function flushFitWindows(nodeId) {
@@ -1369,7 +1382,8 @@ document.addEventListener("DOMContentLoaded", () => {
         await send();
       }
       await Promise.all([...FIT_WINDOW_UPDATES.keys()].map(nodeId => flushFitWindows(nodeId)));
-      await API_WRITE_QUEUE;
+      // An earlier failed write was already reported; it must not fail every later export.
+      await API_WRITE_QUEUE.catch(() => {});
       const response = await fetch("/api/play", { method: "POST" });
       if (!response.ok) throw new Error((await response.json()).detail || "导出失败");
       const url = URL.createObjectURL(await response.blob());
