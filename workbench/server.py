@@ -264,14 +264,17 @@ async def save_uploads(files, directory, *, relative=False):
         dest = directory / path
         # The session owns these directories; never follow an injected symlink.
         current = directory
-        for part in path.parts[:-1]:
-            if current.is_symlink():
-                raise HTTPException(status_code=409, detail="上传目录是符号链接")
+        try:
+            for part in path.parts[:-1]:
+                if current.is_symlink():
+                    raise HTTPException(status_code=409, detail="上传目录是符号链接")
+                current.mkdir(parents=True, exist_ok=True)
+                current = current / part
+            if current.is_symlink() or dest.is_symlink():
+                raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {path}")
             current.mkdir(parents=True, exist_ok=True)
-            current = current / part
-        if current.is_symlink() or dest.is_symlink():
-            raise HTTPException(status_code=409, detail=f"上传目标是符号链接，不读取或覆盖: {path}")
-        current.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # a file already has that directory name, or the name is too long
+            raise HTTPException(status_code=400, detail=f"无法创建上传目录: {path.parent.as_posix()}: {exc.strerror or exc}；本批已暂存: {saved}") from exc
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=current, prefix=".upload-", suffix=".tmp", delete=False) as stream:
