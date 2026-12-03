@@ -67,6 +67,64 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_single_figure_numeric_downloads_and_failures_are_atomic_over_http(self):
+        from scipy.io import loadmat
+
+        recipe = self.engine.export_recipe_dict()
+        try:
+            result = self.request("/api/recipes/load", {"recipe": {"nodes": [
+                {"node_id": "data_export", "block_id": "ingest_synchronized", "parent_id": None}]}})
+            node = next(n for n in result["state"]["nodes"] if n["node_id"] == "data_export")
+            self.assertTrue(all(f["data_export_available"] for f in node["figures"]))
+            figure = self.engine.cached_results["data_export"].figures[0]
+            self.engine.nodes["data_export"].checked_figures.clear()
+            before = self.engine.export_recipe_dict()
+            url = f"/api/nodes/data_export/figures/{figure.slot_id}/export"
+            directory = self.module.session_directory()
+            for fmt in ("mat", "txt", "npy"):
+                with urlopen(self.origin + url + "?format=" + fmt, timeout=60) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertIn("application/zip", response.headers["Content-Type"])
+                    self.assertIn(f"EELS_Figure_{fmt}.zip", response.headers["Content-Disposition"])
+                    payload = response.read()
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    sidecars = [name for name in archive.namelist() if name.endswith(".json")]
+                    self.assertEqual(len(sidecars), 1)
+                    metadata = json.loads(archive.read(sidecars[0]))
+                    self.assertEqual(metadata["context"]["workflow"], before)
+                    self.assertEqual(metadata["slot_id"], figure.slot_id)
+                    self.assertEqual(metadata["context"]["node_id"], "data_export")
+                    self.assertEqual(set(metadata["arrays"]), set(figure.data_arrays))
+                    self.assertIsNone(archive.testzip())
+                    if fmt == "mat":
+                        values = loadmat(io.BytesIO(archive.read(sidecars[0][:-5] + ".mat")))
+                        for key, expected in figure.data_arrays.items():
+                            np.testing.assert_array_equal(values[key].reshape(expected.shape), expected)
+                    elif fmt == "npy":
+                        for key, expected in figure.data_arrays.items():
+                            values = np.load(io.BytesIO(archive.read(metadata["arrays"][key]["npy_file"])), allow_pickle=False)
+                            np.testing.assert_array_equal(values, expected)
+            for path, code in ((url + "?format=npz", 400),
+                               ("/api/nodes/missing/figures/missing/export?format=npy", 404),
+                               ("/api/nodes/data_export/figures/missing/export?format=mat", 404)):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(path, binary=True)
+                self.assertEqual(error.exception.code, code)
+                error.exception.close()
+            with patch.object(self.module, "build_figure_data_export", side_effect=OSError("synthetic disk failure")):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(url, binary=True)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+            deadline = time.monotonic() + 2
+            while list(directory.glob(".figure-*")) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(list(directory.glob(".figure-*")))
+            self.assertEqual(self.engine.export_recipe_dict(), before)
+            self.assertFalse(list(self.engine.workspace_dir.glob("*.zip")))
+        finally:
+            self.engine.load_recipe_dict(recipe)
+
     def test_local_spectrum_endpoint_and_absolute_background_windows(self):
         recipe = self.engine.export_recipe_dict()
         try:

@@ -31,6 +31,7 @@ from .kernels.npy_io import scan_synchronized_directory
 from .import_data import available_files, item_from_selection, resolve_import
 from .import_queue import DirectoryImportQueue, upload_relative_path
 from .workflow_export import build_workflow_exports
+from .figure_data_export import build_figure_data_export
 from .pi_bridge import (
     compose_workflow_for_goal,
     detect_pi_environment,
@@ -587,6 +588,21 @@ class _SessionDownload(FileResponse):
             await super().__call__(scope, receive, send)
         finally:
             Path(self.path).unlink(missing_ok=True)  # also on interrupted sends
+
+
+@app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
+def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat") -> Response:
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=session_directory(), prefix=".figure-", suffix=".tmp", delete=False) as fp:
+            path = Path(fp.name)
+            build_figure_data_export(engine, node_id, slot_id, format, destination=fp)
+        return _SessionDownload(path, media_type="application/zip", filename=f"EELS_Figure_{format}.zip")
+    except Exception as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        code = 404 if isinstance(exc, KeyError) else 400
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 @app.post("/api/play")

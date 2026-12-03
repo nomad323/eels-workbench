@@ -519,6 +519,18 @@ function appendFigureControls(node, card, panel) {
     check.addEventListener("change", sync);
     page.addEventListener("change", () => { check.checked = true; sync(); });
     row.append(label, page);
+    const downloads = element("div", "figure-data-actions");
+    ["mat", "txt", "npy"].forEach(format => {
+      const button = element("button", "btn figure-data-download", `.${format} + JSON`);
+      button.type = "button";
+      button.dataset.format = format;
+      button.disabled = fig.data_export_available === false;
+      button.setAttribute("aria-label", `导出 ${fig.title} .${format} + .json`);
+      button.title = "下载此节点图件数值及说明（ZIP），不要求加入 PPT；不是临时拖点预览";
+      button.onclick = () => downloadFigureData(node.node_id, fig.slot_id, format, button);
+      downloads.appendChild(button);
+    });
+    row.appendChild(downloads);
     exportChoices.appendChild(row);
   });
   panel.append(element("summary", "panel-title", `PPT / 导出 · 页码 (${figures.length})`), exportChoices);
@@ -888,7 +900,13 @@ async function patchNodeParam(nodeId, patch, isLight) {
         syncFitWindowState(nodeId, updated);
         panel.querySelectorAll(".fig-toolbar").forEach(row => {
           const figure = updated.figures.find(f => f.slot_id === row.dataset.slotId);
-          if (figure) row.querySelector(".fig-check-label span").textContent = figure.title;
+          if (figure) {
+            row.querySelector(".fig-check-label span").textContent = figure.title;
+            row.querySelectorAll(".figure-data-download").forEach(button => {
+              button.disabled = figure.data_export_available === false;
+              button.setAttribute("aria-label", `导出 ${figure.title} .${button.dataset.format} + .json`);
+            });
+          }
         });
         const metrics = panel.querySelector(".metrics-bar");
         metrics?.replaceChildren(...Object.entries(updated.metrics || {}).map(([k, v]) => element("span", "metric-tag", `${k}: ${v}`)));
@@ -1267,6 +1285,39 @@ function rootDatasetSignature() {
     ...(APP_STATE?.nodes || []).filter(n => n.is_root).map(n => [n.node_id, n.dataset?.group_key])]);
 }
 
+async function flushExportUpdates() {
+  for (const [key, send] of Array.from(PENDING_LIGHT_UPDATES)) {
+    clearTimeout(lightDebounceTimers[key]);
+    if (await send() === false) throw new Error("参数未成功应用，请修正后重试导出");
+  }
+  await Promise.all([...FIT_WINDOW_UPDATES.keys()].map(nodeId => flushFitWindows(nodeId)));
+  await API_WRITE_QUEUE;
+}
+
+async function downloadFigureData(nodeId, slotId, format, button) {
+  button.disabled = true;
+  const dataset = rootDatasetSignature();
+  const task = ProjectStatus.begin(`正在导出 .${format} 数值与 JSON…`);
+  try {
+    await flushExportUpdates();
+    if (rootDatasetSignature() !== dataset) throw new Error("数据来源已切换，请重新选择图件");
+    const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}`);
+    if (!response.ok) throw new Error((await response.json()).detail || "图件数据导出失败");
+    downloadBlob(await response.blob(), `EELS_Figure_${format}.zip`);
+    task.end("已生成图件数值与说明 JSON。");
+    showToast("已下载图件数值与同名 JSON（ZIP）；保留缺测与负值。", 4000);
+  } catch (error) { task.end(error.message, true); showToast("导出失败: " + error.message, 4500); }
+  finally { button.disabled = false; }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url; link.download = filename;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 /* --- Event Bindings --- */
 document.addEventListener("DOMContentLoaded", () => {
   bootstrap();
@@ -1364,19 +1415,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const task = ProjectStatus.begin("正在执行各终点导出…");
     try {
       showToast("正在执行各终点导出…");
-      for (const [key, send] of Array.from(PENDING_LIGHT_UPDATES)) {
-        clearTimeout(lightDebounceTimers[key]);
-        await send();
-      }
-      await Promise.all([...FIT_WINDOW_UPDATES.keys()].map(nodeId => flushFitWindows(nodeId)));
-      await API_WRITE_QUEUE;
+      await flushExportUpdates();
       const response = await fetch("/api/play", { method: "POST" });
       if (!response.ok) throw new Error((await response.json()).detail || "导出失败");
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url; link.download = "EELS_Outputs.zip";
-      document.body.appendChild(link); link.click(); link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      downloadBlob(await response.blob(), "EELS_Outputs.zip");
       task.end("已生成导出包，警告见 outputs.json。");
       showToast("已生成导出包；各终点分目录保存，警告见 outputs.json。", 4500);
     } catch (err) { task.end("导出失败：" + err.message, true); showToast(err.message, 4500); }

@@ -52,6 +52,9 @@ class RenderedFigure:
     png_bytes: bytes = b""
     svg_bytes: bytes = b""
     interactive_trace: dict[str, Any] = field(default_factory=dict)
+    # Full-precision figure inputs, never reconstructed from rounded UI traces.
+    data_arrays: dict[str, np.ndarray] = field(default_factory=dict, repr=False)
+    data_description: dict[str, Any] = field(default_factory=dict)
 
     _preview_source: bytes | None = field(default=None, init=False, repr=False, compare=False)
     _preview_url: str = field(default="", init=False, repr=False, compare=False)
@@ -76,6 +79,16 @@ def export_figure_slots(slots):
         yield
     finally:
         _export_slots.reset(token)
+
+
+def _with_figure_data(rendered, arrays, description):
+    selection = _export_slots.get()
+    if selection is None or {"mat", "txt", "npy"}.intersection(selection.get(rendered.slot_id, ())):
+        # A 2D slice or 1D spectrum can otherwise retain its entire 4D parent
+        # cube throughout a batch export, even with retain_results=False.
+        rendered.data_arrays = {key: np.array(value, copy=True) for key, value in arrays.items()}
+        rendered.data_description = description
+    return rendered
 
 
 def _export_figure(
@@ -170,6 +183,19 @@ def make_image_figure(
     overlay_mask: np.ndarray | None = None,
     highlight_row: int | None = None,
 ) -> RenderedFigure:
+    native_x = np.asarray(x_vals) if x_vals is not None else np.arange(image.shape[1])
+    native_y = np.asarray(y_vals) if y_vals is not None else np.arange(image.shape[0])
+    arrays = {"x": native_x, "y": native_y, "data": np.asarray(image)}
+    if overlay_mask is not None and overlay_mask.shape == image.shape:
+        arrays["overlay_mask"] = np.asarray(overlay_mask)
+    description = {
+        "kind": "image_2d", "x_label": x_label, "y_label": y_label,
+        "array_meanings": {"x": "列坐标（输入单位）", "y": "行坐标（输入单位）",
+                           "data": "图件输入强度，行=y、列=x，未作显示归一化",
+                           "overlay_mask": "叠加区域标签（如有），与 data 同网格"},
+        "display": {"norm_mode": norm_mode, "percentile": percentile, "cmap": cmap,
+                    "highlight_row": highlight_row},
+    }
     fig = Figure(figsize=(5.6, 4.2), dpi=145, facecolor="#FFFFFF")
     ax = fig.add_subplot(111)
     if x_vals is not None:
@@ -232,7 +258,8 @@ def make_image_figure(
     cbar.ax.tick_params(labelsize=7.5)
     if norm_mode == "asinh":
         cbar.set_label("asinh scaled", fontsize=8)
-    return _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle)
+    rendered = _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle)
+    return _with_figure_data(rendered, arrays, description)
 
 
 def make_comparison_image_figure(
@@ -277,7 +304,18 @@ def make_comparison_image_figure(
         ax3.grid(True, alpha=0.22)
 
     fig.suptitle(title, fontsize=10.5, fontweight="bold", color="#18181B", y=0.99)
-    return _export_figure(fig, slot_id=slot_id, title=title)
+    rendered = _export_figure(fig, slot_id=slot_id, title=title)
+    arrays = {"before": np.asarray(before_img), "after": np.asarray(after_img)}
+    if shifts is not None:
+        arrays.update(shifts=np.asarray(shifts), shift_index=np.arange(len(shifts)))
+    description = {
+        "kind": "comparison_images", "x_label": x_label, "y_label": y_label,
+        "array_meanings": {"before": "对齐前图件输入，行=y、列=x",
+                           "after": "对齐后图件输入，行=y、列=x",
+                           "shifts": "对齐位移（px）", "shift_index": "位移序号（从 0 开始）"},
+        "display": {"cmap": cmap},
+    }
+    return _with_figure_data(rendered, arrays, description)
 
 
 def apply_energy_display_weight(
@@ -344,6 +382,8 @@ def make_spectra_figure(
     display_label = e_label.replace(f"({native_unit})", f"({display_unit})")
     y_label = "Intensity (counts)"
     trace_curves: dict[str, list[float | None]] = {}
+    arrays = {"x": np.asarray(e), "display_x": ex * display_factor}
+    curve_descriptions = []
 
     for idx, (label, raw_y) in enumerate(curves.items()):
         yw, y_label = apply_energy_display_weight(ex, np.asarray(raw_y, dtype=np.float64)[mask], weight_mode=weight_mode)
@@ -353,6 +393,10 @@ def make_spectra_figure(
             yw = yw / max(denom, 1e-12)
             y_label = "Normalized Intensity"
         yw_shifted = yw + idx * float(stack_offset)
+        source_key, display_key = f"curve_{idx + 1}", f"display_curve_{idx + 1}"
+        arrays[source_key] = np.asarray(raw_y)
+        arrays[display_key] = yw_shifted
+        curve_descriptions.append({"label": label, "source": source_key, "display": display_key})
         color = CURVE_COLORS[idx % len(CURVE_COLORS)]
         ls = "--" if ("背景" in label or "Background" in label or "Fit" in label) else "-"
         lw = 1.35 if ls == "--" else 1.65
@@ -389,4 +433,16 @@ def make_spectra_figure(
         "y_label": y_label,
         "curves": trace_curves,
     }
-    return _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle, interactive_trace=interactive)
+    rendered = _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle, interactive_trace=interactive)
+    description = {
+        "kind": "spectrum_1d", "x_label": e_label,
+        "display_x_label": display_label, "display_y_label": y_label,
+        "curves": curve_descriptions,
+        "array_meanings": {"x": "完整图件输入坐标（输入单位）",
+                           "curve_N": "对应 x 的完整图件输入曲线，未加显示权重/归一化/堆叠偏移",
+                           "display_x": "实际绘制坐标（显示单位、显示范围）",
+                           "display_curve_N": "对应 display_x 的实际绘制曲线，未舍入；log_y 仅为坐标变换"},
+        "display": {"e_range": e_range, "normalize": normalize, "stack_offset": stack_offset,
+                    "weight_mode": weight_mode, "log_y": log_y, "shaded_windows": shaded_windows},
+    }
+    return _with_figure_data(rendered, arrays, description)

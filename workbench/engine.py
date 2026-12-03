@@ -15,6 +15,7 @@ from .block_spec import BLOCK_REGISTRY, BlockResult
 from .kernels.large_arrays import float64_input
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
+from .figure_data_export import DATA_FORMATS, figure_context
 
 
 def _science_packet(packet):
@@ -565,7 +566,8 @@ class WorkbenchEngine:
             if result:
                 for fig in result.figures:
                     obj = {"slot_id": fig.slot_id, "title": fig.title, "data_url": fig.png_data_url,
-                           "checked": fig.slot_id in node.checked_figures, "slide_page": node.checked_figures.get(fig.slot_id, 1)}
+                           "checked": fig.slot_id in node.checked_figures, "slide_page": node.checked_figures.get(fig.slot_id, 1),
+                           "data_export_available": bool(fig.data_arrays)}
                     figures.append(obj)
                     if obj["checked"]:
                         export_items.append({**obj, "node_id": nid, "node_title": self._title(node)})
@@ -740,8 +742,11 @@ class WorkbenchEngine:
                 selected = fig.slot_id in node.checked_figures if figure_keys is None else f"{nid}::{fig.slot_id}" in figure_keys
                 if selected:
                     page = node.checked_figures.get(fig.slot_id, 1)
-                    slides.setdefault(page, []).append({"node_id": nid, "block_title": self._title(node), "figure": fig,
-                                                       "metrics": result.metrics, "status": result.status})
+                    entry = {"node_id": nid, "block_title": self._title(node), "figure": fig,
+                             "metrics": result.metrics, "status": result.status}
+                    if DATA_FORMATS.intersection((slots or {}).get(fig.slot_id, ())):
+                        entry["data_context"] = figure_context(self, nid, result, dataset=item)
+                    slides.setdefault(page, []).append(entry)
         root = packets[order[0]]
         return {"dataset": item, "sample_id": root.sample_id, "modality": root.modality, "slides_map": dict(sorted(slides.items())),
                 "warnings": warnings, "results": results,
