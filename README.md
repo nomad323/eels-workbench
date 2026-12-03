@@ -28,6 +28,8 @@ python run.py --port 8765
 
 **HAADF Align 说明：**界面发送与计算使用同一命名轴；兼容旧 `dim0_slow` / `dim1_fast` 和 `0` / `1` 值。切换 x / y 都从未修改的上游快照重算，并同步变换同网格 EELS、背景和掩膜；shift trace 的横坐标是另一空间轴，位移单位为 px。配对 HAADF 与 EELS 网格不匹配时拒绝伪同步对齐。旧三合一图的 PPT 勾选与导出引用在载入时映射至两张新图，保留页码，不改写原配方文件。
 
+**叠谱说明：**在 **＋ → 图像处理 → 叠谱** 添加，沿已识别的 `t` 轴逐帧做互相关空间匹配，再同步叠加 EELS、HAADF、背景及共同掩膜。优先用逐帧同网格 HAADF，无 HAADF 时用 EELS 强度投影；默认参考第 0 帧、求和，可改参考帧或平均。输出移除 t，保留 E/q 和空间标尺；非循环平移、逐通道所有帧共同支持域，缺测/边缘保留 NaN。低相关或错网格拒绝叠加，触搜索边界提示复核；不校正能量漂移。输出叠加图和帧间位移轨迹，详见 [`docs/frame_stack.md`](docs/frame_stack.md)。
+
 **ZLP Align 说明：**本谱模式沿命名 E 轴独立寻峰，非循环插值对齐并归零；失败/越界保留标记与 NaN。对于不含零峰的测量谱，可用 **＋ 起点 → 零峰绑定** 导入参考，先积分/空间对齐，再在测量谱 Align 中选参考。绑定只传递能量零点，不拟合其背景或缩放强度；未积分时依据双方 HAADF 平移配准传递局部零点。JSON `spatial_calibrations` 与序列 `t,y,x,E` 已支持；不把 t 当空间对齐轴。新建自动模式在标尺不含 0 时先等待参考；旧配方的明确本谱寻峰设置保留。
 
 ## 2. 支持的三类统一原始数据命名规则
@@ -90,7 +92,7 @@ ExpPoly 2/3/4 与零峰幂律的显示名直接使用 `C·e^(ax+bx²…)` / `C·
 
 ```bash
 node --test tests/test_layout.cjs tests/test_workflow_geometry.cjs
-.venv/bin/python -m unittest tests.test_figure_data_export tests.test_haadf_align tests.test_zlp_align tests.test_result_previews tests.test_workflow_blocks tests.test_http_workflow tests.test_state_efficiency tests.test_block_categories tests.test_toolbox_zlp tests.test_multi_ingest tests.test_reference_zlp tests.test_spectrum_preview tests.test_import_data tests.test_import_queue tests.test_spatial_blocks -v
+.venv/bin/python -m unittest tests.test_figure_data_export tests.test_haadf_align tests.test_zlp_align tests.test_result_previews tests.test_workflow_blocks tests.test_http_workflow tests.test_state_efficiency tests.test_block_categories tests.test_toolbox_zlp tests.test_multi_ingest tests.test_reference_zlp tests.test_spectrum_preview tests.test_import_data tests.test_import_queue tests.test_spatial_blocks tests.test_frame_stack -v
 ```
 
 若 Playwright 不在项目的模块搜索路径中，可用 `PLAYWRIGHT_MODULE=/绝对路径/到/playwright` 指定已有安装目录。测试启动临时的本机静态服务并模拟 API，不写配方、不访问实验数组；覆盖常驻图侧参数、双击积木说明、交互图放大/拖动、顶部状态进度、目录多编号缓存/刷新与单项补充、Esc、并排图、轴多选、连线插入、多余区域删除、多头连接、Play 下载、桌面/窄屏尺寸、滑块焦点、独立滚动与导出状态。`tests/test_zlp_align.py` 使用合成谱检查 EELS/逐 q 点归零、标尺隔离、NaN 边界、失败寻峰提示和结果预览；`tests/test_result_previews.py` 检查净谱预览不混入原始谱、不丢弃负残差。`tests/test_haadf_align.py` 检查命名 / 旧轴值一致、x→y→x 输出与坐标、3D/4D 同步变换。`tests/test_workflow_blocks.py` 检查区域隔离、轴聚合、依赖重算、配方兼容与多篮实际文件；`tests/test_http_workflow.py` 使用临时合成数据、本机随机端口和标准库 HTTP 客户端验证真实 API 与 PPT/PNG，不依赖 TestClient，也不写项目配方。原管线检查仍在 `tests/test_workbench.py`；其 TestClient 用例在当前环境缺 `httpx2`，不能据此声称全套测试已通过。

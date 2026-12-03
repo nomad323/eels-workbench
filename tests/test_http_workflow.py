@@ -67,6 +67,53 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_global_export_settings_independent_checks_and_single_images_over_http(self):
+        recipe = self.engine.export_recipe_dict()
+        try:
+            self.request("/api/recipes/load", {"recipe": {"nodes": [
+                {"node_id": "controls", "block_id": "ingest_synchronized", "parent_id": None}]}})
+            figure = self.engine.cached_results["controls"].figures[0]
+            slot = figure.slot_id
+            before = self.engine.export_recipe_dict()
+            for fmt, expected, content_type in (("png", figure.png_bytes, "image/png"),
+                                                ("svg", figure.svg_bytes, "image/svg+xml")):
+                with urlopen(self.origin + f"/api/nodes/controls/figures/{slot}/export?format={fmt}", timeout=60) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertIn(content_type, response.headers["Content-Type"])
+                    self.assertIn(f"EELS_Figure.{fmt}", response.headers["Content-Disposition"])
+                    self.assertEqual(response.read(), expected)
+            self.assertEqual(self.engine.export_recipe_dict(), before)
+            for target in ("image", "data"):
+                result = self.request("/api/nodes/controls/check-figure", {"slot_id": slot, "checked": True, "target": target})
+            ui = next(n for n in result["state"]["nodes"] if n["node_id"] == "controls")["figures"][0]
+            self.assertTrue(ui["image_checked"] and ui["data_checked"])
+            self.assertFalse(ui["checked"])
+            endpoint = self.request("/api/endpoints", {})["added_node_id"]
+            with zipfile.ZipFile(io.BytesIO(self.request("/api/play", {}, binary=True))) as archive:
+                self.assertTrue(any(f.endswith(".png") for f in archive.namelist()))
+                self.assertTrue(any(f.endswith(".npy") for f in archive.namelist()))
+                self.assertFalse(any(f.endswith(".pptx") for f in archive.namelist()))
+            packet = self.engine.cached_packets["controls"]
+            changed = self.request("/api/export/settings", {"image_format": "svg", "data_format": "mat"}, "PATCH")
+            self.assertEqual(changed["state"]["export_settings"], {"image_format": "svg", "data_format": "mat"})
+            self.assertIs(self.engine.cached_packets["controls"], packet)
+            with zipfile.ZipFile(io.BytesIO(self.request("/api/play", {}, binary=True))) as archive:
+                self.assertTrue(any(f.endswith(".svg") for f in archive.namelist()))
+                self.assertTrue(any(f.endswith(".mat") for f in archive.namelist()))
+                self.assertFalse(any(f.endswith((".png", ".npy", ".pptx")) for f in archive.namelist()))
+            saved = self.engine.export_recipe_dict()
+            for path, body in (("/api/export/settings", {"image_format": "invalid"}),
+                               ("/api/nodes/controls/check-figure", {"slot_id": slot, "checked": True, "target": "invalid"})):
+                with self.assertRaises(HTTPError) as error:
+                    self.request(path, body, "PATCH" if path.endswith("settings") else "POST")
+                self.assertEqual(error.exception.code, 400); error.exception.close()
+            self.assertEqual(self.engine.export_recipe_dict(), saved)
+            self.request("/api/recipes/load", {"recipe": saved})
+            self.assertEqual(self.engine.export_recipe_dict(), saved)
+            self.assertEqual(self.engine.nodes[endpoint].params["selection_mode"], "per_figure")
+        finally:
+            self.engine.load_recipe_dict(recipe)
+
     def test_single_figure_numeric_downloads_and_failures_are_atomic_over_http(self):
         from scipy.io import loadmat
 

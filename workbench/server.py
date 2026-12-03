@@ -31,7 +31,7 @@ from .kernels.npy_io import scan_synchronized_directory
 from .import_data import available_files, item_from_selection, resolve_import
 from .import_queue import DirectoryImportQueue, upload_relative_path
 from .workflow_export import build_workflow_exports
-from .figure_data_export import build_figure_data_export
+from .figure_data_export import build_figure_data_export, figure_image_export
 from .pi_bridge import (
     compose_workflow_for_goal,
     detect_pi_environment,
@@ -139,6 +139,7 @@ class ToggleCheckReq(BaseModel):
     slot_id: str
     checked: bool
     slide_page: int = 1
+    target: str | None = None
 
 
 class SaveRecipeReq(BaseModel):
@@ -464,7 +465,7 @@ def api_spectrum_preview(node_id: str, indices: dict[str, Any]) -> dict[str, Any
 @app.post("/api/nodes/{node_id}/check-figure")
 def api_check_figure(node_id: str, req: ToggleCheckReq) -> dict[str, Any]:
     try:
-        engine.toggle_figure_check(node_id, req.slot_id, req.checked, req.slide_page)
+        engine.toggle_figure_check(node_id, req.slot_id, req.checked, req.slide_page, req.target)
         return {"state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -590,10 +591,23 @@ class _SessionDownload(FileResponse):
             Path(self.path).unlink(missing_ok=True)  # also on interrupted sends
 
 
+@app.patch("/api/export/settings")
+def api_export_settings(settings: dict[str, str]) -> dict[str, Any]:
+    try:
+        engine.update_export_settings(settings)
+        return {"state": engine.serialize_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
 def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat") -> Response:
     path = None
     try:
+        if format in ("png", "svg"):
+            payload = figure_image_export(engine, node_id, slot_id, format)
+            return Response(payload, media_type="image/png" if format == "png" else "image/svg+xml",
+                            headers={"Content-Disposition": f'attachment; filename="EELS_Figure.{format}"'})
         with tempfile.NamedTemporaryFile(dir=session_directory(), prefix=".figure-", suffix=".tmp", delete=False) as fp:
             path = Path(fp.name)
             build_figure_data_export(engine, node_id, slot_id, format, destination=fp)

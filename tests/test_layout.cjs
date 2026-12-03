@@ -38,7 +38,7 @@ after(async () => {
 function figure(slot, revision = 0) {
   const title = `${slot} · revision ${revision}`;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#eef4ff"/><text x="40" y="250">${title}</text></svg>`;
-  return { slot_id: slot, title, data_url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`, checked: false, slide_page: 1 };
+  return { slot_id: slot, title, data_url: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`, checked: false, image_checked: false, data_checked: false, slide_page: 1 };
 }
 
 function fixture(suffix = '') {
@@ -65,7 +65,7 @@ function fixture(suffix = '') {
   align.figures = [figure('comparison'), figure('row', 12)];
   align.metrics = { '更新版本': 0 };
   nodes[0].figures[0].checked = true;
-  return { nodes, export_cart: [] };
+  return { nodes, export_cart: [], export_settings: {image_format:'png',data_format:'npy'} };
 }
 
 async function openFixture(t, viewport = { width: 1366, height: 768 }, configure = () => {}, initialNode = 'align') {
@@ -78,7 +78,7 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
   page.on('pageerror', err => errors.push(err.message));
   t.after(() => assert.deepEqual(errors, []));
   const syncCart = () => {
-    state.export_cart = state.nodes.flatMap(n => n.figures.filter(f => f.checked).map(f => ({ ...f, node_id: n.node_id })));
+    state.export_cart = state.nodes.flatMap(n => n.figures.filter(f => f.checked || f.image_checked || f.data_checked).map(f => ({ ...f, node_id: n.node_id })));
   };
   await page.route('**/api/**', async route => {
     const req = route.request(), url = new URL(req.url()).pathname;
@@ -148,9 +148,12 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       if (Object.hasOwn(body.params, 'show_diff')) node.figures = body.params.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
       syncCart();
       result = { state };
+    } else if (url === '/api/export/settings') {
+      Object.assign(state.export_settings, body); result = {state};
     } else if (url.endsWith('/check-figure')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
-      Object.assign(node.figures.find(f => f.slot_id === body.slot_id), { checked: body.checked, slide_page: body.slide_page });
+      const field = !body.target || body.target === 'ppt' ? 'checked' : body.target + '_checked';
+      Object.assign(node.figures.find(f => f.slot_id === body.slot_id), { [field]: body.checked, slide_page: body.slide_page });
       syncCart();
       result = { state };
     } else if (req.method() === 'DELETE') {
@@ -306,18 +309,20 @@ test('long parameter lists scroll independently of the preview', async t => {
   await assertFits(page);
 });
 
-test('figure export checks and page numbers live in the inspector and survive navigation', async t => {
+test('each figure owns image data and PPT checks and page numbers outside the inspector', async t => {
   const { page } = await openFixture(t);
-  await page.locator('.figure-options > summary').click();
+  assert.equal(await page.locator('.params-panel .fig-toolbar, .figure-options').count(), 0);
+  assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
   const row = page.locator('.fig-toolbar[data-slot-id="row"]');
   await row.locator('input[type="number"]').fill('3');
   await row.locator('input[type="number"]').press('Tab');
   await page.waitForFunction(() => APP_STATE.export_cart.length === 2);
   await page.locator('.workflow-node[data-node-id="root"]').click();
   await page.locator('.workflow-node[data-node-id="align"]').click();
-  assert.equal(await row.locator('input[type="checkbox"]').isChecked(), true);
+  assert.equal(await row.locator('input[data-target="ppt"]').isChecked(), true);
   assert.equal(await row.locator('input[type="number"]').inputValue(), '3');
-  assert.equal(await page.locator('.block-card input, .block-card select, .block-card h3').count(), 0);
+  assert.equal(await row.locator('input[type="checkbox"]').count(), 3);
+  assert.equal(await page.locator('.params-panel .figure-page, .params-panel .figure-data-download').count(), 0);
 });
 
 test('deleting nodes selects the surviving parent; a replaced workflow chooses a valid node', async t => {
@@ -608,7 +613,8 @@ test('light preview position recovers figures from an initially unsupported loca
     await page.waitForFunction(v => document.querySelectorAll('.fig-item').length === (v === '0' ? 0 : 2), value);
     assert.equal(await page.evaluate(el => el.isConnected, original), true);
   }
-  assert.equal(await page.locator('.figure-options > summary').count(), 1);
+  assert.equal(await page.locator('.figure-options').count(), 0);
+  assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
 });
 
 test('legacy JSON window arrays from a recipe display as editable numeric ranges without brackets', async t => {
@@ -728,6 +734,44 @@ test('multihead compare shows input ports and real cross-branch connectors; titl
   assert.ok(Math.abs(centers[0] - centers[1]) < 2);
 });
 
+test('image data and PPT automation checks are independent and survive node navigation', async t => {
+  const {page,requests} = await openFixture(t);
+  const row = page.locator('.fig-item[data-slot-id="row"]');
+  const image = row.locator('input[data-target="image"]');
+  const data = row.locator('input[data-target="data"]');
+  const ppt = row.locator('input[data-target="ppt"]');
+  let downloads = 0; page.on('download', () => downloads++);
+  await image.check();
+  await page.waitForFunction(() => APP_STATE.nodes[1].figures[1].image_checked);
+  assert.equal(await data.isChecked(), false); assert.equal(await ppt.isChecked(), false);
+  await data.check();
+  await page.waitForFunction(() => APP_STATE.nodes[1].figures[1].data_checked);
+  await image.uncheck();
+  await page.waitForFunction(() => !APP_STATE.nodes[1].figures[1].image_checked);
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  assert.equal(await data.isChecked(), true); assert.equal(await image.isChecked(), false);
+  assert.equal(await ppt.isChecked(), false);
+  assert.equal(downloads, 0);
+  assert.equal(requests.some(([method,url]) => url === '/api/play' || url.includes('/figures/')), false);
+  assert.equal(await page.locator('.params-panel input[data-target], .params-panel .figure-page').count(), 0);
+});
+
+test('failed automation checks and global settings restore the last acknowledged controls', async t => {
+  const {page} = await openFixture(t);
+  await page.route('**/api/nodes/align/check-figure', route => route.fulfill({status:400,json:{detail:'synthetic check failure'}}));
+  const check = page.locator('.fig-item[data-slot-id="row"] input[data-target="data"]');
+  await check.check();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic check failure'));
+  assert.equal(await check.isChecked(), false);
+  await page.locator('#export-options > summary').click();
+  await page.route('**/api/export/settings', route => route.fulfill({status:400,json:{detail:'synthetic settings failure'}}));
+  await page.getByLabel('全局数据导出格式').selectOption('mat');
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic settings failure'));
+  assert.equal(await page.getByLabel('全局数据导出格式').inputValue(), 'npy');
+  assert.equal(await page.getByLabel('全局数据导出格式').isEnabled(), true);
+});
+
 test('each figure downloads MAT TXT NPY plus JSON without a terminal or PPT selection', async t => {
   const {page, requests} = await openFixture(t, {width:900,height:700});
   const downloads = [];
@@ -735,13 +779,27 @@ test('each figure downloads MAT TXT NPY plus JSON without a terminal or PPT sele
     downloads.push(new URL(route.request().url()));
     await route.fulfill({contentType:'application/zip',body:'Synthetic UI download; actual numerical roundtrips are Python tests'});
   });
-  await page.locator('.figure-options > summary').click();
-  assert.equal(await page.locator('.figure-data-download').count(), 6);
-  for (const format of ['mat','txt','npy']) {
+  assert.equal(await page.locator('.figure-data-download').count(), 2);
+  assert.equal(await page.locator('.figure-image-download').count(), 2);
+  assert.deepEqual(await page.locator('.figure-data-download').allTextContents(), ['导出数据','导出数据']);
+  await page.locator('#export-options > summary').click();
+  assert.equal(await page.getByLabel('全局图片导出格式').inputValue(), 'png');
+  assert.equal(await page.getByLabel('全局数据导出格式').inputValue(), 'npy');
+  for (const format of ['npy','mat','txt']) {
+    await page.getByLabel('全局数据导出格式').selectOption(format);
+    await page.waitForFunction(value => APP_STATE.export_settings.data_format === value, format);
     const download = page.waitForEvent('download');
-    await page.locator(`.fig-toolbar[data-slot-id="row"] [data-format="${format}"]`).click();
+    await page.locator('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
     assert.equal((await download).suggestedFilename(), `EELS_Figure_${format}.zip`);
     assert.equal(downloads.at(-1).pathname, '/api/nodes/align/figures/row/export');
+    assert.equal(downloads.at(-1).searchParams.get('format'), format);
+  }
+  for (const format of ['png','svg']) {
+    await page.getByLabel('全局图片导出格式').selectOption(format);
+    await page.waitForFunction(value => APP_STATE.export_settings.image_format === value, format);
+    const download = page.waitForEvent('download');
+    await page.locator('.fig-toolbar[data-slot-id="row"] .figure-image-download').click();
+    assert.equal((await download).suggestedFilename(), `EELS_Figure.${format}`);
     assert.equal(downloads.at(-1).searchParams.get('format'), format);
   }
   assert.equal(requests.some(([method,url]) => url.endsWith('/check-figure') || url === '/api/play' || url === '/api/endpoints'), false);
@@ -762,13 +820,12 @@ test('figure data export flushes pending light and fit updates before requesting
     committed = await page.evaluate(() => structuredClone(APP_STATE.nodes[1].params_values));
     await route.fulfill({contentType:'application/zip',body:'Synthetic download'});
   });
-  await page.locator('.figure-options > summary').click();
   await dragFitWindow(page);
   const download = page.waitForEvent('download');
   await page.evaluate(() => {
     const slider = document.querySelector('#param-align-inspect_row');
     slider.value = '20'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    document.querySelector('.fig-toolbar[data-slot-id="row"] [data-format="npy"]').click();
+    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
   });
   await download;
   assert.equal(committed.inspect_row, 20);
@@ -786,8 +843,7 @@ test('figure download errors restore buttons and a failed pending update prevent
     exports++;
     await route.fulfill({status:400,json:{detail:'synthetic export disk failure'}});
   });
-  await page.locator('.figure-options > summary').click();
-  const button = page.locator('.fig-toolbar[data-slot-id="row"] [data-format="npy"]');
+  const button = page.locator('.fig-toolbar[data-slot-id="row"] .figure-data-download');
   await button.click();
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic export disk failure'));
   assert.equal(await button.isEnabled(), true);
@@ -796,7 +852,7 @@ test('figure download errors restore buttons and a failed pending update prevent
   await page.evaluate(() => {
     const slider = document.querySelector('#param-align-inspect_row');
     slider.value = '21'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    document.querySelector('.fig-toolbar[data-slot-id="row"] [data-format="npy"]').click();
+    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
   });
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('参数未成功应用'));
   assert.equal(exports, 1);
@@ -1120,6 +1176,62 @@ test('HAADF marker selects a local spectrum while point requests never mutate sc
   assert.equal(await page.locator('.haadf-point-view').isVisible(),true);
   await page.screenshot({path:'/tmp/eels-linked-haadf-spectrum.png'});
 });
+
+for (const scale of ['linear', 'asinh', 'log']) {
+  test(`fit overlay keeps the zero-loss spectrum scale and clips out-of-range curves (${scale})`, async t => {
+    // Exercise the viewer alone; unrelated workbench controls must not gate this regression.
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const page = await context.newPage(), errors = [], requests = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => { if (request.url().includes('/api/')) requests.push(request.method()); });
+    t.after(() => assert.deepEqual(errors, []));
+    await page.route('**/spectrum-fixture', route => route.fulfill({contentType:'text/html',
+      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/spectrum-view.js"></script>'}));
+    const x = Array.from({length:9}, (_, i) => i - 4);
+    const raw = [null, 0, -10, 20, 1000, 20, -10, 0, null];
+    let fit = raw.map(v => v === null ? null : v * .8);
+    await page.route('**/api/nodes/fit/spectrum', route => route.fulfill({json:{
+      x, energy_unit:'meV', indices:{}, axes:[], note:'Synthetic clipping regression',
+      display:{scale}, curves:{'原始谱':raw, '拟合谱':fit,
+        '残差':raw.map((v, i) => v === null ? null : v - fit[i])},
+    }}));
+    await page.goto(origin + '/spectrum-fixture');
+    await page.evaluate(() => document.body.appendChild(SpectrumView.create({node_id:'fit'}, () => {
+      throw new Error('Display-only previews must not commit parameters');
+    })));
+    await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Synthetic clipping'));
+    const original = page.locator('[data-curve="原始谱"]');
+    const originalPath = await original.getAttribute('d');
+    const rawTicks = () => page.locator('.plot-y-tick').evaluateAll(nodes =>
+      nodes.filter(n => Number(n.getAttribute('y')) < 200).map(n => n.textContent));
+    const originalTicks = await rawTicks();
+    const oldFit = await page.locator('[data-curve="拟合谱"]').getAttribute('d');
+
+    fit = raw.map((v, i) => v === null ? null : (i % 2 ? 1 : -1) * 1e9);
+    await page.evaluate(() => document.querySelector('.spectrum-view').previewWindows([[-3,-2],[2,3]]));
+    await page.waitForFunction(previous => document.querySelector('[data-curve="拟合谱"]').getAttribute('d') !== previous, oldFit);
+    assert.equal(await original.getAttribute('d'), originalPath, 'The model must not rescale the measured ZLP');
+    assert.deepEqual(await rawTicks(), originalTicks);
+
+    for (const [name, top, height] of [['原始谱',33,147], ['拟合谱',33,147], ['残差',215,75]]) {
+      const clip = await page.locator(`[data-curve="${name}"]`).evaluate(path => {
+        const match = /^url\(#(.+)\)$/.exec(path.getAttribute('clip-path') || '');
+        const rect = match && document.getElementById(match[1])?.querySelector('rect');
+        return rect ? ['x','y','width','height'].map(key => Number(rect.getAttribute(key))) : null;
+      });
+      assert.deepEqual(clip, [48,top,570,height], `${name} must stay inside its own axes`);
+    }
+    const modelTop = await page.locator('[data-curve="拟合谱"]').evaluate(path => path.getBBox().y);
+    assert.ok(modelTop < 33, 'Out-of-range model coordinates remain intact, only rendering is clipped');
+    assert.ok(await page.locator('[data-curve="残差"]').getAttribute('d'), 'Signed residuals remain visible separately');
+    assert.equal(requests.filter(method => method === 'PATCH').length, 0);
+
+    await page.evaluate(() => document.querySelector('.spectrum-view').clearPreviewWindows());
+    await page.waitForFunction(() => !document.querySelector('.plot-title').textContent.includes('预拟合'));
+    assert.equal(await original.getAttribute('d'), originalPath, 'Formal refresh must use the same ZLP-based scale');
+  });
+}
 
 test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexed curves', async t => {
   const {page, requests} = await openFixture(t, undefined, state => {

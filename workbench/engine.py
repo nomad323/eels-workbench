@@ -31,11 +31,13 @@ class GraphNode:
     block_id: str
     parent_id: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
-    checked_figures: dict[str, int] = field(default_factory=dict)
+    checked_figures: dict[str, int] = field(default_factory=dict)  # PPT pages (legacy field)
+    checked_exports: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self):
         return {"node_id": self.node_id, "block_id": self.block_id, "parent_id": self.parent_id,
-                "params": to_jsonable(self.params), "checked_figures": dict(self.checked_figures)}
+                "params": to_jsonable(self.params), "checked_figures": dict(self.checked_figures),
+                "checked_exports": deepcopy(self.checked_exports)}
 
 
 class WorkbenchEngine:
@@ -52,6 +54,7 @@ class WorkbenchEngine:
         self._haadf_preview_cache = []
         self.active_dataset: PairedAcquisitionItem | None = None
         self.datasets: dict[str, PairedAcquisitionItem] = {}  # trusted service-side acquisition catalog
+        self.export_settings = {"image_format": "png", "data_format": "npy"}
         self._lock = RLock()
 
     @contextmanager
@@ -59,12 +62,12 @@ class WorkbenchEngine:
         with self._lock:
             # Cache arrays are immutable-by-convention; do not copy experimental cubes.
             snapshot = (deepcopy(self.nodes), list(self.node_order), dict(self.cached_packets),
-                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets))
+                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings))
             try:
                 yield
             except Exception:
                 (self.nodes, self.node_order, self.cached_packets, self.cached_results,
-                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets) = snapshot
+                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings) = snapshot
                 raise
 
     def snapshot(self):
@@ -79,6 +82,7 @@ class WorkbenchEngine:
             frozen._claim_checks = dict(self._claim_checks)
             frozen._haadf_preview_cache = []
             frozen.datasets = dict(self.datasets)
+            frozen.export_settings = dict(self.export_settings)
             frozen._lock = RLock()
             return frozen
 
@@ -221,6 +225,8 @@ class WorkbenchEngine:
         if BLOCK_REGISTRY[block_id].is_root and parent_id is not None:
             raise ValueError("导入积木只能作为独立起点，不能接在处理中间")
         params = BLOCK_REGISTRY[block_id].default_params()
+        if block_id == "export_sink" and override_params and "formats" in override_params and "selection_mode" not in override_params:
+            params["selection_mode"] = "legacy"  # explicit old delivery configurations remain readable
         if override_params:
             params.update(deepcopy(override_params))
             if block_id in ("powerlaw_background", "pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum") and "window_mode" not in override_params:
@@ -439,13 +445,39 @@ class WorkbenchEngine:
         base["preview_only"] = True
         return base
 
-    def toggle_figure_check(self, node_id, slot_id, checked, slide_page=1):
+    def update_export_settings(self, settings):
+        with self._lock:
+            allowed = {"image_format": {"png", "svg"}, "data_format": DATA_FORMATS}
+            if set(settings) - set(allowed) or any(value not in allowed[key] for key, value in settings.items()):
+                raise ValueError("不支持的全局导出格式")
+            self.export_settings.update(settings)
+            for node in self.nodes.values():
+                if node.block_id == "export_sink":
+                    node.params["selection_mode"] = "per_figure"
+
+    def toggle_figure_check(self, node_id, slot_id, checked, slide_page=1, target=None):
         with self._lock:
             node = self.nodes[node_id]
-            if checked:
-                node.checked_figures[slot_id] = max(1, int(slide_page))
+            if target not in (None, "ppt", "image", "data"):
+                raise ValueError("导出类型必须为 ppt / image / data")
+            if target in (None, "ppt"):
+                if checked:
+                    node.checked_figures[slot_id] = max(1, int(slide_page))
+                else:
+                    node.checked_figures.pop(slot_id, None)
             else:
-                node.checked_figures.pop(slot_id, None)
+                kinds = set(node.checked_exports.get(slot_id, []))
+                kinds.add(target) if checked else kinds.discard(target)
+                if kinds:
+                    node.checked_exports[slot_id] = sorted(kinds)
+                else:
+                    node.checked_exports.pop(slot_id, None)
+            # Explicit use of the new controls opts terminals into the global,
+            # independent image/data/PPT contract; old API clients stay legacy.
+            if target is not None:
+                for terminal in self.nodes.values():
+                    if terminal.block_id == "export_sink":
+                        terminal.params["selection_mode"] = "per_figure"
 
     def _topological_order(self):
         visited, visiting, ordered = set(), set(), []
@@ -567,9 +599,11 @@ class WorkbenchEngine:
                 for fig in result.figures:
                     obj = {"slot_id": fig.slot_id, "title": fig.title, "data_url": fig.png_data_url,
                            "checked": fig.slot_id in node.checked_figures, "slide_page": node.checked_figures.get(fig.slot_id, 1),
-                           "data_export_available": bool(fig.data_arrays)}
+                           "data_export_available": bool(fig.data_arrays),
+                           "image_checked": "image" in node.checked_exports.get(fig.slot_id, []),
+                           "data_checked": "data" in node.checked_exports.get(fig.slot_id, [])}
                     figures.append(obj)
-                    if obj["checked"]:
+                    if obj["checked"] or obj["image_checked"] or obj["data_checked"]:
                         export_items.append({**obj, "node_id": nid, "node_title": self._title(node)})
             parent = self.cached_packets.get(node.parent_id)
             values = dict(node.params)
@@ -585,6 +619,8 @@ class WorkbenchEngine:
                     if source_format and (result.packet.meta.get(source_format) != "dm4" or
                                           spec["name"] == "haadf_dm4_dataset" and result.packet.modality == "HAADF"):
                         spec["kind"] = "hidden"
+                if node.block_id == "frame_stack" and spec["name"] == "reference_frame" and parent is not None and "t" in parent.axes:
+                    spec["max_val"] = parent.data.shape[parent.axes.index("t")] - 1
                 if node.block_id in ("spatial_crop", "spatial_pooling") and parent is not None:
                     axis, _, control = spec["name"].partition("_")
                     if axis in ("x", "y", "z"):
@@ -646,7 +682,8 @@ class WorkbenchEngine:
                 "claim_check": self._claim_check(nid, result.packet) if result else {},
             })
         return {"active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
-                "nodes": nodes_ui, "export_cart": sorted(export_items, key=lambda x: (x["slide_page"], x["node_id"]))}
+                "nodes": nodes_ui, "export_settings": dict(self.export_settings),
+                "export_cart": sorted(export_items, key=lambda x: (x["slide_page"], x["node_id"]))}
 
     def claim_check(self, nid):
         with self._lock:
@@ -666,7 +703,7 @@ class WorkbenchEngine:
     def export_recipe_dict(self, name="未命名自动线", description=""):
         with self._lock:
             return {"schema": "eels-scratch-workflow-v1", "name": name, "description": description,
-                    "nodes": [self.nodes[nid].to_dict() for nid in self._topological_order()]}
+                    "export_settings": dict(self.export_settings), "nodes": [self.nodes[nid].to_dict() for nid in self._topological_order()]}
 
     def save_recipe(self, name, description=""):
         slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name).strip("_") or "recipe"
@@ -691,9 +728,15 @@ class WorkbenchEngine:
             if not raw_nodes:
                 raise ValueError("自动线配置中没有节点")
             self._clear()
+            self.export_settings = {"image_format": "png", "data_format": "npy"}
+            self.update_export_settings(recipe.get("export_settings", {}))
             for raw in raw_nodes:
                 node = self._create_node(raw["block_id"], raw.get("parent_id"), raw.get("params", {}), raw["node_id"])
                 node.checked_figures = {str(k): int(v) for k, v in raw.get("checked_figures", {}).items()}
+                for slot, kinds in raw.get("checked_exports", {}).items():
+                    if not isinstance(kinds, list) or set(kinds) - {"image", "data"}:
+                        raise ValueError("无效的图件导出勾选")
+                    node.checked_exports[str(slot)] = sorted(set(kinds))
             # Keep old HAADF selections, but replace the removed triptych with its two outputs.
             for node in self.nodes.values():
                 if node.block_id == "haadf_row_align" and "haadf_align_comparison" in node.checked_figures:

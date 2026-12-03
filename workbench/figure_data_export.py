@@ -114,6 +114,22 @@ def write_figure_data(archive, stem, figure, formats, context):
     archive.writestr(f"{stem}.json", json.dumps(to_jsonable(metadata), ensure_ascii=False, indent=2, allow_nan=False))
 
 
+def figure_image_export(engine, node_id, slot_id, image_format):
+    if image_format not in {"png", "svg"}:
+        raise ValueError("图片导出仅支持 png / svg")
+    frozen = engine.snapshot()
+    if node_id not in frozen.nodes:
+        raise KeyError(node_id)
+    result = frozen.cached_results.get(node_id)
+    figure = next((f for f in result.figures if f.slot_id == slot_id), None) if result else None
+    if figure is None:
+        raise KeyError(slot_id)
+    payload = figure.png_bytes if image_format == "png" else figure.svg_bytes
+    if not payload:
+        raise ValueError("图件未提供此图片格式")
+    return payload
+
+
 def build_figure_data_export(engine, node_id, slot_id, data_format, *, destination=None):
     """Export one cached, committed figure; no endpoint or PPT checkbox required."""
     if data_format not in DATA_FORMATS:

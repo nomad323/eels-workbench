@@ -113,8 +113,13 @@ def register_2d(
     mv: np.ndarray | None = None,
     ry: int = 8,
     rx: int = 15,
+    *,
+    highpass_radius: int = 2,
+    overlap_fraction: float = 0.5,
+    refinement_radius: float = 0.6,
+    refinement_step: float = 0.1,
 ) -> dict:
-    """2D NCC translation search with subpixel refinement; safe for small windows and flat regions."""
+    """2D NCC translation search; refinement stays inside the requested bounds."""
     ref = np.asarray(ref, dtype=np.float64)
     moving = np.asarray(moving, dtype=np.float64)
     if rv is None:
@@ -123,9 +128,11 @@ def register_2d(
         mv = np.isfinite(moving)
     ry = max(0, int(ry))
     rx = max(0, int(rx))
-    r, m = highpass(ref, rv), highpass(moving, mv)
+    if not 0 < overlap_fraction <= 1 or refinement_radius < 0 or refinement_step <= 0:
+        raise ValueError("Invalid NCC overlap/refinement settings")
+    r, m = highpass(ref, rv, radius=highpass_radius), highpass(moving, mv, radius=highpass_radius)
 
-    minimum_overlap = 0.5 * min(rv.sum(), mv.sum())
+    minimum_overlap = overlap_fraction * min(rv.sum(), mv.sum())
 
     def score(dy: float, dx: float) -> float:
         b, ok = sample_spatial(m, dy, dx, mv)
@@ -153,10 +160,14 @@ def register_2d(
     ]
     separated = max(sep_candidates) if sep_candidates else best[0]
 
+    def candidates(center, limit):
+        offsets = np.arange(-refinement_radius, refinement_radius + refinement_step / 2, refinement_step)
+        return np.unique(np.clip(np.r_[center, center + offsets], -limit, limit).round(10))
+
     fine = [
         (score(float(y), float(x)), float(y), float(x))
-        for y in np.arange(best[1] - 0.6, best[1] + 0.61, 0.1)
-        for x in np.arange(best[2] - 0.6, best[2] + 0.61, 0.1)
+        for y in candidates(best[1], ry)
+        for x in candidates(best[2], rx)
     ]
     s, y, x = max(fine, key=lambda item: item[0])
     shifted, ok = sample_spatial(moving, y, x, mv)
