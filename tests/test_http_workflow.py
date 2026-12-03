@@ -721,6 +721,24 @@ class WorkflowHTTPTests(unittest.TestCase):
         finally:
             self.engine.load_recipe_dict(recipe)
 
+    def test_compose_failure_is_a_client_error_and_keeps_the_current_workflow(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            isolated = WorkbenchEngine(temporary)
+            item = scan_synchronized_directory(self.data_dir)[0]
+            isolated.register_datasets([item])
+            isolated.set_dataset(item)
+            before = sorted(isolated.nodes)
+            with patch.multiple(self.module, engine=isolated):
+                # The synthetic core-loss demo has no zero-loss peak, so the phonon chain cannot run.
+                with self.assertRaises(HTTPError) as error:
+                    self.request("/api/agent/compose-workflow", {"goal": "声子"})
+                self.assertEqual(error.exception.code, 400)
+                self.assertIn("零损失峰", json.loads(error.exception.read())["detail"])
+                error.exception.close()
+                self.assertEqual(sorted(isolated.nodes), before)
+                composed = self.request("/api/agent/compose-workflow", {"goal": "exppoly2"})
+                self.assertEqual([n["block_id"] for n in composed["state"]["nodes"]], ["ingest_synchronized", "zlp_exppoly2"])
+
     def test_real_add_axis_multiselect_multihead_play_ppt_and_images(self):
         boot = self.request("/api/bootstrap")
         self.assertEqual(boot["categories"]["zlp"]["label"], "背底扣除")
