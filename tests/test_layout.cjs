@@ -1268,6 +1268,39 @@ test('q-E-only import displays its map without HAADF or redundant index controls
   assert.equal(await page.locator('.plot-y-tick').count(), 1);
 });
 
+test('fit-window boundaries stay thin when zoomed and focused while drag targets remain wide', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('.fit-window-boundary').first().waitFor({state:'attached'});
+  const svg = page.locator('.local-spectrum-plot');
+  const handle = page.locator('.fit-window-handle').first();
+  for (const zoomed of [false, true]) {
+    if (zoomed) { await svg.focus(); await page.keyboard.press('Enter'); }
+    const boundaries = await page.locator('.fit-window-boundary').evaluateAll(lines => lines.map(line => {
+      const hit = line.previousElementSibling, style = getComputedStyle(line);
+      return {width:style.strokeWidth, effect:style.vectorEffect, events:style.pointerEvents,
+        x:Number(line.getAttribute('x1')), endX:Number(line.getAttribute('x2')),
+        hitX:Number(hit.getAttribute('x')), hitWidth:Number(hit.getAttribute('width')),
+        hitFill:getComputedStyle(hit).fill};
+    }));
+    assert.equal(boundaries.length, 4);
+    for (const boundary of boundaries) {
+      assert.equal(boundary.width, '1px');
+      assert.equal(boundary.effect, 'non-scaling-stroke');
+      assert.equal(boundary.events, 'none');
+      assert.equal(boundary.endX, boundary.x);
+      assert.equal(boundary.hitFill, 'rgba(0, 0, 0, 0)');
+      assert.equal(boundary.hitWidth, 8);
+      assert.equal(boundary.x, boundary.hitX + boundary.hitWidth / 2);
+    }
+    await handle.focus();
+    assert.deepEqual(await handle.evaluate(hit => [getComputedStyle(hit).stroke,
+      getComputedStyle(hit.nextElementSibling).stroke, getComputedStyle(hit.nextElementSibling).strokeWidth]),
+      ['none', 'rgb(15, 23, 42)', '1px']);
+  }
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), [[-60,-20],[20,60]]);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
 test('absolute windows translate, resize, and keep numeric focus through Enter and repeated arrow updates', async t => {
   const {page} = await openFixture(t, undefined, linkedSpectrum);
   await page.locator('.haadf-marker').waitFor();
@@ -1286,7 +1319,8 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   let values=await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0]);
   assert.ok(Math.abs(values[1]+10)<.1);
   assert.ok(Math.abs(Number(await input.inputValue())+52)<.1);
-  const start=await svgPoint(svg,at(values[1]),120),end=await svgPoint(svg,at(0),120);
+  // Resize from the invisible hit area, not directly on the one-pixel boundary.
+  const start=await svgPoint(svg,at(values[1])+3,120),end=await svgPoint(svg,at(0)+3,120);
   await page.mouse.move(start.x,start.y);await page.mouse.down();await page.mouse.move(end.x,end.y,{steps:6});await page.mouse.up();
   await page.waitForFunction(()=>Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][1])<.1);
   assert.equal(await page.locator('[data-curve]').count(),3);

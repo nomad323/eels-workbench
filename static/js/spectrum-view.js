@@ -245,10 +245,16 @@
       for (const [i, pair] of windows.entries()) {
         const a=Math.max(lo,pair[0]),b=Math.min(hi,pair[1]);if(a>=b)continue;
         spectrum.appendChild(sv('rect',{x:px(a),y:33,width:px(b)-px(a),height:257,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
-        for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi)spectrum.appendChild(sv('rect',{
-          x:px(pair[side])-4,y:33,width:8,height:257,class:'fit-window-handle','data-window':i,'data-side':side,
-          fill:'#2563eb70',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
-          'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+        for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi){
+          const boundaryX=px(pair[side]);
+          // Keep a generous invisible drag target around the thin, exact boundary.
+          spectrum.appendChild(sv('rect',{
+            x:boundaryX-4,y:33,width:8,height:257,class:'fit-window-handle','data-window':i,'data-side':side,
+            fill:'transparent',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
+            'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+          spectrum.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:33,y2:290,class:'fit-window-boundary',
+            stroke:'#2563eb','stroke-width':1,'vector-effect':'non-scaling-stroke','pointer-events':'none'}));
+        }
         text(px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
       }
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){

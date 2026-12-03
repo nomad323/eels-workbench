@@ -602,7 +602,8 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .local-spectrum-plot text { font-size: 12px; }
 .fit-window-band { cursor: grab; }
 .fit-window-handle { cursor: ew-resize; }
-.fit-window-handle:focus { stroke: #0f172a; stroke-width: 2; }
+.fit-window-handle:focus { outline: none; }
+.fit-window-handle:focus + .fit-window-boundary { stroke: #0f172a; }
 .fit-window-label { pointer-events: none; }
 .export-selection-summary { padding: 6px; margin: 0; font-size: 12px; }
 
