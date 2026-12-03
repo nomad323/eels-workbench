@@ -21,6 +21,12 @@
         haadf_dm4_dataset:combo()==='paired'&&isDM4('haadf')?Number(get('import-haadf-index').value):0}:{})};
   }
   function message(value, failed=false) { hooks.status(value,failed); }
+  function setRole(role, name) {
+    // A JSON matched to the previous data file must not follow a different data file.
+    const replaced=!role.endsWith('_json')&&draft[role]&&draft[role]!==name;
+    draft[role]=name;
+    if(replaced||isDM4(role))delete draft[role+'_json'];
+  }
   function renderQueue() {
     const select=get('import-cached-group');select.replaceChildren();
     for(const group of groups())select.add(new Option(group.label,group.group_id));
@@ -36,7 +42,7 @@
       select.add(new Option('—',''));const json=role.endsWith('_json');
       for(const name of available.filter(n=>json?/\.json$/i.test(n):/\.(npy|dm4)$/i.test(n)))select.add(new Option(name,name));
       select.value=draft[role]||'';select.disabled=busy;
-      select.onchange=()=>{draft[role]=select.value;if(isDM4(role))delete draft[role+'_json'];renderRoles();resolve();};
+      select.onchange=()=>{setRole(role,select.value);renderRoles();resolve();};
       label.appendChild(select);
       const input=document.createElement('input');input.type='file';input.accept=json?'.json':'.npy,.dm4';input.hidden=true;input.disabled=busy;
       input.setAttribute('aria-label','上传'+labels[role]);
@@ -92,8 +98,7 @@
     try {
       const result=await hooks.api('/api/upload-files',{method:'POST',body,statusText:'正在上传…',onUploadProgress:()=>{}});
       if(target!==nodeId||serial!==request)return;
-      available=result.available||result.saved||[];draft[role]=file.name;
-      if(isDM4(role))delete draft[role+'_json'];success=true;
+      available=result.available||result.saved||[];setRole(role,file.name);success=true;
     }catch(error){if(serial===request)message(error.message,true);}
     finally{busy=false;renderRoles();updateResolution(true);}
     if(success)await resolve();

@@ -171,6 +171,9 @@ function applyState(state, preferredNode = null) {
   if (!ACTIVE_NODE_ID) {
     ACTIVE_NODE_ID = nodes[0]?.node_id || null;
   }
+  // Drafts of blocks that no longer exist can never be committed; left queued they block Play.
+  const kept = new Set(nodes.map(n => n.node_id));
+  cancelNodeUpdates((APP_STATE?.nodes || []).filter(n => !kept.has(n.node_id)));
   APP_STATE = state;
   renderExportSettings();
   renderScratchTree(nodes);
@@ -734,6 +737,8 @@ function buildParamControlDOM(nodeId, spec, value) {
       const patch = { [spec.name]: sel.value };
       if (spec.name === "window_mode" && ["split", "default", "auto"].includes(sel.value)) {
         patch.primary_windows = ""; patch.alternate_windows = "";
+        // A queued manual draft would otherwise switch the mode back two seconds later.
+        cancelFitWindows(nodeId);
       }
       patchNodeParam(nodeId, patch, spec.tier === "light");
     });
@@ -855,6 +860,8 @@ async function commitFitJob(nodeId, job, force = false) {
   const values = job.pending; job.pending = null;
   const work = (async () => {
     const ok = await patchNodeParam(nodeId, { primary_windows: values.length ? values : "", window_mode: "manual" }, true);
+    // Cancellation may happen while this write is queued or in flight; never revive its draft.
+    if (job.cancelled) return;
     if (!ok) {
       if (job.pending === null) job.pending = values;
       job.failed = true; PENDING_LIGHT_UPDATES.set(key, () => flushFitWindows(nodeId));
@@ -873,6 +880,14 @@ async function commitFitJob(nodeId, job, force = false) {
       document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
     }
   }
+}
+
+function cancelFitWindows(nodeId) {
+  const job = FIT_WINDOW_UPDATES.get(nodeId), key = `${nodeId}_fit_windows`;
+  if (!job) return;
+  clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
+  job.cancelled = true; job.pending = null; FIT_WINDOW_UPDATES.delete(nodeId);
+  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
 }
 
 async function flushFitWindows(nodeId) {
@@ -1189,20 +1204,27 @@ function openSmithModal(node) {
   document.getElementById("smith-claim-check").textContent = JSON.stringify(node.claim_check || {});
   document.getElementById("smith-verify-feedback").style.display = "none";
   document.getElementById("smith-modal").classList.add("open");
-  generateSmithCode();
+  // Reopening the workshop must not replace code that was already generated or edited.
+  if (!document.getElementById("smith-code-editor").value.trim()) generateSmithCode();
 }
 
 async function generateSmithCode() {
   const prompt = document.getElementById("smith-prompt-input").value.trim();
-  if (!prompt || !ACTIVE_SMITH_PARENT) return;
+  const editor = document.getElementById("smith-code-editor"), button = document.getElementById("btn-smith-generate");
+  if (!prompt || !ACTIVE_SMITH_PARENT || button.disabled) return;
+  const before = editor.value;
+  button.disabled = true;
   try {
     const res = await apiFetch("/api/agent/forge-template", {
       method: "POST",
       body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, prompt }),
     });
-    document.getElementById("smith-code-editor").value = res.code;
+    if (editor.value === before) editor.value = res.code;
+    else showToast("生成期间代码已被修改，未覆盖；需要替换请再次点击生成", 4000);
   } catch (err) {
     showToast("生成代码失败: " + err.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1294,7 +1316,8 @@ async function flushExportUpdates() {
     if (await send() === false) throw new Error("参数未成功应用，请修正后重试导出");
   }
   await Promise.all([...FIT_WINDOW_UPDATES.keys()].map(nodeId => flushFitWindows(nodeId)));
-  await API_WRITE_QUEUE;
+  // Current draft failures above still block export; already reported writes must not poison later downloads.
+  await API_WRITE_QUEUE.catch(() => {});
 }
 
 function renderExportSettings() {

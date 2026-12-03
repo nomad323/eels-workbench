@@ -109,10 +109,19 @@ class DirectoryImportQueue:
         allowed = set(previous["available"])
         if any(name and name not in allowed for name in files.values()):
             raise ValueError("文件不属于所选缓存组")
+        merged = {**previous["files"], **files}
+        # A sidecar matched or chosen for the previous data file describes that file only.
+        stale = [role + "_json" for role, name in files.items()
+                 if not role.endswith("_json") and role + "_json" not in files
+                 and previous["files"].get(role) and name != previous["files"][role]]
+        for role in stale:
+            merged.pop(role, None)
         selection = resolve_import(group["directory"], combination=previous["combination"],
-                                   files={**previous["files"], **files}, allow_uncalibrated=allow_uncalibrated)
+                                   files=merged, allow_uncalibrated=allow_uncalibrated)
         selection["available"] = sorted(allowed)
         group["selection"] = selection
+        for role in stale:
+            group["manual_files"].pop(role, None)
         group["manual_files"].update(files)
         return selection
 

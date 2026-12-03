@@ -43,6 +43,12 @@ def _select_rows(array, indices):
     return out
 
 
+def _reject_zero_scale(coords, role):
+    for axis, coord in coords.items():
+        if coord.scale == 0:
+            raise ValueError(f"{role} 的 {axis} 轴标尺 scale 为 0，无法作为坐标轴；请检查 JSON 或文件内置标尺")
+
+
 def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str, Any]) -> DataPacket:
     paired_item = ctx.get("paired_item")
     if paired_item is None:
@@ -59,6 +65,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     axes, coords, extra = parse_sidecar_calibrations(eels_meta, eels_arr.ndim, paired_item.modality)
     if len(axes) != eels_arr.ndim or not eels_arr.size:
         raise ValueError("所选组合的数据维度不受支持或数组为空，请检查 EELS/HAADF 类型和文件")
+    _reject_zero_scale(coords, "EELS")
     extra["source_format"] = Path(paired_item.eels_path).suffix.lower().lstrip(".")
     if eels_meta and eels_meta.get("dm4_axis_permutation") is not None:
         extra["dm4_axis_permutation"] = eels_meta["dm4_axis_permutation"]
@@ -80,6 +87,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
         haxes, hcoords, _ = parse_sidecar_calibrations(hmeta, haadf_arr.ndim, "HAADF")
         if len(haxes) != haadf_arr.ndim:
             raise ValueError("HAADF 维度不受支持，请选择正确的图像数据集")
+        _reject_zero_scale(hcoords, "HAADF")
         if any(c.unit in ("eV", "meV") for c in hcoords.values()):
             raise ValueError("所选 HAADF 文件含能量轴，请检查文件角色或 DM4 数据集索引")
 
@@ -109,6 +117,9 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     warnings = notes
     if not extra.get("calibrated", False) and override_disp <= 0:
         warnings.append("未检测到同名 .json 物理标尺，当前以通道/像素 (ch/px) 模式运行")
+    elif "E" in coords and coords["E"].unit not in ("eV", "meV"):
+        # Spatial calibration alone must not hide an uncalibrated energy axis.
+        warnings.append(f"能量轴没有 eV/meV 标尺（当前单位 {coords['E'].unit}）；需要物理能量的积木将拒绝运行")
 
     if haadf_arr is not None:
         extra["haadf_native_coordinates"] = [hcoords[a].to_dict() for a in haxes]

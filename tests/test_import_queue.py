@@ -86,6 +86,37 @@ class DirectoryQueueTests(unittest.TestCase):
         result = self.cache.resolve(manual["group_id"], {"eels": "arbitrary.npy", "eels_json": "calibration.json"})
         self.assertTrue(result["complete"])
 
+    def test_switching_the_data_file_does_not_keep_the_previous_sidecar(self):
+        self.stage("run", "coreloss.npy", "coreloss.json", "lowloss.npy", "lowloss.json", "bare.npy", "shared.json")
+        group, = self.cache.summary("eels")["groups"]
+        gid = group["group_id"]
+        self.assertEqual(self.cache.resolve(gid, {"eels": "coreloss.npy"})["files"]["eels_json"], "coreloss.json")
+        # Only the data role changes: the same-stem sidecar must be matched again.
+        self.assertEqual(self.cache.resolve(gid, {"eels": "lowloss.npy"})["files"]["eels_json"], "lowloss.json")
+        # No same-stem sidecar: report uncalibrated instead of reusing the previous file's JSON.
+        result = self.cache.resolve(gid, {"eels": "bare.npy"})
+        self.assertEqual(result["files"]["eels_json"], "")
+        refreshed, = self.cache.summary("eels")["groups"]
+        self.assertEqual(refreshed["selection"]["files"], {"eels": "bare.npy", "eels_json": ""})
+        # An explicit sidecar is still honoured, in the same request or a later one.
+        self.assertEqual(self.cache.resolve(gid, {"eels_json": "shared.json"})["files"],
+                         {"eels": "bare.npy", "eels_json": "shared.json"})
+        self.assertEqual(self.cache.resolve(gid, {"eels": "coreloss.npy", "eels_json": "shared.json"})["files"],
+                         {"eels": "coreloss.npy", "eels_json": "shared.json"})
+        self.stage("run", "later.npy")
+        refreshed, = self.cache.summary("eels")["groups"]
+        self.assertEqual(refreshed["selection"]["files"], {"eels": "coreloss.npy", "eels_json": "shared.json"})
+        self.assertEqual(self.cache.resolve(gid, {"eels": "lowloss.npy"})["files"]["eels_json"], "lowloss.json")
+        refreshed, = self.cache.summary("eels")["groups"]
+        self.assertEqual(refreshed["selection"]["files"]["eels_json"], "lowloss.json")
+
+    def test_sidecar_chosen_before_any_data_file_is_kept(self):
+        self.stage("manual", "arbitrary.npy", "calibration.json")
+        group, = self.cache.summary("eels")["groups"]
+        self.cache.resolve(group["group_id"], {"eels_json": "calibration.json"})
+        result = self.cache.resolve(group["group_id"], {"eels": "arbitrary.npy"})
+        self.assertEqual(result["files"], {"eels": "arbitrary.npy", "eels_json": "calibration.json"})
+
     def test_unknown_directories_are_not_scanned_and_group_ids_can_rebind_on_reupload(self):
         self.stage("run", "Sequence Synchronized EELS 129.npy")
         key = self.cache.summary("eels")["groups"][0]["group_id"]
