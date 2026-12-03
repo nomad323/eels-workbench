@@ -69,7 +69,7 @@
     });
     const positionKey = JSON.stringify([node.node_id, node.dataset?.group_key, node.shape]);
     let data, indices = positions.get(positionKey) || {}, windows = clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
-    let drag = null, pointDrag = false, sequence = 0, timer, controller, axisSignature = '';
+    let drag = null, pointDrag = false, pointPending = false, sequence = 0, timer = null, controller, axisSignature = '';
     function point(event, target) {
       const p = target.createSVGPoint(); p.x = event.clientX; p.y = event.clientY;
       return p.matrixTransform(target.getScreenCTM().inverse());
@@ -85,7 +85,7 @@
       const p = point(event, image), h = data.haadf;
       indices[h.x_axis] = Math.max(0, Math.min(h.width - 1, Math.floor(p.x)));
       if (h.y_axis) indices[h.y_axis] = Math.max(0, Math.min(h.height - 1, Math.floor(p.y * h.height / (h.view_height || h.height))));
-      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reload(70);
+      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reloadPoint();
     }
     image.addEventListener('pointerdown', event => { if (event.button !== 0 || !data?.haadf) return; event.preventDefault(); pointDrag = true; image.setPointerCapture(event.pointerId); selectPoint(event); });
     image.addEventListener('pointermove', event => { if (pointDrag) selectPoint(event); });
@@ -97,7 +97,7 @@
       const horizontal = ['ArrowLeft', 'ArrowRight'].includes(event.key), axis = horizontal ? h.x_axis : h.y_axis;
       if (!axis) return;
       indices[axis] = Math.max(0, Math.min((horizontal ? h.width : h.height) - 1, indices[axis] + (['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : -1)));
-      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reload(70);
+      positions.set(positionKey, { ...indices }); mark(); syncIndices(); reloadPoint();
     });
     function syncIndices() { controls.querySelectorAll('input').forEach(input => { if (input !== document.activeElement) input.value = indices[input.dataset.axis]; }); }
     let imageSignature = '', imageSource = '';
@@ -299,19 +299,31 @@
     });
     async function fetchTrace() {
       if (!box.isConnected) return;
-      const serial = ++sequence; controller?.abort(); controller = new AbortController();
+      pointPending = false;
+      const serial = ++sequence; controller?.abort();
+      const current = controller = new AbortController();
       try {
-        const response = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/spectrum`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftWindows === null ? indices : {indices,primary_windows:draftWindows}), signal: controller.signal });
+        const response = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/spectrum`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftWindows === null ? indices : {indices,primary_windows:draftWindows}), signal: current.signal });
         const next = await response.json(); if (!response.ok) throw new Error(next.detail || response.statusText);
         if (serial !== sequence || !box.isConnected) return;
         data = next; previewPending = false;
         // Keep a newer pointer position while an older request was in flight.
-        if (!pointDrag) { indices = next.indices; positions.set(positionKey, { ...indices }); }
+        if (!pointDrag && !pointPending) { indices = next.indices; positions.set(positionKey, { ...indices }); }
         drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
           (draftWindows !== null ? ' · 松开静止 2 秒或切换积木后，才更新后续块。' : '');
       } catch (error) { if (error.name !== 'AbortError' && serial === sequence && box.isConnected) status.textContent = '局部谱读取失败：' + error.message; }
+      finally {
+        if (controller === current) { controller = null; if (pointPending) reloadPoint(); }
+      }
     }
-    function reload(delay = 0) { clearTimeout(timer); ++sequence; timer = setTimeout(fetchTrace, delay); }
+    function scheduleTrace(delay) { timer = setTimeout(() => { timer = null; fetchTrace(); }, delay); }
+    function reloadPoint() {
+      // Throttle, not debounce: keep responses flowing during continuous movement.
+      // A slow request finishes first; then sample only the newest selected point.
+      pointPending = true;
+      if (!timer && !controller && box.isConnected) scheduleTrace(70);
+    }
+    function reload(delay = 0) { clearTimeout(timer); pointPending = false; ++sequence; scheduleTrace(delay); }
     box.updateNode = (updated, keepWindows = false) => { if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary); reload(); };
     box.setWindows = values => { windows = clone(values); drawSpectrum(); };
     box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reload(75); };

@@ -1177,6 +1177,74 @@ test('HAADF marker selects a local spectrum while point requests never mutate sc
   await page.screenshot({path:'/tmp/eels-linked-haadf-spectrum.png'});
 });
 
+for (const zoomed of [false, true]) {
+  test(`HAADF dragging refreshes background spectra before movement stops (zoomed=${zoomed})`, async t => {
+    const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+    await page.locator('.haadf-marker').waitFor();
+    const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});
+    if (zoomed) { await image.focus(); await page.keyboard.press('Enter'); }
+    const from = await svgPoint(image, 24.5, 18.5), to = await svgPoint(image, 8.5, 5.5);
+    await page.evaluate(() => {
+      window.pointPreviewUpdates = [];
+      const spectrum = document.querySelector('.local-spectrum-plot');
+      let previous = spectrum.querySelector('[data-curve="原始谱"]').getAttribute('d');
+      new MutationObserver(() => {
+        const current = spectrum.querySelector('[data-curve="原始谱"]').getAttribute('d');
+        if (current !== previous) window.pointPreviewUpdates.push({
+          marker:document.querySelector('.haadf-marker').getAttribute('transform'),
+          curves:[...spectrum.querySelectorAll('[data-curve]')].map(n => n.dataset.curve),
+        });
+        previous = current;
+      }).observe(spectrum, {childList:true});
+    });
+    await page.mouse.move(from.x, from.y); await page.mouse.down();
+    await page.mouse.move(to.x, to.y, {steps:80});
+    const intermediate = await page.evaluate(() => pointPreviewUpdates.filter(update =>
+      update.marker !== 'translate(8.5,5.5)'));
+    assert.ok(intermediate.length >= 2, 'EELS must refresh repeatedly during continuous pointer movement');
+    assert.ok(intermediate.every(update => update.curves.join(',') === '原始谱,拟合谱,残差'));
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+    assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /8.5,5.5/);
+    assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), [[-60,-20],[20,60]]);
+    assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+  });
+}
+
+test('slow HAADF previews stay single-flight and retain only the latest pending position', {timeout:10000}, async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('.haadf-marker').waitFor();
+  const held = [], arrivals = [];
+  await page.route('**/api/nodes/align/spectrum', route => { held.push(route); arrivals.shift()?.(route); });
+  const nextRoute = () => new Promise(resolve => arrivals.push(resolve));
+  const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});
+  const move = async (x, y) => { const p = await svgPoint(image, x + .5, y + .5); await page.mouse.move(p.x, p.y); };
+  const firstArrival = nextRoute();
+  await move(10, 10); await page.mouse.down();
+  const first = await firstArrival;
+  await move(15, 12); await page.waitForTimeout(110);
+  await move(30, 22); await page.waitForTimeout(110);
+  assert.equal(held.length, 1, 'Pointer moves must not abort or overlap a slow preview');
+  const secondArrival = nextRoute();
+  await first.fallback();
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=10, x=10'));
+  assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /30.5,22.5/);
+  assert.equal(await page.getByLabel('局部谱 x 索引').inputValue(), '30');
+  const second = await secondArrival;
+  assert.deepEqual(second.request().postDataJSON(), {y:22, x:30});
+  await move(35, 26);
+  const thirdArrival = nextRoute();
+  await second.fallback();
+  const third = await thirdArrival;
+  assert.deepEqual(third.request().postDataJSON(), {y:26, x:35});
+  await third.fallback();
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=26, x=35'));
+  assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /35.5,26.5/);
+  await page.unroute('**/api/nodes/align/spectrum');
+  await page.mouse.up();
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
 for (const scale of ['linear', 'asinh', 'log']) {
   test(`fit overlay keeps the zero-loss spectrum scale and clips out-of-range curves (${scale})`, async t => {
     // Exercise the viewer alone; unrelated workbench controls must not gate this regression.
