@@ -410,11 +410,20 @@ def fourier_log_deconv(
 
 
 def _fourier_log_tile(flat, zmask, nfft, shifts_idx, de, damping_ratio):
-    valid_rows = np.all(np.isfinite(flat), axis=-1)
+    # A non-wrapping energy shift (ZLP Align) leaves NaN only at the two ends of
+    # a spectrum. Those unmeasured edges are zero-padded exactly like the FFT
+    # padding and stay NaN in the output. A gap inside the measured span or
+    # inside the ZLP window still invalidates the whole spectrum.
+    finite = np.isfinite(flat)
+    channels = np.arange(flat.shape[-1])
+    first = np.argmax(finite, axis=-1)[:, None]
+    last = flat.shape[-1] - 1 - np.argmax(finite[:, ::-1], axis=-1)[:, None]
+    gaps = (channels >= first) & (channels <= last) & ~finite
+    valid_rows = finite.any(axis=-1) & ~gaps.any(axis=-1) & finite[:, zmask].all(axis=-1)
     if not np.any(valid_rows):
         return None, np.empty(0)
 
-    j_mat = flat[valid_rows]
+    j_mat = np.where(finite[valid_rows], flat[valid_rows], 0.0)
     r_mat = np.where(zmask[None, :], np.maximum(j_mat, 0.0), 0.0)
     i0 = np.sum(r_mat, axis=-1)
     good = (np.sum(j_mat, axis=-1) > 0) & (i0 > 0)
@@ -440,6 +449,7 @@ def _fourier_log_tile(flat, zmask, nfft, shifts_idx, de, damping_ratio):
     ss = np.fft.irfft(lf, nfft, axis=-1)
     out = np.full_like(flat, np.nan)
     out[valid_idx] = ss[:, shifts_idx] / de
+    out[~finite] = np.nan
 
     t_over_lambda = np.log(np.maximum(np.sum(j_g, axis=-1) / i0_g, 1.0))
     return out, t_over_lambda
