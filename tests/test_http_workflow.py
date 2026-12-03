@@ -67,6 +67,37 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_active_editors_and_recipe_file_management_over_http(self):
+        original = self.engine.export_recipe_dict()
+        try:
+            root = next(n['node_id'] for n in original['nodes'] if not n['parent_id'])
+            self.request('/api/recipes/load', {'recipe': {'nodes': [
+                {'node_id':root,'parent_id':None,'block_id':'ingest_synchronized'},
+                {'node_id':'edges','parent_id':root,'block_id':'haadf_row_align'},
+                {'node_id':'regions','parent_id':root,'block_id':'auto_partition','params':{
+                    'method':'manual','one_direction':True,'cuts':[.5],'n_regions':2,'connected':False}}]}})
+            with self.assertRaises(HTTPError) as error:
+                self.request('/api/nodes/edges/geometry-editor')
+            self.assertEqual(error.exception.code,400); error.exception.close()
+            for slot in ('linked_haadf','linked_eels'):
+                payload = self.request(f'/api/nodes/edges/figures/{slot}/export?format=npy',binary=True)
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    meta = json.loads(archive.read(next(n for n in archive.namelist() if n.endswith('.json'))))
+                    actual = np.load(io.BytesIO(archive.read(meta['arrays']['data']['npy_file'])))
+                    pkt = self.engine.cached_packets['edges']
+                    np.testing.assert_array_equal(actual,pkt.data if slot=='linked_eels' else pkt.haadf)
+            self.assertEqual(self.request('/api/nodes/regions/geometry-editor')['cuts'],[.5])
+            fn=self.request('/api/recipes/save',{'name':'临时自动线'})['saved']
+            self.request('/api/recipes/save',{'name':'临时自动线','overwrite':fn})
+            with self.assertRaises(HTTPError) as error: self.request('/api/recipes/save',{'name':'临时自动线'})
+            self.assertEqual(error.exception.code,400); error.exception.close()
+            fn=self.request('/api/recipes/rename',{'filename':fn,'name':'临时改名'})['recipe_filename']
+            self.assertEqual(self.request('/api/recipes/load',{'filename':fn})['state']['recipe_filename'],fn)
+            self.assertIsNone(self.request('/api/recipes/delete',{'filename':fn})['recipe_filename'])
+            self.assertFalse(list(self.engine.recipes_dir.glob('临时*.workflow.json')))
+        finally:
+            self.request('/api/recipes/load', {'recipe':original})
+
     def test_global_export_settings_independent_checks_and_single_images_over_http(self):
         recipe = self.engine.export_recipe_dict()
         try:

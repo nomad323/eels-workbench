@@ -177,10 +177,26 @@ def compute(pkt, params, ctx):
         "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
-    return pkt.copy_with(data=data, axes=remaining, coords=coords,
+    result = pkt.copy_with(data=data, axes=remaining, coords=coords,
         kind="eels_4d" if "q" in remaining and "E" in remaining else "eels_cube" if "E" in remaining else "image_2d",
         haadf=haadf, masks=masks, background=background, series={}, meta=meta,
         warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"])
+
+    if params['trim_empty']:
+        from ..kernels.support_box import trim_support
+        image = haadf if haadf is not None else data
+        names = [a for a in haadf_names if a != 't'] if haadf is not None else remaining
+        # With no HAADF, a guide may overlap even when the contributing frames
+        # have disjoint measured E channels. Use the actual output support.
+        support = np.zeros(tuple(image.shape[names.index(a)] for a in plane), bool)
+        collapse = tuple(i for i,a in enumerate(names) if a not in plane)
+        for key in tiles(image.shape):
+            dest = tuple(key[names.index(a)] for a in plane)
+            support[dest] |= np.isfinite(image[key]).any(axis=collapse)
+        result, _ = trim_support(result, support, plane)
+        if result.data.shape != data.shape:
+            ctx.pop('output_value_stats', None)
+    return result
 
 
 def render(pkt, params, ctx):
@@ -218,6 +234,7 @@ BLOCK_SPEC = BlockDefinition(
     params=[
         ParamSpec("reference_frame", "参考帧 (从 0 起)", kind="number", default=0, min_val=0, step=1),
         ParamSpec("max_shift", "最大搜索位移 (px)", kind="number", default=10, min_val=0, step=1),
+        ParamSpec('trim_empty', '裁去有效图像外围空行/列', kind='checkbox', default=True),
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
         ParamSpec("min_ncc", "最低匹配相关系数", kind="number", default=.2, min_val=-1, max_val=1, step=.05, advanced=True),

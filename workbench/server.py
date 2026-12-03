@@ -145,6 +145,15 @@ class ToggleCheckReq(BaseModel):
 class SaveRecipeReq(BaseModel):
     name: str
     description: str = ""
+    overwrite: str | None = None
+
+
+class RecipeFileReq(BaseModel):
+    filename: str
+
+
+class RenameRecipeReq(RecipeFileReq):
+    name: str
 
 
 class LoadRecipeReq(BaseModel):
@@ -451,6 +460,14 @@ def api_update_params(node_id: str, req: UpdateParamsReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get('/api/nodes/{node_id}/geometry-editor')
+def api_geometry_editor(node_id: str):
+    try:
+        return engine.geometry_editor(node_id)
+    except (KeyError,ValueError) as exc:
+        raise HTTPException(status_code=400,detail=str(exc)) from exc
+
+
 @app.post("/api/nodes/{node_id}/spectrum")
 def api_spectrum_preview(node_id: str, indices: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -493,21 +510,40 @@ def api_reset_tree() -> dict[str, Any]:
 
 @app.post("/api/recipes/save")
 def api_save_recipe(req: SaveRecipeReq) -> dict[str, Any]:
-    path = engine.save_recipe(req.name, req.description)
-    return {"saved": path.name, "recipes": engine.list_recipes()}
+    try:
+        path = engine.save_recipe(req.name, req.description, req.overwrite)
+        return {'saved': path.name, 'recipes': engine.list_recipes()}
+    except (ValueError,OSError) as exc:
+        raise HTTPException(400,str(exc)) from exc
+
+
+def _manage_recipe(filename, new_name=None):
+    try:
+        active = engine.manage_recipe(filename,new_name)
+        return {'recipe_filename':active,'recipes':engine.list_recipes()}
+    except (ValueError,OSError) as exc:
+        raise HTTPException(400,str(exc)) from exc
+
+
+@app.post('/api/recipes/rename')
+def api_rename_recipe(req: RenameRecipeReq):
+    return _manage_recipe(req.filename,req.name)
+
+
+@app.post('/api/recipes/delete')
+def api_delete_recipe(req: RecipeFileReq):
+    return _manage_recipe(req.filename)
 
 
 @app.post("/api/recipes/load")
 def api_load_recipe(req: LoadRecipeReq) -> dict[str, Any]:
     try:
         if req.recipe:
-            data = req.recipe
+            engine.load_recipe_dict(req.recipe)
         elif req.filename:
-            p = (ROOT_DIR / "recipes" / Path(req.filename).name).resolve()
-            data = json.loads(p.read_text(encoding="utf-8"))
+            engine.load_recipe_file(req.filename)
         else:
             raise ValueError("需指定自动线文件名或 JSON")
-        engine.load_recipe_dict(data)
         return {"state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -607,16 +643,17 @@ def api_export_settings(settings: dict[str, str]) -> dict[str, Any]:
 
 
 @app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
-def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat") -> Response:
+def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indices: str | None = None) -> Response:
     path = None
     try:
+        point = json.loads(indices) if indices is not None else None
         if format in ("png", "svg"):
-            payload = figure_image_export(engine, node_id, slot_id, format)
+            payload = figure_image_export(engine, node_id, slot_id, format, point)
             return Response(payload, media_type="image/png" if format == "png" else "image/svg+xml",
                             headers={"Content-Disposition": f'attachment; filename="EELS_Figure.{format}"'})
         with tempfile.NamedTemporaryFile(dir=session_directory(), prefix=".figure-", suffix=".tmp", delete=False) as fp:
             path = Path(fp.name)
-            build_figure_data_export(engine, node_id, slot_id, format, destination=fp)
+            build_figure_data_export(engine, node_id, slot_id, format, destination=fp, indices=point)
         return _SessionDownload(path, media_type="application/zip", filename=f"EELS_Figure_{format}.zip")
     except Exception as exc:
         if path is not None:

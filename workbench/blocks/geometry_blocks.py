@@ -9,6 +9,7 @@ from ..kernels.large_arrays import reduce_array
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
+from ..scratch_blocks.spatial_crop import companion_axes, transformed_meta
 from ..kernels.spectral import align_energy, centers, mean_projection
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
@@ -35,7 +36,6 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     align_index = haadf_align_axis(pkt, params.get("align_dim", "dim1_fast"))
     plane = haadf_spatial_axes(pkt)
     align_axis = plane.index(pkt.axes[align_index])
-    non_e = [a for a in pkt.axes if a != "E"]
 
     def warp(array, names):
         indices = tuple(names.index(a) for a in plane)
@@ -49,26 +49,33 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
             return moved
         return reduce_array(moved, tuple(range(2, moved.ndim)))
 
-    plane_shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in plane)
     haadf_names = None
     if pkt.haadf is not None:
-        if pkt.haadf.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in non_e):
-            haadf_names = non_e
-        elif pkt.haadf.shape == plane_shape:
-            haadf_names = plane
-        else:
-            raise ValueError("HAADF 与 EELS 命名空间网格不匹配，不能同步对齐；请先确认配对与标尺")
+        haadf_names = companion_axes(pkt, pkt.haadf, 'HAADF')
+        if not set(plane) <= set(haadf_names):
+            raise ValueError('HAADF 与对齐平面网格不匹配')
         guide = guide_mean(pkt.haadf, haadf_names)
     else:
         guide = guide_mean(pkt.data, pkt.axes)
     work_guide = guide if align_axis == 1 else guide.T
-    shifts = estimate_row_shifts_1d(work_guide, max_shift=int(params.get("max_shift", 10)),
-        reference_mode=str(params.get("ref_mode", "median_profile")), damping=float(params.get("damping", .85)))
-    aligned_guide = align_along_axis(guide, shifts, align_axis=align_axis)
-    masks, warnings = dict(pkt.masks), list(pkt.warnings)
-    for key, mask in masks.items():
-        names = non_e if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in non_e) else plane
-        if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in names):
+    mode = params.get('ref_mode','median_profile')
+    radius = int(params.get('max_shift',10))
+    warnings = list(pkt.warnings)
+    if params.get('retired_edge_mode'):
+        warnings.append('旧配方使用的边界对齐已撤回，现按中位轮廓互相关重算；请复核。')
+    if mode not in ('median_profile', 'neighbor_chain'):
+        raise ValueError('HAADF Align 仅支持中位轮廓或相邻行互相关')
+    shifts = estimate_row_shifts_1d(work_guide, max_shift=radius,
+        reference_mode=mode, damping=float(params.get('damping', .85)))
+    changed = bool(np.any(shifts))
+    data = warp(pkt.data, pkt.axes) if changed else pkt.data
+    haadf = warp(pkt.haadf, haadf_names) if changed and haadf_names else pkt.haadf
+    aligned_guide = guide_mean(haadf,haadf_names) if changed and haadf_names else (
+        guide_mean(data,pkt.axes) if changed else guide)
+    masks = dict(pkt.masks)
+    for key, mask in (pkt.masks.items() if changed else ()):
+        names = companion_axes(pkt,mask,f'掩膜 {key}')
+        if set(plane) <= set(names):
             transformed = warp(mask, names)
             masks[key] = np.isfinite(transformed) & (transformed > .5)
         else:
@@ -77,14 +84,21 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     if background is not None:
         if background.shape != pkt.data.shape:
             raise ValueError("背景与 EELS 网格不匹配，不能同步对齐")
-        background = warp(background, pkt.axes)
-    meta = {**pkt.meta, "aligned_guide": aligned_guide, "row_shifts_px": shifts,
+        if changed:
+            background = warp(background, pkt.axes)
+    meta = {**transformed_meta(pkt), "aligned_guide": aligned_guide, "row_shifts_px": shifts,
             "aligned_axis": pkt.axes[align_index], "aligned_axis_index": align_index,
             "aligned_plane_axes": plane, "guide_policy": "valid mean of companion frames; one shared spatial warp"}
-    return pkt.copy_with(data=warp(pkt.data, pkt.axes),
-        haadf=warp(pkt.haadf, haadf_names) if haadf_names else None,
+    result = pkt.copy_with(data=data, haadf=haadf, series={},
         masks=masks, background=background, meta=meta, warnings=warnings,
         provenance=pkt.provenance + [f"haadf_align_{pkt.axes[align_index]}"])
+
+    if params.get('trim_empty',True):
+        from ..kernels.support_box import trim_support
+        result, cuts = trim_support(result,np.isfinite(aligned_guide),plane)
+        result.meta['aligned_guide'] = aligned_guide[cuts]
+        result.meta['row_shifts_px'] = shifts[cuts[1-align_axis]]
+    return result
 
 
 def _render_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
@@ -158,6 +172,7 @@ register_block(
                     {"value": "neighbor_chain", "label": "相邻行递推消抖 (保留自然斜率)"},
                 ],
             ),
+            ParamSpec('trim_empty','裁去有效图像外围空行/列',kind='checkbox',default=True),
             ParamSpec(
                 name="damping",
                 label="相邻递推阻尼系数",

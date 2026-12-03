@@ -52,14 +52,14 @@ BLOCK_SPEC = BlockDefinition(
 共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开静止2秒/切块再正式提交下游。主/替代窗旧配方保持，替代窗可选，不虚构敏感性证据；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
 - `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): EELS/HAADF/配对，主入口只上传目录，按父目录/前缀/采集模式/编号自动配对，多个编号存入会话待批量队列，暂不执行批处理、不预加载数组。单文件仅从各角色上传；缺 JSON 默认 ch/px，DM4 用内置标尺并可混合格式。多个候选静默留空待手选，不提示唯一匹配；默认替换当前起点，新起点只从“＋起点”添加。详见 `docs/directory_imports.md`，原数组不覆盖。无历史数据选择项，启动不扫描持久数据目录；上传只作服务会话临时文件，不写导入清单，正常退出清理。可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定当前会话来源，适用于跨文件分支对比。
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
-- `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；仅对齐后图 + shift trace 两张图，网格不匹配时拒绝伪同步
+- `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；全局中位轮廓/相邻行互相关，默认按有效图像裁外边；联动 HAADF 与实时 EELS 就地导出（数据为全场），另显示 shift trace，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): 普通 EELS 零峰校准；含 q 轴时逐位置、逐动量点寻峰归零，默认预览校准后 q–E 图；七点对数二次寻峰与非循环插值，失败谱标记需复核；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
-- `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性平移配准；逐帧 HAADF 优先，无 HAADF 时使用 EELS 强度投影。参考帧可选（默认 0），同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。非循环、逐通道所有帧共同有效域，掩膜取共同覆盖；低相关/无纹理/错网格拒绝叠加，触界提示。分块提升为 float64，无完整已对齐多帧副本；静态 HAADF 不冒充逐帧采集，旧积分谱/网格诊断需重算。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
+- `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性平移配准；逐帧 HAADF 优先，无 HAADF 时使用 EELS 强度投影。参考帧可选（默认 0），同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。非循环、逐通道所有帧共同有效域，掩膜取共同覆盖；新块默认同步裁去有效图像外接框外的空行/列；低相关/无纹理/错网格拒绝叠加，触界提示。分块提升为 float64，无完整已对齐多帧副本；静态 HAADF 不冒充逐帧采集，旧积分谱/网格诊断需重算。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
 - `spatial_crop` (Crop · 空间裁剪, 分类 `geometry`): x/y/z 像素索引起止，左闭右开，终点 0 到轴末端；同步 HAADF/背景/掩膜及坐标原点，E/q/t 不裁切。定义：`workbench/scratch_blocks/spatial_crop.py`
 - `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。两块不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。
 - `eels_spatial_integrate` (降维, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
 - `energy_window_map` (能量窗积分衬度图, 分类 `integrate`): 部分通道覆盖积分实时滑块成图
-- `auto_partition` (自动分区, 分类 `partition`): 分区数为提交式整数输入，范围仍为 2–5；HAADF 分位数或谱聚类，执行后自动生成独立 area 输出；方法降级须提示复核
+- `auto_partition` (分区, 分类 `partition`): 只用共同有效像素；衬度/位置/谱形判据，默认四邻接，可关闭联通或限制为单方向直线。手动可拖线、加线或画闭合区域；不可行几何须提示暂停。2–5 个独立 area，旧配方仍可载入。
 - `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留原维度、区外 NaN；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`
 - `cross_branch_compare` (分支对比, 分类 `partition`): 主输入 + `ref_node_ids` 多头输入；兼容旧 `ref_node_id`，按所有输入拓扑重算，禁止循环引用；UI 独立浮动、按输入中心避让布局和最近边缘端口虚线连接，不改配方依赖
 - `export_sink` (终点, 分类 `output`，旧 ID 保留): 从“＋终点”创建右侧统一出口，直接依赖各分支末端（祖先通过处理边间接依赖），不再重复连接全部祖先；只收集图件，不合并科学数组。删除处理分支不会删除终点配置；保留失效图件引用以披露。`formats`、`scope`、`figure_keys`、`report_name` 及 Play 导出语义不变。定义：`workbench/scratch_blocks/export_sink.py`

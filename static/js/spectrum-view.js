@@ -17,9 +17,11 @@
     for (let value = Math.ceil(lo / step) * step; value <= hi + step / 100; value += step) if (values.length < 12) values.push(value);
     return values;
   }
-  function create(node, onWindows) {
+  function create(node, onWindows, toolbar) {
     const box = el('section', 'spectrum-view');
-    const guide = el('p', 'spectrum-guide', node.block_id === 'ingest_synchronized' ?
+    const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
+    const guide = el('p', 'spectrum-guide', outputView ?
+      '处理后网格 · 拖动 HAADF 光标查看该位置的 EELS。' : node.block_id === 'ingest_synchronized' ?
       node.axes?.includes('q') ? '拖动 HAADF 标志查看局部 E–q 图；保留完整 q 轴，可选择位置和帧，不做积分。' :
       '拖动 HAADF 标志查看局部 EELS；各非能量轴可直接选索引，不显示积分谱。' :
       '拖动 HAADF 标志查看局部谱；拖动区间或两侧边界调整拟合支持。');
@@ -32,7 +34,13 @@
     const spectrum = sv('svg', { viewBox: '0 0 640 360', role: 'img', 'aria-label': '局部 EELS、拟合谱和残差及绝对能量拟合窗' });
     spectrum.classList.add('local-spectrum-plot');
     const clipPrefix = 'local-spectrum-clip-' + nextClip++;
-    plots.append(imageBox, spectrum);
+    const spectrumBox = el('div','spectrum-panel'); spectrumBox.appendChild(spectrum);
+    plots.append(imageBox, spectrumBox);
+    for (const fig of node.linked_figures || []) {
+      const host = fig.slot_id === 'linked_haadf' ? imageBox : spectrumBox;
+      host.classList.add('linked-export'); host.dataset.slotId = fig.slot_id;
+      host.appendChild(toolbar(fig));
+    }
     const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
     const closeZoom = el('button', 'btn close-plot-zoom', '关闭放大（Esc）');
     closeZoom.type = 'button'; closeZoom.hidden = true;
@@ -266,7 +274,7 @@
         const legendX={'原始谱':80,'拟合谱':220,'残差':360}[name];
         spectrum.appendChild(sv('path',{d:`M${legendX-25},343h20`,stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none'}));
         const extrapolated = data.extrapolated?.some(Boolean);
-        text(legendX,347,extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' : extrapolated && name === '残差' ? '残差（显示值）' : name,{'text-anchor':'start',fill:color,class:'plot-legend'});
+        text(legendX,347,extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' : extrapolated && name === '残差' ? '残差（显示值）' : outputView && name === '原始谱' ? '节点输出谱' : name,{'text-anchor':'start',fill:color,class:'plot-legend'});
       }
       text(333,325,config.x_label || `能量损失 ΔE (${unit})`,{class:'plot-x-label'});
     }
@@ -333,6 +341,8 @@
     box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reload(75); };
     box.clearPreviewWindows = () => { draftWindows = null; reload(); };
     box.refresh = reload;
+    box.exportIndices = () => data?.indices || {};
+    box.dispose = () => { clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
     // Scheduled after the card is attached; detached cards cannot issue requests.
     reload(); return box;
   }

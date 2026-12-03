@@ -43,64 +43,103 @@ def _simple_kmeans(features: np.ndarray, k: int, iters: int = 25) -> np.ndarray:
 
 
 def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
-    k = max(2, min(5, int(params.get("n_regions", 3))))
-    method = str(params.get("method", "haadf_quantile"))
-    if method not in ("haadf_quantile", "spectral_kmeans"):
-        raise ValueError("未知分区方法")
+    from ..scratch_blocks.spatial_crop import companion_axes
+    from ..kernels.region_geometry import assign_regions
+    k = int(params.get("n_regions", 3))
+    method = params.get("method", "contrast")
+    if method not in ("manual","spatial_position","haadf_quantile","spectral_kmeans","contrast") or not 2 <= k <= 5:
+        raise ValueError("未知分区方法或分区数须为 2–5")
     warnings = list(pkt.warnings)
-
-    if pkt.data.ndim < 3:
-        raise ValueError("自动分区需要三维谱像数据 (例如 [y, x, E] 或 [z, q, E])")
-
+    axes = [a for a in pkt.axes if a != "E"]
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
     sp_shape = spectra.shape[:-1]
-    # A pixel takes part when it has any measured channel. Requiring every
-    # channel would reject all spectra after a non-wrapping energy shift
-    # (ZLP Align) or a background fit, which leave NaN at the ends of each spectrum.
-    valid_grid = np.empty(sp_shape, dtype=bool)
-    partial = np.zeros(spectra.shape[-1], dtype=bool)  # NaN in at least one participating pixel
+    # Matched z,q images retain their legacy two-dimensional grid; otherwise
+    # partition real scan positions, sharing boundaries across q and frames.
+    plane = [a for a in axes if a in ("x","y","z")]
+    if axes == ["z","q"] and pkt.haadf is not None and pkt.haadf.shape == sp_shape:
+        plane = axes
+    if not 1 <= len(plane) <= 2:
+        raise ValueError("分区需要一或两个空间轴")
+    reduce = tuple(i for i,a in enumerate(axes) if a not in plane)
+    def lift(array, names):
+        order = [a for a in axes if a in names]
+        return array.transpose([names.index(a) for a in order]).reshape(
+            [sp_shape[i] if a in names else 1 for i,a in enumerate(axes)])
+    h = None
+    if pkt.haadf is not None:
+        try:
+            h = np.broadcast_to(lift(pkt.haadf, companion_axes(pkt,pkt.haadf,"HAADF")), sp_shape)
+        except ValueError:
+            warnings.append("HAADF 网格不匹配，未使用该图。")
+    if h is None and method == "haadf_quantile":
+        warnings.append("HAADF 缺失或网格不匹配；本次使用谱形聚类分区，需复核。")
+        method = "spectral_kmeans"
+
+    valid_grid = np.empty(sp_shape, bool)
+    partial = np.zeros(spectra.shape[-1], bool)
     for tile in _spectrum_tiles(spectra.shape):
         finite = np.isfinite(spectra[tile])
-        valid_grid[tile] = finite.any(axis=-1)
-        partial |= (~finite & valid_grid[tile][..., None]).reshape(-1, spectra.shape[-1]).any(axis=0)
-    valid_px = valid_grid.ravel()
-
-    if not np.any(valid_px):
-        raise ValueError("自动分区没有有效谱，请先检查数据支持域")
-    label_flat = np.full(valid_px.shape, -1, dtype=int)
-    if method == "haadf_quantile" and pkt.haadf is not None and pkt.haadf.shape == sp_shape:
-        h_flat = pkt.haadf.reshape(-1)
-        valid_px &= np.isfinite(h_flat)
-        vals = h_flat[valid_px]
-        if not vals.size:
-            raise ValueError("HAADF 与 EELS 没有共同有效支持域")
-        edges = np.percentile(vals, np.linspace(0, 100, k + 1))
-        edges[0] -= 1e-9
-        edges[-1] += 1e-9
-        label_flat[valid_px] = np.clip(np.digitize(vals, edges) - 1, 0, k - 1)
+        participating = finite.any(axis=-1)
+        if h is not None:
+            participating &= np.isfinite(h[tile])
+        valid_grid[tile] = participating
+        if method == "spectral_kmeans":
+            partial |= (~finite & participating[...,None]).reshape(-1,spectra.shape[-1]).any(axis=0)
+    if not valid_grid.any():
+        raise ValueError("HAADF 与 EELS 没有共同有效支持域或没有有效谱")
+    valid = valid_grid.any(axis=reduce)
+    if h is not None:
+        guide = reduce_array(np.where(valid_grid,h,np.nan),reduce)
     else:
-        if method == "haadf_quantile":
-            warnings.append("HAADF 缺失或网格不匹配；本次使用谱形聚类分区，需复核。")
-            method = "spectral_kmeans"
-        # A full deterministic SVD is not streamable in this implementation.
-        # Account for the gather, LAPACK copy, reduced U/V and gesdd workspace.
-        # Cluster only on channels measured in every participating pixel.
+        guide = reduce_array(spectra, reduce + (spectra.ndim-1,))
+    score = guide
+    if method == "spectral_kmeans":
         common = np.flatnonzero(~partial)
         if common.size < 2:
             raise ValueError("各谱没有共同的有效能量通道，无法按谱形分区；请先裁剪或积分")
-        channels = slice(common[0], common[-1] + 1) if common[-1] - common[0] + 1 == common.size else common
-        m, n = int(valid_px.sum()), common.size
-        rank = min(m, n)
-        check_dense_work(8 * (2*m*n + (m+n)*rank + 4*rank**2), '谱分区完整 SVD')
-        sub = spectra[..., channels][valid_grid]  # owned gather, not a reshaped copy of the full input
-        sub -= np.mean(sub, axis=0, keepdims=True)
-        u, s, _ = np.linalg.svd(sub, full_matrices=False)
-        n_comp = min(4, u.shape[1])
-        feats = u[:, :n_comp] * s[:n_comp]
-        del sub, u, s, _  # no longer needed by k-means or the region reductions
-        label_flat[valid_px] = _simple_kmeans(feats, k=k)
-
-    label_map = label_flat.reshape(sp_shape)
+        m,n = int(valid_grid.sum()),common.size
+        rank = min(m,n)
+        check_dense_work(8*(2*m*n + (m+n)*rank + 4*rank**2), '谱分区完整 SVD')
+        # Gather measured rows only, including non-contiguous common channels.
+        sub = np.empty((m,n))
+        start = 0
+        for tile in _spectrum_tiles(spectra.shape):
+            rows = spectra[tile][valid_grid[tile]]
+            sub[start:start+len(rows)] = rows[:,common]
+            start += len(rows)
+        sub -= np.mean(sub,axis=0)
+        u,s,_ = np.linalg.svd(sub,full_matrices=False)
+        feats = u[:,:4]*s[:4]
+        del sub,u,s,_
+        classes = np.full(sp_shape,-1)
+        classes[valid_grid] = _simple_kmeans(feats,k)
+        votes = np.stack([(classes==i).sum(axis=reduce) for i in range(k)])
+        base = votes.argmax(axis=0)
+        score = base.astype(float)
+    else:
+        if method == 'spatial_position':
+            # Longest occupied dimension, not the size of the padded canvas.
+            positions = np.nonzero(valid)
+            axis = int(np.argmax([np.ptp(v) for v in positions]))
+            pos = np.arange(valid.shape[axis]).reshape([valid.shape[axis] if i == axis else 1 for i in range(valid.ndim)])
+            score = np.broadcast_to(pos,valid.shape)
+        measured = score[valid]
+        edges = (np.linspace(measured.min(), measured.max(), k+1)[1:-1] if method == 'contrast'
+                 else np.percentile(measured,np.arange(1,k)*100/k))
+        base = np.searchsorted(edges,score,side='right')
+        if method == 'haadf_quantile':
+            score = base  # geodesic/stripe costs on quantile classes, not raw contrast
+    # The editor always receives a 2-D raster (one row for a line scan).
+    v = np.atleast_2d(valid)
+    cuts = []
+    try:
+        labels,cuts = assign_regions(np.atleast_2d(score),v,np.atleast_2d(base),k,{**params,'method':method})
+    except ValueError as exc:
+        # Remain editable even when the support geometry cannot satisfy k,
+        # or the user hasn't finished drawing yet. No tentative science output.
+        warnings.append(str(exc))
+        labels = np.full(v.shape,-1)
+    label_map = np.where(valid_grid,lift(labels.reshape(valid.shape),plane),-1)
     region_series: dict[str, np.ndarray] = {}
     new_masks = dict(pkt.masks)
     area_masks = {}
@@ -137,7 +176,19 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         total[counts[key] == 0] = np.nan
 
     meta = dict(pkt.meta)
-    meta["partition_label_map"] = label_map.astype(float)
+    meta["partition_label_map"] = labels.astype(float)
+    meta["partition_guide"] = np.atleast_2d(guide)
+    from ..spectrum_preview import haadf_coordinate
+    grid = []
+    for a in plane:
+        c = (haadf_coordinate(pkt, a) if h is not None else
+             pkt.coords[a].to_dict() if a in pkt.coords else dict(offset=0., scale=1., unit='px'))
+        grid.append(dict(axis=a, size=sp_shape[axes.index(a)], **c))
+    if len(grid) == 1:
+        grid.insert(0, dict(axis='行', size=1, offset=0., scale=1., unit='px'))
+    meta['partition_grid'] = grid
+    meta["partition_cuts"] = cuts
+    meta["unavailable"] = not (labels >= 0).any()
     meta["partition_count"] = k
     meta["partition_method"] = method
     meta["partition_source"] = pkt
@@ -165,20 +216,23 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
     figs = []
     if isinstance(label_map, np.ndarray) and label_map.ndim == 2:
         display_map = np.where(label_map >= 0, label_map + 1.0, np.nan)
-        base_img = pkt.haadf if (pkt.haadf is not None and pkt.haadf.shape == label_map.shape) else display_map
+        base_img = pkt.meta["partition_guide"]
+        y, x = pkt.meta['partition_grid']
+        grid = {f'{dim}_vals': c['offset'] + np.arange(c['size']) * c['scale'] for dim,c in [('x',x),('y',y)]}
+        grid.update({f'{dim}_label': f"{c['axis']} ({c['unit']})" for dim,c in [('x',x),('y',y)]})
         figs.append(
             make_image_figure(
                 base_img,
                 slot_id="partition_haadf_overlay",
-                title=f"自动分区空间分布叠加图 ({pkt.sample_id})",
+                title=f"分区空间分布叠加图 ({pkt.sample_id})",
                 cmap="magma" if pkt.haadf is not None else "viridis",
-                overlay_mask=display_map,
+                overlay_mask=display_map, **grid,
             )
         )
         figs.append(
             make_image_figure(
                 display_map,
-                slot_id="partition_mask_map",
+                slot_id="partition_mask_map", **grid,
                 title=f"离散分区编号掩膜 (k={pkt.meta.get('partition_count', 3)})",
                 cmap="viridis",
             )
@@ -190,7 +244,7 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
             e_vals,
             pkt.series or {"平均谱": pkt.data},
             slot_id="partition_region_spectra",
-            title=f"各自动分区平均 EELS 谱 ({pkt.sample_id})",
+            title=f"各分区平均 EELS 谱 ({pkt.sample_id})",
             e_label=pkt.axis_label("E"),
             normalize=normalize,
             stack_offset=stack_offset,
@@ -198,8 +252,8 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
     )
 
     counts_summary = {
-        name: f"{100.0 * float(np.mean(m)):.1f}%"
-        for name, m in pkt.masks.items()
+        f'area {i+1}': f"{100 * (label_map == i).sum() / max(1,(label_map >= 0).sum()):.1f}%"
+        for i in range(pkt.meta['partition_count'])
     }
     return figs, counts_summary, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
@@ -207,24 +261,33 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
 register_block(
     BlockDefinition(
         block_id="auto_partition",
-        title="自动分区并提取区域谱",
+        title="分区",
         category="partition",
-        summary="按同谱 HAADF 强度分位数或三维 EELS 谱特征 (SVD+KMeans) 自动划分空间区域，同时输出分区掩膜与各区代表性谱",
+        summary="在共同有效像素上按图像衬度、空间位置或谱形聚类分区；默认四邻接生长。可限定单方向直线，或在原图上拖线/手绘区域。输出独立区域和逐通道有效均谱。",
         produces_desc="输出空间分区图 + 多区域 1D EELS 谱集 [E]",
         requires_all_axes=["E"],
-        requires_min_spatial_dims=2,
+        requires_any_axes=['x','y','z'],
         params=[
             ParamSpec(
                 name="method",
                 label="分区判据",
                 kind="select",
                 tier="heavy",
-                default="haadf_quantile",
+                default="contrast",
                 options=[
+                    {"value": "manual", "label": "手动分区"},
+                    {'value':'contrast','label':'图像衬度（HAADF 优先，缺图用 EELS 均强度）'},
+                    {'value':'spatial_position','label':'按空间位置（不按强度）'},
                     {"value": "haadf_quantile", "label": "同谱 HAADF 衬度分位数分区"},
                     {"value": "spectral_kmeans", "label": "EELS 谱形状聚类 (SVD + K-Means)"},
                 ],
             ),
+            ParamSpec("connected", "每区联通（四邻接）", kind="checkbox", default=True),
+            ParamSpec("one_direction", "单方向直线边界", kind="checkbox", default=False),
+            ParamSpec("direction", "分区方向", kind="select", default="horizontal", options=[
+                {"value":"horizontal","label":"沿图像横向（竖边界）"},{"value":"vertical","label":"沿图像纵向（横边界）"}]),
+            ParamSpec("cuts","直线边界",kind="hidden",default=[]),
+            ParamSpec("polygons","手绘轮廓",kind="hidden",default=[]),
             ParamSpec("n_regions", "分区数量 k", kind="number", tier="heavy", default=3, min_val=2, max_val=5, step=1),
             ParamSpec("normalize", "峰值归一化叠谱 (实时)", kind="checkbox", tier="light", default=False),
             ParamSpec("stack_offset", "纵向瀑布错位间距 (实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=500.0, step=10.0),

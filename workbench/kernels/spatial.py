@@ -201,27 +201,31 @@ def estimate_row_shifts_1d(
 
     max_s = min(int(max_shift), nx // 3)
     # Detrend each row gently to emphasize structural gradients/interfaces
-    detrended = np.zeros_like(img)
+    detrended = np.full_like(img, np.nan)
     for y in range(ny):
         row = img[y]
         finite = np.isfinite(row)
         if np.count_nonzero(finite) < 4:
             continue
         med = np.median(row[finite])
-        clean = np.where(finite, row - med, 0.0)
-        grad = np.gradient(clean)
-        detrended[y] = grad
+        clean = np.where(finite, row - med, np.nan)
+        detrended[y] = np.where(finite, np.gradient(clean), np.nan)
 
     def best_1d_shift(ref_1d: np.ndarray, mov_1d: np.ndarray) -> float:
         best_c, best_d = -2.0, 0
+        def score(r, m):
+            valid = np.isfinite(r) & np.isfinite(m)
+            if valid.sum() < 4: return -2.
+            r,m = r[valid],m[valid]
+            denom = float(np.sqrt(np.dot(r,r)*np.dot(m,m)))
+            return float(np.dot(r,m)/denom) if denom > 1e-12 else -2.
         for d in range(-max_s, max_s + 1):
             x0, x1 = max(0, -d), min(nx, nx - d)
             if x1 - x0 < max(4, nx // 3):
                 continue
             r_seg = ref_1d[x0:x1]
             m_seg = mov_1d[x0 + d : x1 + d]
-            denom = float(np.sqrt(np.dot(r_seg, r_seg) * np.dot(m_seg, m_seg)))
-            c = float(np.dot(r_seg, m_seg) / denom) if denom > 1e-12 else -2.0
+            c = score(r_seg,m_seg)
             if c > best_c:
                 best_c, best_d = c, d
         # Subpixel 3-point parabolic refinement around best_d
@@ -231,8 +235,7 @@ def estimate_row_shifts_1d(
                 x0, x1 = max(0, -dd), min(nx, nx - dd)
                 r_seg = ref_1d[x0:x1]
                 m_seg = mov_1d[x0 + dd : x1 + dd]
-                denom = float(np.sqrt(np.dot(r_seg, r_seg) * np.dot(m_seg, m_seg)))
-                vals.append(float(np.dot(r_seg, m_seg) / denom) if denom > 1e-12 else -2.0)
+                vals.append(score(r_seg,m_seg))
             denom_p = 2.0 * (vals[0] - 2.0 * vals[1] + vals[2])
             if abs(denom_p) > 1e-12 and vals[1] >= vals[0] and vals[1] >= vals[2]:
                 frac = np.clip((vals[0] - vals[2]) / denom_p, -0.5, 0.5)
@@ -241,7 +244,9 @@ def estimate_row_shifts_1d(
 
     shifts = np.zeros(ny, dtype=np.float64)
     if reference_mode == "median_profile":
-        ref_prof = np.nanmedian(detrended, axis=0)
+        ref_prof = np.full(nx,np.nan)
+        supported = np.isfinite(detrended).any(axis=0)
+        ref_prof[supported] = np.nanmedian(detrended[:,supported],axis=0)
         for y in range(ny):
             shifts[y] = best_1d_shift(ref_prof, detrended[y])
     else:

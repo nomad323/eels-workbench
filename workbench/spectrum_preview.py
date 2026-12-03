@@ -16,8 +16,11 @@ from .kernels.npy_io import to_jsonable
 from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
 
 
+OUTPUT_VIEWERS = {'haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'}
+
+
 def supports_preview(block):
-    return block.block_id == "ingest_synchronized" or block.category in ("zlp", "spectral")
+    return block.block_id in OUTPUT_VIEWERS or block.block_id == 'ingest_synchronized' or block.category in ('zlp','spectral')
 
 
 def spatial_axes(pkt):
@@ -82,38 +85,55 @@ def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
                 color_limits=[lo, hi], color_stops=[list(color[:3]) for color in colormaps[cmap](np.linspace(0, 1, 9))])
 
 
-def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5, cache=None):
+def haadf_display_axes(pkt):
     axes = spatial_axes(pkt)
     shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes)
-    if pkt.haadf is None or pkt.haadf.shape != shape or not axes:
+    if pkt.haadf is None or not axes:
         return None
+    if pkt.haadf.shape != shape:
+        axes = [a for a in axes if a != 't']
+        if pkt.haadf.shape != tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes):
+            return None
     # Last two spatial axes form the image; t and other leading axes remain explicit.
     display = [a for a in axes if a != "t"][-2:]
-    if not display:
+    return (axes, display) if display else None
+
+
+def haadf_plane(pkt, indices):
+    layout = haadf_display_axes(pkt)
+    if layout is None:
         return None
+    axes, display = layout
     selection = tuple(indices[a] if a not in display else slice(None) for a in axes)
     image = pkt.haadf[selection]
     if image.ndim == 1:
         image = image[None, :]
-    key = (selection, cmap, percentile)
-    if cache and cache[0][0]() is pkt.haadf and cache[0][1] == key:
-        raster = cache[0][2]
-    else:
-        raster = raster_view(image, cmap=cmap, percentile=percentile)
-        if cache is not None:
-            # The linked crosshair changes without changing the HAADF frame.
-            # One entry per engine; the cache never owns the scientific array.
-            cache[:] = [(ref(pkt.haadf), key, raster)]
     def coordinate(axis):
         return haadf_coordinate(pkt, axis)
     def label(axis):
         original = pkt.axis_label(axis)
         old_unit = pkt.coords[axis].unit if axis in pkt.coords else "px"
         return original.replace(f"({old_unit})", f"({coordinate(axis)['unit']})")
-    return dict(**raster, x_axis=display[-1], y_axis=display[-2] if len(display) == 2 else None,
+    geometry = dict(x_axis=display[-1], y_axis=display[-2] if len(display) == 2 else None,
                 width=image.shape[1], height=image.shape[0],
                 x_coord=coordinate(display[-1]), y_coord=coordinate(display[-2]) if len(display) == 2 else dict(offset=0., scale=1., unit="px"),
                 x_label=label(display[-1]), y_label=label(display[-2]) if len(display) == 2 else "扫描行 (px)")
+    return image, selection, geometry
+
+
+def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5, cache=None):
+    plane = haadf_plane(pkt, indices)
+    if plane is None:
+        return None
+    image, selection, geometry = plane
+    key = (selection, cmap, percentile)
+    if cache and cache[0][0]() is pkt.haadf and cache[0][1] == key:
+        raster = cache[0][2]
+    else:
+        raster = raster_view(image, cmap=cmap, percentile=percentile)
+        if cache is not None:
+            cache[:] = [(ref(pkt.haadf), key, raster)]
+    return {**raster, **geometry}
 
 
 def momentum_preview(pkt, requested, *, include_image=True, params=None, haadf_cache=None):

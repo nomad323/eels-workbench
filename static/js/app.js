@@ -31,7 +31,7 @@ let TREE_LAYOUT_FRAME = 0;
 // Presentation aliases only: IDs, parameters and saved workflows stay unchanged.
 const BLOCK_LABELS = {
   ingest_synchronized: "导入", ingest_zlp_reference: "零峰绑定", zlp_vacuum: "真空零峰", haadf_row_align: "HAADF Align", zlp_energy_align: "ZLP Align",
-  eels_spatial_integrate: "降维", energy_window_map: "能窗成图", auto_partition: "自动分区",
+  eels_spatial_integrate: "降维", energy_window_map: "能窗成图", auto_partition: "分区",
   cross_branch_compare: "分支对比", powerlaw_background: "C·E^(−r)", pearson_background: "Pearson BG",
   fourier_kk_transform: "Fourier / KK", ai_window_advisor: "AI 选窗", export_sink: "终点",
 };
@@ -175,6 +175,7 @@ function applyState(state, preferredNode = null) {
   const kept = new Set(nodes.map(n => n.node_id));
   cancelNodeUpdates((APP_STATE?.nodes || []).filter(n => !kept.has(n.node_id)));
   APP_STATE = state;
+  document.getElementById('recipe-select').value = state.recipe_filename || '';
   renderExportSettings();
   renderScratchTree(nodes);
   renderActiveNode();
@@ -210,6 +211,7 @@ function renderActiveNode() {
   const node = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID);
   const storage = document.getElementById("control-storage");
   storage.appendChild(document.getElementById("dataset-controls"));
+  previousCard?.querySelectorAll('.spectrum-view,.geometry-editor').forEach(view => view.dispose?.());
   root.replaceChildren();
   inspector.replaceChildren(document.getElementById("project-status"));
   if (!node) {
@@ -489,58 +491,81 @@ function element(tag, className = "", text = "") {
   return el;
 }
 
+function hiddenByLinkedPlot(node, fig) {
+  if (!node.linked_figures?.length) return false;
+  const hasImage = node.linked_figures.some(f => f.slot_id === 'linked_haadf');
+  if (['raw_haadf','aligned_haadf_clean','stacked_image','area_image'].includes(fig.slot_id)) return hasImage;
+  return ['spatial_image','spatial_profile','raw_eq_preview','raw_local_eels','zlp_aligned_eq','zlp_aligned_spectra','area_mean_eels'].includes(fig.slot_id);
+}
+
+function figureToolbar(node, fig) {
+  const toolbar = element("div", "fig-toolbar");
+  toolbar.dataset.slotId = fig.slot_id;
+  toolbar.appendChild(element("span", "fig-title", fig.title));
+  ["image", "data", "ppt"].forEach(target => {
+    const group = element("div", "figure-export-group");
+    group.dataset.target = target;
+    const label = element("label", "fig-check-label");
+    const check = document.createElement("input");
+    check.type = "checkbox"; check.dataset.target = target;
+    check.checked = !!fig[target === "ppt" ? "checked" : `${target}_checked`];
+    check.disabled = target === "data" && fig.data_export_available === false;
+    const caption = target === "image" ? "图片" : target === "data" ? "数据" : "PPT";
+    check.setAttribute("aria-label", `${fig.title} 末尾导出${caption}`);
+    label.title = "勾选加入终点自动导出；仅 Play 时执行";
+    label.append(check, element("span", "", caption));
+    group.appendChild(label);
+    if (target !== "ppt") {
+      const button = element("button", `btn figure-${target}-download`, `导出${caption}`);
+      button.type = "button";
+      button.disabled = check.disabled;
+      button.setAttribute("aria-label", `${fig.title} 即时导出${caption}`);
+      button.title = "立即下载此节点图件；不改变流程勾选。格式在图区右上角统一设置";
+      button.onclick = () => downloadFigure(node.node_id, fig.slot_id, target, button);
+      group.appendChild(button);
+    } else {
+      const page = element("input", "figure-page");
+      page.type = "number"; page.min = "1"; page.step = "1"; page.value = String(fig.slide_page || 1);
+      page.setAttribute("aria-label", `${fig.title} PPT 页码`); page.title = "PPT 页码";
+      page.addEventListener("change", () => {
+        if (!page.validity.valid || !page.value) return;
+        check.checked = true;
+        toggleFigureCheck(node.node_id, fig.slot_id, true, Number(page.value), "ppt");
+      });
+      group.appendChild(page);
+    }
+    check.addEventListener("change", () => toggleFigureCheck(node.node_id, fig.slot_id, check.checked,
+      Number(toolbar.querySelector(".figure-page")?.value) || 1, target));
+    toolbar.appendChild(group);
+  });
+  return toolbar;
+}
+
 function appendFigureControls(node, card) {
   const list = element("div", "figures-list multi-figures");
   list.setAttribute("aria-label", "节点图件与逐图导出（非临时局部预览）");
+  const legacy = element('details','legacy-figure-controls');
+  legacy.appendChild(element('summary','','已有静态图件的导出选择'));
   (node.figures || []).forEach(fig => {
+    if (hiddenByLinkedPlot(node,fig)) {
+      if (fig.checked || fig.image_checked || fig.data_checked) {
+        const controls = element('div','linked-export'); controls.dataset.slotId=fig.slot_id;
+        controls.appendChild(figureToolbar(node,fig)); legacy.appendChild(controls);
+      }
+      return;
+    }
     const item = element("div", "fig-item");
     item.dataset.slotId = fig.slot_id;
     const img = element("img", "fig-img");
     img.src = fig.data_url; img.alt = fig.title; img.tabIndex = 0;
     img.addEventListener("click", () => openLightbox(img.src, img.alt, img));
     img.addEventListener("keydown", event => { if (event.key === "Enter") openLightbox(img.src, img.alt, img); });
-    const toolbar = element("div", "fig-toolbar");
-    toolbar.dataset.slotId = fig.slot_id;
-    toolbar.appendChild(element("span", "fig-title", fig.title));
-    ["image", "data", "ppt"].forEach(target => {
-      const group = element("div", "figure-export-group");
-      group.dataset.target = target;
-      const label = element("label", "fig-check-label");
-      const check = document.createElement("input");
-      check.type = "checkbox"; check.dataset.target = target;
-      check.checked = !!fig[target === "ppt" ? "checked" : `${target}_checked`];
-      check.disabled = target === "data" && fig.data_export_available === false;
-      const caption = target === "image" ? "图片" : target === "data" ? "数据" : "PPT";
-      check.setAttribute("aria-label", `${fig.title} 末尾导出${caption}`);
-      label.title = "勾选加入终点自动导出；仅 Play 时执行";
-      label.append(check, element("span", "", caption));
-      group.appendChild(label);
-      if (target !== "ppt") {
-        const button = element("button", `btn figure-${target}-download`, `导出${caption}`);
-        button.type = "button";
-        button.disabled = check.disabled;
-        button.setAttribute("aria-label", `${fig.title} 即时导出${caption}`);
-        button.title = "立即下载此节点图件；不改变流程勾选。格式在图区右上角统一设置";
-        button.onclick = () => downloadFigure(node.node_id, fig.slot_id, target, button);
-        group.appendChild(button);
-      } else {
-        const page = element("input", "figure-page");
-        page.type = "number"; page.min = "1"; page.step = "1"; page.value = String(fig.slide_page || 1);
-        page.setAttribute("aria-label", `${fig.title} PPT 页码`); page.title = "PPT 页码";
-        page.addEventListener("change", () => {
-          if (!page.validity.valid || !page.value) return;
-          check.checked = true;
-          toggleFigureCheck(node.node_id, fig.slot_id, true, Number(page.value), "ppt");
-        });
-        group.appendChild(page);
-      }
-      check.addEventListener("change", () => toggleFigureCheck(node.node_id, fig.slot_id, check.checked,
-        Number(toolbar.querySelector(".figure-page")?.value) || 1, target));
-      toolbar.appendChild(group);
-    });
-    item.append(img, toolbar); list.appendChild(item);
+    const toolbar = figureToolbar(node, fig);
+    item.append(img, toolbar);
+    list.appendChild(item);
   });
-  card.appendChild(list);
+  if (list.childElementCount) card.appendChild(list);
+  if (legacy.childElementCount > 1) card.appendChild(legacy);
 }
 
 function syncFigureToolbar(item, figure) {
@@ -563,7 +588,7 @@ function syncFigureToolbar(item, figure) {
 }
 
 function buildBlockCardDOM(node) {
-  const card = element("article", "block-card" + (node.spectrum_preview ? " linked-view-card" : ""));
+  const card = element("article", "block-card" + (node.spectrum_preview || node.geometry_editor ? " linked-view-card" : ""));
   card.id = `card-${node.node_id}`;
   const shell = element("section", "inspector-shell");
   const panel = element("div", "params-panel");
@@ -580,8 +605,9 @@ function buildBlockCardDOM(node) {
     const datasetControls = document.getElementById("dataset-controls");
     panel.appendChild(datasetControls);
   }
+  if (node.geometry_editor) card.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
   if (node.spectrum_preview) card.appendChild(SpectrumView.create(node,
-    (windows, dragging) => queueFitWindows(node.node_id, windows, dragging)));
+    (windows, dragging) => queueFitWindows(node.node_id, windows, dragging), fig => figureToolbar(node,fig)));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
@@ -906,10 +932,11 @@ async function patchNodeParam(nodeId, patch, isLight) {
       const panel = document.querySelector("#node-inspector .params-panel");
       if (updated && card) {
         const oldSlots = Array.from(card.querySelectorAll(".fig-item")).map(item => item.dataset.slotId);
-        if (JSON.stringify(oldSlots) !== JSON.stringify(updated.figures.map(f => f.slot_id))) {
+        if (JSON.stringify(oldSlots) !== JSON.stringify(updated.figures.filter(f=>!hiddenByLinkedPlot(updated,f)).map(f => f.slot_id))) {
           // Only replace figure widgets: keep parameters, focus, description and scroll intact.
           const viewer = card.querySelector(".spectrum-view");
-          card.replaceChildren(...(viewer ? [viewer] : []));
+          const editor = card.querySelector('.geometry-editor');
+          card.replaceChildren(...[editor,viewer].filter(Boolean));
           if (updated.figures.length) appendFigureControls(updated, card);
           else card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
         }
@@ -1069,7 +1096,7 @@ function renderExportSlides(cartItems) {
   if (!container) return;
   const terminal = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
   const keys = terminal?.params_values?.figure_keys || [];
-  if (keys.length && terminal?.params_values?.selection_mode === "legacy") cartItems = APP_STATE.nodes.flatMap(n => n.figures.map(f => ({ ...f, node_id: n.node_id })))
+  if (keys.length && terminal?.params_values?.selection_mode === "legacy") cartItems = APP_STATE.nodes.flatMap(n => [...n.figures,...(n.linked_figures || [])].map(f => ({ ...f, node_id: n.node_id })))
     .filter(f => keys.includes(`${f.node_id}::${f.slot_id}`));
   container.replaceChildren();
   if (!cartItems.length) {
@@ -1095,6 +1122,9 @@ function renderExportSlides(cartItems) {
         for (let c = 0; c < cols; c++) {
           const cell = element("div", "slide-mock-cell");
           const item = items[cursor++];
+          if (!item.data_url) {
+            cell.textContent = item.title; row.appendChild(cell); continue;
+          }
           const image = document.createElement("img");
           image.src = item.data_url; image.alt = item.title; image.title = item.title;
           image.onclick = () => openLightbox(image.src, image.alt, image);
@@ -1328,8 +1358,9 @@ function renderExportSettings() {
 
 function syncVisibleFigureControls() {
   const node = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
-  document.querySelectorAll("#active-node-root .fig-item").forEach(item => {
-    const figure = node?.figures.find(f => f.slot_id === item.dataset.slotId);
+  const figures = [...(node?.figures || []), ...(node?.linked_figures || [])];
+  document.querySelectorAll("#active-node-root .fig-item, #active-node-root .linked-export").forEach(item => {
+    const figure = figures.find(f => f.slot_id === item.dataset.slotId);
     if (figure) syncFigureToolbar(item, figure);
   });
 }
@@ -1351,12 +1382,14 @@ async function downloadFigure(nodeId, slotId, target, button) {
   button.dataset.exporting = "true";
   button.disabled = true;
   const dataset = rootDatasetSignature();
+  const indices = button.closest('.spectrum-view')?.exportIndices?.();
+  const query = indices ? '&indices=' + encodeURIComponent(JSON.stringify(indices)) : '';
   const task = ProjectStatus.begin(target === "image" ? "正在导出图片…" : "正在导出数据与说明…");
   try {
     await flushExportUpdates();
     if (rootDatasetSignature() !== dataset) throw new Error("数据来源已切换，请重新选择图件");
     const format = APP_STATE?.export_settings?.[`${target}_format`] || (target === "image" ? "png" : "npy");
-    const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}`);
+    const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}${query}`);
     if (!response.ok) throw new Error((await response.json()).detail || "图件数据导出失败");
     downloadBlob(await response.blob(), target === "image" ? `EELS_Figure.${format}` : `EELS_Figure_${format}.zip`);
     task.end(target === "image" ? "已生成图片。" : "已生成数据与说明。");
@@ -1403,35 +1436,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-delete-selected").onclick = () => deleteNode(ACTIVE_NODE_ID);
   document.getElementById("btn-clear-tree").onclick = clearTree;
 
-  document.getElementById("btn-save-recipe").addEventListener("click", async () => {
-    const name = window.prompt("为这条自动线命名：", "我的EELS自动线");
-    if (!name) return;
-    try {
-      await flushFitWindows(ACTIVE_NODE_ID);
-      const res = await apiFetch("/api/recipes/save", {
-        method: "POST",
-        body: JSON.stringify({ name, description: "界面保存的自动线配方" }),
-      });
-      populateRecipes(res.recipes);
-      showToast(`已保存自动线：${res.saved}`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  document.getElementById("recipe-select").addEventListener("change", async (e) => {
-    if (!e.target.value) return;
-    try {
-      const res = await apiFetch("/api/recipes/load", {
-        method: "POST",
-        body: JSON.stringify({ filename: e.target.value }),
-      });
-      applyState(res.state);
-      showToast("已加载自动线配方");
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  bindRecipeLibrary();
 
   document.getElementById("btn-agent-compose").addEventListener("click", async () => {
     const goal = document.getElementById("agent-goal-input").value.trim() || "标准对齐、AI选窗扣背景与自动分区对比";

@@ -45,7 +45,7 @@ class FrameStackTests(unittest.TestCase):
     def test_integer_registration_sums_all_channels_and_companions_without_mutating_input(self):
         pkt = packet()
         before = pkt.data.copy()
-        out = self.compute(pkt)
+        out = self.compute(pkt, trim_empty=False)
         self.assertEqual(out.axes, ["y", "x", "q", "E"])
         self.assertEqual(out.data.shape, (12, 16, 2, 5))
         self.assertEqual(out.haadf.shape, (12, 16))
@@ -78,9 +78,25 @@ class FrameStackTests(unittest.TestCase):
         self.assertEqual(status, "needs_review")
         self.assertIn("NaN", reason)
 
+    def test_default_crop_is_minimal_and_preserves_holes_and_coordinates(self):
+        pkt = packet()
+        pkt.haadf[0,5,5] = np.nan
+        full = self.compute(pkt, trim_empty=False)
+        out = self.compute(pkt)
+        rows,cols = np.where(np.isfinite(full.haadf))
+        ys,xs = slice(rows.min(),rows.max()+1), slice(cols.min(),cols.max()+1)
+        self.assertLess(out.data.size,full.data.size)
+        np.testing.assert_array_equal(out.data,full.data[ys,xs])
+        np.testing.assert_array_equal(out.background,full.background[ys,xs])
+        np.testing.assert_array_equal(out.masks['area'],full.masks['area'][ys,xs])
+        np.testing.assert_array_equal(out.haadf,full.haadf[ys,xs])
+        self.assertTrue(np.isnan(out.haadf).any())
+        np.testing.assert_array_equal(out.axis_values('x'),full.axis_values('x')[xs])
+        np.testing.assert_array_equal(out.axis_values('y'),full.axis_values('y')[ys])
+
     def test_mean_reference_choice_and_light_color_changes(self):
         pkt = packet()
-        out = self.compute(pkt, reference_frame=1, stack_mode="mean")
+        out = self.compute(pkt, reference_frame=1, stack_mode="mean", trim_empty=False)
         shifts = out.meta["frame_stack"]["sample_shifts_px"]
         np.testing.assert_array_equal(shifts, [[-1, 2], [0, 0], [-2, 3]])
         expected = sum(shifted(f, *s) for f, s in zip(pkt.data, shifts)) / 3
@@ -102,7 +118,7 @@ class FrameStackTests(unittest.TestCase):
         np.testing.assert_allclose(out.data, standard.data.transpose(3, 1, 2, 0), equal_nan=True)
         np.testing.assert_allclose(out.background, out.data * .1, equal_nan=True)
         np.testing.assert_allclose(out.haadf, standard.haadf.T, equal_nan=True)
-        self.assertEqual(out.masks["q_area"].shape, (16, 2, 12))
+        self.assertEqual(out.masks['q_area'].shape, (13, 2, 10))
         np.testing.assert_array_equal(out.meta["frame_stack"]["sample_shifts_px"], [[0, 0], [-2, 1], [1, -1]])
         self.assertTrue(STACK.render_fn(out, STACK.default_params(), {})[0])
 
@@ -114,7 +130,7 @@ class FrameStackTests(unittest.TestCase):
         data = np.repeat(h[..., None], 4, axis=-1)
         data[1, 10, 10, 0] = np.nan
         pkt = DataPacket(sample_id="subpixel", axes=["t", "y", "x", "E"], data=data, haadf=h)
-        out = self.compute(pkt)
+        out = self.compute(pkt, trim_empty=False)
         shifts = out.meta["frame_stack"]["sample_shifts_px"]
         np.testing.assert_allclose(shifts[1], offsets[1], atol=.2)
         expected = sum(shifted(f, *s) for f, s in zip(data, shifts))
@@ -156,7 +172,7 @@ class FrameStackTests(unittest.TestCase):
         line_pkt = DataPacket(sample_id="line", axes=["t", "z", "q", "E"],
             data=h[..., None, None] * np.ones((2, 4)), haadf=h, coords={"z": AxisCoord(.2, 1, "nm")})
         out = self.compute(line_pkt)
-        self.assertEqual(out.data.shape, (32, 2, 4))
+        self.assertEqual(out.data.shape, (30, 2, 4))
         np.testing.assert_array_equal(out.meta["frame_stack"]["sample_shifts_px"], [[0, 0], [0, 2]])
         self.assertEqual(len(STACK.render_fn(out, STACK.default_params(), {})[0]), 2)
         image_pkt = pkt.copy_with(modality="HAADF", axes=["t", "y", "x"], data=pkt.haadf,

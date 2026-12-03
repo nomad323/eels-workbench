@@ -33,17 +33,28 @@ def compute(pkt: DataPacket, params, ctx):
     data = masked(source.data)
     haadf = source.haadf
     warnings = list(dict.fromkeys(pkt.warnings + source.warnings))
+    from .spatial_crop import companion_axes
+    non_e = [a for a in source.axes if a != 'E']
+    def mask_for(array):
+        names = companion_axes(source,array,'区域伴随图像')
+        remaining = [a for a in non_e if a in names]
+        return mask.any(axis=tuple(i for i,a in enumerate(non_e) if a not in names)).transpose([remaining.index(a) for a in names])
     if haadf is not None:
-        if haadf.shape == mask.shape:
-            haadf = np.where(mask, haadf, np.nan)
-        else:
+        try:
+            haadf = np.where(mask_for(haadf), haadf, np.nan)
+        except ValueError:
             # No spatial calibration linking the HAADF grid to the partition grid: do not invent one.
             haadf = None
             warnings.append("区域掩膜与 HAADF 网格不同；area 不显示未映射的 HAADF，上游原图保留。")
     if unavailable:
         ctx['output_value_stats'] = ValueStats()  # known all-NaN broadcast; no 4D rescan
         warnings.append(f"area {index} 在当前分区中无有效像素；保留积木与下游设置，暂停该分支。")
-    region_masks = {name: value & mask for name, value in source.masks.items() if value.shape == mask.shape}
+    region_masks = {}
+    for name,value in source.masks.items():
+        try:
+            region_masks[name] = value & mask_for(value)
+        except ValueError:
+            warnings.append(f'掩膜 {name} 网格不匹配，区域输出未沿用。')
     region_masks[f"area {index}"] = mask.copy()
     return source.copy_with(
         data=data, haadf=haadf, masks=region_masks, series={},
@@ -66,7 +77,8 @@ def render(pkt, params, ctx):
     if image.ndim > 2:
         image = reduce_array(image, tuple(range(image.ndim - 2)), 'nanmean')
     if image.ndim == 2:
-        spatial_axes = [ax for ax in pkt.axes if ax != "E"]
+        from .spatial_crop import companion_axes
+        spatial_axes = companion_axes(pkt,pkt.haadf,'HAADF') if pkt.haadf is not None else [ax for ax in pkt.axes if ax != 'E']
         x_axis, y_axis = spatial_axes[-1], spatial_axes[-2]
         figs.append(make_image_figure(image, slot_id="area_image",
                                       title=f"area {index} · HAADF" if pkt.haadf is not None else f"area {index} · mask",

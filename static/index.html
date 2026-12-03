@@ -40,6 +40,7 @@
         <button id="btn-clear-tree" class="btn" type="button">清空</button>
         <select id="recipe-select" aria-label="选择已保存的自动线"></select>
         <button id="btn-save-recipe" class="btn" type="button">保存自动线</button>
+        <button id="btn-manage-recipes" class="btn" type="button">管理自动线</button>
         <details class="agent-composer">
           <summary class="btn">Agent 编排</summary>
           <div class="agent-composer-bar">
@@ -72,6 +73,17 @@
     </section>
     <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
   </div>
+
+  <dialog id="recipe-library" aria-label="管理自动线">
+    <h3>管理已保存的自动线</h3>
+    <select aria-label="要管理的自动线"></select>
+    <button class="btn" data-action="rename">重命名</button> <button class="btn" data-action="delete">删除文件</button>
+    <button class="btn" onclick="this.closest('dialog').close()">关闭</button>
+  </dialog>
+  <dialog id="recipe-save-choice" aria-label="保存已有自动线">
+    <form method="dialog"><p></p><button class="btn" value="overwrite">覆盖原自动线</button>
+      <button class="btn" value="copy">另存为</button> <button class="btn" value="cancel" autofocus>取消</button></form>
+  </dialog>
 
   <!-- Modal 1: Scratch '+' Block Drawer -->
   <div id="drawer-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="drawer-modal-title">
@@ -171,6 +183,8 @@
   <script src="/static/js/workflow-layout.js"></script>
   <script src="/static/js/fit-windows.js"></script>
   <script src="/static/js/spectrum-view.js"></script>
+  <script src="/static/js/geometry-editor.js"></script>
+  <script src="/static/js/recipe-library.js"></script>
   <script src="/static/js/import-ui.js"></script>
   <script src="/static/js/app.js"></script>
 </body>

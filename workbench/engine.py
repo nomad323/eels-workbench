@@ -15,6 +15,8 @@ from .block_spec import BLOCK_REGISTRY, BlockResult
 from .kernels.large_arrays import float64_input
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
+from .spectrum_preview import OUTPUT_VIEWERS, supports_preview
+from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
 
 
@@ -55,6 +57,7 @@ class WorkbenchEngine:
         self.active_dataset: PairedAcquisitionItem | None = None
         self.datasets: dict[str, PairedAcquisitionItem] = {}  # trusted service-side acquisition catalog
         self.export_settings = {"image_format": "png", "data_format": "npy"}
+        self.recipe_filename = None
         self._lock = RLock()
 
     @contextmanager
@@ -62,12 +65,12 @@ class WorkbenchEngine:
         with self._lock:
             # Cache arrays are immutable-by-convention; do not copy experimental cubes.
             snapshot = (deepcopy(self.nodes), list(self.node_order), dict(self.cached_packets),
-                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings))
+                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename)
             try:
                 yield
             except Exception:
                 (self.nodes, self.node_order, self.cached_packets, self.cached_results,
-                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings) = snapshot
+                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename) = snapshot
                 raise
 
     def snapshot(self):
@@ -102,6 +105,7 @@ class WorkbenchEngine:
         return f"area {int(node.params['area_index'])}" if node.block_id == "partition_area" else BLOCK_REGISTRY[node.block_id].title
 
     def _clear(self):
+        self.recipe_filename = None
         self.nodes.clear()
         self.node_order.clear()
         self.cached_packets.clear()
@@ -361,6 +365,10 @@ class WorkbenchEngine:
             if node.block_id == "cross_branch_compare" and "ref_node_id" in new_params:
                 new_params = {**new_params, "ref_node_ids": [new_params["ref_node_id"]] if new_params["ref_node_id"] else []}
                 new_params.pop("ref_node_id")
+            if node.block_id == 'auto_partition' and ('n_regions' in new_params or 'direction' in new_params):
+                new_params = {'cuts': [], **new_params}
+            if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
+                new_params = {**new_params, 'retired_edge_mode': False}
             specs = {p.name: p for p in BLOCK_REGISTRY[node.block_id].params}
             heavy, changed = False, False
             for key, value in new_params.items():
@@ -383,6 +391,17 @@ class WorkbenchEngine:
             self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
             return {"mode": "heavy_subtree", "recomputed_nodes": self.execute_dirty()}
 
+    def geometry_editor(self, node_id):
+        from .spectrum_preview import raster_view
+        with self._lock:
+            node = self.nodes[node_id]
+            if node.block_id != 'auto_partition':
+                raise ValueError('此节点没有分区编辑器')
+            meta = self.cached_packets[node_id].meta
+            image = meta['partition_guide']
+            return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'],
+                    'image':raster_view(image,cmap='magma')['data_url'],'shape':list(image.shape)}
+
     def spectrum_preview(self, node_id, indices=None, primary_windows=None):
         from .spectrum_preview import local_curve, select_indices, spectrum_preview, supports_preview
         with self._lock:
@@ -391,11 +410,13 @@ class WorkbenchEngine:
             if not supports_preview(definition):
                 raise ValueError("此积木不支持局部谱预览")
             packet = self.cached_packets[node_id]
-            raw = self.cached_packets[node.parent_id] if node.parent_id else packet
+            output_view = node.block_id in OUTPUT_VIEWERS
+            raw = self.cached_packets[node.parent_id] if node.parent_id and not output_view else packet
             selected = select_indices(packet, indices or {})
             params = deepcopy(node.params)
-            base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id), params=params,
-                                    momentum_map=definition.block_id == "ingest_synchronized",
+            params.setdefault('haadf_cmap',params.get('cmap','magma'))
+            base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id) and not output_view, params=params,
+                                    momentum_map=output_view or definition.block_id == 'ingest_synchronized',
                                     haadf_cache=self._haadf_preview_cache)
             pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
             scope_note = "；Pearson 使用上游均谱拟合形状，再按当前位置缩放（与正式计算一致）" if pooled_pearson else ""
@@ -512,7 +533,8 @@ class WorkbenchEngine:
         if node.block_id == "export_sink":
             parent = next((packets[nid] for nid in self._dependencies(node) if nid in packets and not packets[nid].meta.get("unavailable")), parent)
         unavailable = [dep for dep in self._dependencies(node) if packets.get(dep) is not None and packets[dep].meta.get("unavailable")]
-        if unavailable and node.block_id != "export_sink":
+        own_area = node.block_id == 'partition_area' and 'partition_area_masks' in parent.meta
+        if unavailable and node.block_id != 'export_sink' and not own_area:
             reason = "上游节点暂停或待配置: " + ", ".join(unavailable)
             output = parent.copy_with(meta={**parent.meta, "unavailable": True}, warnings=parent.warnings + [reason])
             return BlockResult(output, [], {}, "needs_review", reason)
@@ -605,6 +627,16 @@ class WorkbenchEngine:
                     figures.append(obj)
                     if obj["checked"] or obj["image_checked"] or obj["data_checked"]:
                         export_items.append({**obj, "node_id": nid, "node_title": self._title(node)})
+            linked = []
+            if result:
+                for slot,title in linked_output.slots(node.block_id,result.packet).items():
+                    obj = dict(slot_id=slot, title=title, checked=slot in node.checked_figures,
+                               slide_page=node.checked_figures.get(slot,1), data_export_available=True,
+                               image_checked='image' in node.checked_exports.get(slot,()),
+                               data_checked='data' in node.checked_exports.get(slot,()))
+                    linked.append(obj)
+                    if obj['checked'] or obj['image_checked'] or obj['data_checked']:
+                        export_items.append({**obj,'node_id':nid,'node_title':self._title(node)})
             parent = self.cached_packets.get(node.parent_id)
             values = dict(node.params)
             blocked = (self._descendants_of(nid) | {nid, node.parent_id}
@@ -631,6 +663,8 @@ class WorkbenchEngine:
                             spec["max_val"] = length - 1 if control == "start" else length
                             if axis == "z" and "x" not in parent.axes:
                                 spec["label"] = spec["label"].replace("z", "x", 1)
+                if node.block_id == 'auto_partition' and spec['name']=='direction' and not values.get('one_direction'):
+                    spec['kind']='hidden'
                 if spec["kind"] in ("node_ref", "node_refs"):
                     spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
                         (node.block_id != "zlp_energy_align" or
@@ -651,6 +685,9 @@ class WorkbenchEngine:
                 elif spec["kind"] == "figure_refs":
                     spec["options"] = [{"value": f"{other}::{fig.slot_id}", "label": f"{self._title(self.nodes[other])} · {fig.title}"}
                                        for other, res in self.cached_results.items() for fig in res.figures]
+                    spec['options'] += [dict(value=f'{other}::{slot}', label=f'{self._title(self.nodes[other])} · {title}')
+                                        for other,res in self.cached_results.items()
+                                        for slot,title in linked_output.slots(self.nodes[other].block_id,res.packet).items()]
                     available = {option["value"] for option in spec["options"]}
                     spec["options"] += [{"value": key, "label": f"失效图件: {key}"} for key in node.params.get("figure_keys", []) if key not in available]
                 elif spec["name"] == "align_dim" and parent is not None:
@@ -670,7 +707,9 @@ class WorkbenchEngine:
                            if defn.is_root and self.active_dataset else None,
                 "params_schema": schema, "params_values": to_jsonable(values),
                 "spectrum_preview": bool(result and "E" in result.packet.axes and
-                                         (defn.block_id == "ingest_synchronized" or defn.category in ("zlp", "spectral"))),
+                                         supports_preview(defn) and (node.block_id not in OUTPUT_VIEWERS or not result.packet.meta.get('unavailable'))),
+                'linked_figures': linked,
+                'geometry_editor': bool(result and node.block_id=='auto_partition' and values['method']=='manual' and 'partition_guide' in result.packet.meta),
                 "window_editor": to_jsonable(result.packet.meta.get("window_editor"))
                                  if result and any(p.name == "primary_windows" for p in defn.params) else None,
                 "axes": result.packet.axes if result else [], "shape": list(result.packet.data.shape) if result else [],
@@ -681,7 +720,7 @@ class WorkbenchEngine:
                 "metrics": to_jsonable(result.metrics) if result else {}, "figures": figures,
                 "claim_check": self._claim_check(nid, result.packet) if result else {},
             })
-        return {"active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
+        return {"recipe_filename":self.recipe_filename, "active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
                 "nodes": nodes_ui, "export_settings": dict(self.export_settings),
                 "export_cart": sorted(export_items, key=lambda x: (x["slide_page"], x["node_id"]))}
 
@@ -705,16 +744,46 @@ class WorkbenchEngine:
             return {"schema": "eels-scratch-workflow-v1", "name": name, "description": description,
                     "export_settings": dict(self.export_settings), "nodes": [self.nodes[nid].to_dict() for nid in self._topological_order()]}
 
-    def save_recipe(self, name, description=""):
-        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name).strip("_") or "recipe"
-        target = self.recipes_dir / f"{slug}.workflow.json"
-        target.write_text(json.dumps(self.export_recipe_dict(name, description), indent=2, ensure_ascii=False), encoding="utf-8")
-        return target
+    def save_recipe(self, name, description='', overwrite=None):
+        with self._lock:
+            if overwrite:
+                if overwrite != self.recipe_filename:
+                    raise ValueError('仅允许明确覆盖当前载入的自动线')
+                target = recipe_files.checked(self.recipes_dir, overwrite)
+                original = json.loads(target.read_text(encoding='utf-8'))
+                name,description = original.get('name',name),original.get('description',description)
+            else:
+                target = self.recipes_dir / recipe_files.filename(name)
+            recipe_files.write_json(target,self.export_recipe_dict(name,description),replace=bool(overwrite))
+            self.recipe_filename = target.name
+            return target
+
+    def manage_recipe(self, filename, new_name=None):
+        with self._lock:
+            old = recipe_files.checked(self.recipes_dir,filename)
+            if new_name is None:
+                old.unlink()
+                target = None
+            else:
+                target = self.recipes_dir / recipe_files.filename(new_name)
+                data = json.loads(old.read_text(encoding='utf-8'))
+                recipe_files.write_json(target,{**data,'name':new_name},replace=target==old)
+                if target != old: old.unlink()
+            if self.recipe_filename == filename:
+                self.recipe_filename = target.name if target else None
+            return self.recipe_filename
+
+    def load_recipe_file(self, filename):
+        with self._lock:
+            path = recipe_files.checked(self.recipes_dir,filename)
+            self.load_recipe_dict(json.loads(path.read_text(encoding='utf-8')))
+            self.recipe_filename = filename
 
     def list_recipes(self):
         out = []
         for path in sorted(self.recipes_dir.glob("*.workflow.json")):
             try:
+                if path.is_symlink(): continue
                 data = json.loads(path.read_text(encoding="utf-8"))
                 out.append({"filename": path.name, "name": data.get("name", path.stem), "description": data.get("description", ""),
                             "node_count": len(data.get("nodes", []))})
@@ -731,7 +800,19 @@ class WorkbenchEngine:
             self.export_settings = {"image_format": "png", "data_format": "npy"}
             self.update_export_settings(recipe.get("export_settings", {}))
             for raw in raw_nodes:
-                node = self._create_node(raw["block_id"], raw.get("parent_id"), raw.get("params", {}), raw["node_id"])
+                params = dict(raw.get('params',{}))
+                if raw['block_id'] in ('haadf_row_align','frame_stack'):
+                    params.setdefault('trim_empty',False)  # old recipes depend on the old grid
+                if raw['block_id']=='haadf_row_align':
+                    if params.get('ref_mode') in ('boundary','manual'):
+                        params['ref_mode'] = 'median_profile'
+                        params['retired_edge_mode'] = True
+                    params.pop('edge_points',None)
+                    params.pop('edge_index',None)
+                if raw['block_id']=='auto_partition':
+                    params.setdefault('connected',False)
+                    params.setdefault('method','haadf_quantile')
+                node = self._create_node(raw['block_id'],raw.get('parent_id'),params,raw['node_id'])
                 node.checked_figures = {str(k): int(v) for k, v in raw.get("checked_figures", {}).items()}
                 for slot, kinds in raw.get("checked_exports", {}).items():
                     if not isinstance(kinds, list) or set(kinds) - {"image", "data"}:
@@ -781,7 +862,13 @@ class WorkbenchEngine:
                 results[nid] = result
             if result.status == "needs_review" and result.status_reason:
                 warnings.append(f"[{self._title(node)}] {result.status_reason}")
-            for fig in result.figures:
+            export_figures = list(result.figures)
+            for slot in linked_output.slots(node.block_id,result.packet):
+                selected = slot in node.checked_figures if figure_keys is None else f'{nid}::{slot}' in figure_keys
+                if selected:
+                    export_figures.append(linked_output.make_export(node.block_id,result.packet,node.params,slot,
+                        (slots or {}).get(slot,{'png','svg','pptx','html'})))
+            for fig in export_figures:
                 selected = fig.slot_id in node.checked_figures if figure_keys is None else f"{nid}::{fig.slot_id}" in figure_keys
                 if selected:
                     page = node.checked_figures.get(fig.slot_id, 1)

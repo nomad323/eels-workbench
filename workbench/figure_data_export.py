@@ -12,6 +12,8 @@ import numpy as np
 from scipy.io import savemat
 
 from .block_spec import BLOCK_REGISTRY
+from . import linked_output
+from .kernels.large_arrays import check_dense_work
 from .kernels.npy_io import to_jsonable
 
 
@@ -59,8 +61,8 @@ def write_figure_data(archive, stem, figure, formats, context):
     for key, array in arrays.items():
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,62}", key):
             raise ValueError(f"无效的 MAT 变量名: {key}")
-        if array.dtype.kind not in "biuf" or array.ndim not in (1, 2):
-            raise ValueError(f"图件数组 {key} 必须是一维或二维实数数组")
+        if array.dtype.kind not in 'biuf' or array.ndim < 1:
+            raise ValueError(f'导出数组 {key} 必须是实数数组')
     description = figure.data_description
     metadata = {
         "schema": "eels-figure-data-v1", "slot_id": figure.slot_id,
@@ -80,6 +82,9 @@ def write_figure_data(archive, stem, figure, formats, context):
             "图像 data 的行对应 y、列对应 x，原点在上方；显示色标不改变导出 data。",
         ],
     }
+    if description.get('kind') == 'eels_field':
+        metadata['notes'] = ['data 为该节点全部位置的 EELS，非当前光标谱；axis_* 给出各维坐标，含区域外 NaN。',
+            'TXT 按 C 顺序排列前导索引，末轴为列（一维向量单列）；按 arrays 中的 shape 恢复。']
     if "npy" in formats:
         primary = next((key for key in ("data", "curve_1", "after") if key in arrays), next(iter(arrays)))
         for key, array in arrays.items():
@@ -93,6 +98,10 @@ def write_figure_data(archive, stem, figure, formats, context):
     if "mat" in formats:
         # savemat needs seeking. Spill to the session temporary disk, not a
         # second full archive-sized heap buffer; HTTP sends only complete ZIPs.
+        largest = max(a.nbytes for a in arrays.values())
+        if largest >= 2**31 - 1024:
+            raise ValueError('单变量超过 MAT v5 兼容范围；请用 NPY 保留完整数据')
+        check_dense_work(2 * largest, 'MAT v5 序列化（大数组可用 NPY）')
         with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as fp:
             savemat(fp, arrays, appendmat=False, oned_as="column", do_compression=False)
             fp.seek(0)
@@ -104,44 +113,48 @@ def write_figure_data(archive, stem, figure, formats, context):
                 fp.write("# eels-figure-data-v1; see same-stem JSON for meanings, units and provenance\n")
                 line = 1
                 for key, array in arrays.items():
-                    matrix = array.reshape(-1, 1) if array.ndim == 1 else array
+                    columns = array.shape[-1] if array.ndim > 1 else 1
+                    rows = array.size // columns if columns else 0
                     fp.write(f"# array: {key}; shape: {list(array.shape)}; dtype: {array.dtype}\n")
                     metadata["arrays"][key].update(txt_data_start_line=line + 1,
-                                                   txt_rows=matrix.shape[0], txt_columns=matrix.shape[1])
+                                                   txt_rows=rows, txt_columns=columns)
                     fmt = "%d" if array.dtype.kind in "biu" else "%.17g"
-                    np.savetxt(fp, matrix, fmt=fmt, delimiter="\t")
-                    line += 1 + matrix.shape[0]
+                    for idx in np.ndindex(array.shape[:-2]):
+                        plane = array[idx]
+                        np.savetxt(fp, plane, fmt=fmt, delimiter='\t')
+                    line += 1 + rows
     archive.writestr(f"{stem}.json", json.dumps(to_jsonable(metadata), ensure_ascii=False, indent=2, allow_nan=False))
 
 
-def figure_image_export(engine, node_id, slot_id, image_format):
+def _get_figure(engine, node_id, slot, fmt, indices=None):
+    node = engine.nodes[node_id]
+    result = engine.cached_results[node_id]
+    if slot in (linked_output.HAADF, linked_output.EELS):
+        return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices)
+    for fig in result.figures:
+        if fig.slot_id == slot:
+            return fig
+    raise KeyError(slot)
+
+
+def figure_image_export(engine, node_id, slot_id, image_format, indices=None):
     if image_format not in {"png", "svg"}:
         raise ValueError("图片导出仅支持 png / svg")
     frozen = engine.snapshot()
-    if node_id not in frozen.nodes:
-        raise KeyError(node_id)
-    result = frozen.cached_results.get(node_id)
-    figure = next((f for f in result.figures if f.slot_id == slot_id), None) if result else None
-    if figure is None:
-        raise KeyError(slot_id)
+    figure = _get_figure(frozen,node_id,slot_id,image_format,indices)
     payload = figure.png_bytes if image_format == "png" else figure.svg_bytes
     if not payload:
         raise ValueError("图件未提供此图片格式")
     return payload
 
 
-def build_figure_data_export(engine, node_id, slot_id, data_format, *, destination=None):
+def build_figure_data_export(engine, node_id, slot_id, data_format, *, destination=None, indices=None):
     """Export one cached, committed figure; no endpoint or PPT checkbox required."""
     if data_format not in DATA_FORMATS:
         raise ValueError("数值导出格式仅支持 mat / txt / npy")
     frozen = engine.snapshot()
-    if node_id not in frozen.nodes:
-        raise KeyError(node_id)
-    result = frozen.cached_results.get(node_id)
-    figure = next((f for f in result.figures if f.slot_id == slot_id), None) if result else None
-    if figure is None:
-        raise KeyError(slot_id)
-    context = figure_context(frozen, node_id, result)
+    figure = _get_figure(frozen,node_id,slot_id,data_format,indices)
+    context = figure_context(frozen, node_id, frozen.cached_results[node_id])
     stem = f"{safe_name(node_id)}_{safe_name(slot_id)}"
     buf = io.BytesIO() if destination is None else destination
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:

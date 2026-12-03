@@ -12,6 +12,8 @@ const assets = {
   '/': 'static/index.html',
   '/static/styles/index.css': 'static/styles/index.css',
   '/static/js/app.js': 'static/js/app.js',
+  '/static/js/geometry-editor.js':'static/js/geometry-editor.js',
+  '/static/js/recipe-library.js':'static/js/recipe-library.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
   '/static/js/fit-windows.js': 'static/js/fit-windows.js',
   '/static/js/spectrum-view.js': 'static/js/spectrum-view.js',
@@ -115,6 +117,8 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
         block_id: body.block_id, summary: 'EELS：零峰校准；色散信号：逐动量点归零。' };
       state.nodes.push(added);
       result = { state, added_node_id: added.node_id };
+    } else if (url.endsWith('/geometry-editor')) {
+      result={shape:[36,48],image:figure('guide').data_url,cuts:[.5],axis:1,lines:[Array(36).fill(15)]};
     } else if (url.endsWith('/spectrum')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
       const indices = { y: body.indices?.y ?? body.y ?? 18, x: body.indices?.x ?? body.x ?? 24 };
@@ -187,6 +191,87 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
   if (initialNode) await page.locator(`.workflow-node[data-node-id="${initialNode}"]`).click();
   return { page, requests };
 }
+
+test('linked geometry plots replace duplicate images and export from the displayed position',async t=>{
+  const {page}=await openFixture(t,undefined,state=>{
+    Object.assign(state.nodes[1],{block_id:'haadf_row_align',spectrum_preview:true,
+      figures:[figure('aligned_haadf_clean'),figure('haadf_shift_trace')],
+      linked_figures:['linked_haadf','linked_eels'].map(slot_id=>({slot_id,title:slot_id}))});
+  });
+  await page.locator('.haadf-marker').waitFor({state:'attached'});
+  assert.equal(await page.locator('.geometry-editor').count(),0);
+  assert.equal(await page.locator('.fig-item .fig-img').count(),1);
+  assert.equal(await page.locator('.fig-item').getAttribute('data-slot-id'),'haadf_shift_trace');
+  const path='**/figures/linked_eels/export?*';
+  await page.route(path,route=>route.fulfill({body:'synthetic export'}));
+  const request=page.waitForRequest(r=>r.url().includes('/figures/linked_eels/export?'));
+  await page.locator('.spectrum-panel .figure-data-download').click();
+  const url=new URL((await request).url());
+  assert.equal(url.searchParams.get('format'),'npy');
+  assert.ok(Number.isInteger(JSON.parse(url.searchParams.get('indices')).x));
+});
+
+test('freehand region uses cropped raster coordinates even with viewport letterboxing',async t=>{
+  const {page}=await openFixture(t,undefined,state=>{
+    Object.assign(state.nodes[3],{block_id:'auto_partition',geometry_editor:true,params_values:{method:'manual',n_regions:2}});
+  },'root');
+  await page.locator('.workflow-node[data-node-id="partition"]').click();
+  const svg=page.locator('.geometry-editor svg');await svg.waitFor();
+  await svg.evaluate(el=>{el.style.width='340px';el.style.height='130px';});await svg.scrollIntoViewIfNeeded();
+  const points=await svg.locator('g').evaluate(g=>[[.1,.1],[.8,.1],[.8,.7],[.1,.7]].map(([x,y])=>{
+    const p=new DOMPoint(x,y).matrixTransform(g.getScreenCTM());return [p.x,p.y];}));
+  const req=page.waitForRequest(r=>r.url().endsWith('/params'));
+  await page.mouse.move(...points[0]);await page.mouse.down();for(const p of points.slice(1))await page.mouse.move(...p);await page.mouse.up();
+  const [poly]=(await req).postDataJSON().params.polygons;
+  assert.ok(Math.abs(poly[0][0]-.1)<.01 && Math.abs(poly[0][1]-.1)<.01);
+  assert.ok(Math.abs(poly.at(-1)[0]-.1)<.01 && Math.abs(poly.at(-1)[1]-.7)<.01);
+});
+
+test('saved recipe prompts before overwriting; manage without loading a second workflow', async t=>{
+  const {page}=await openFixture(t,undefined,()=>{},'root');
+  const files=['原线','另一条'].map(name=>({name,filename:name+'.workflow.json',node_count:1}));
+  await page.evaluate(items=>populateRecipes(items),files);
+  const actions=[];
+  await page.route('**/api/recipes/**',async route=>{
+    const action=route.request().url().split('/').pop(), p=route.request().postDataJSON(); actions.push([action,p]);
+    if(action==='load')return route.fulfill({json:{state:await page.evaluate(filename=>({...APP_STATE,recipe_filename:filename}),p.filename)}});
+    if(action==='save')return route.fulfill({json:{saved:p.overwrite||p.name+'.workflow.json',recipes:files}});
+    return route.fulfill({json:{recipe_filename:files[0].filename,recipes:files.slice(0,1)}});
+  });
+  await page.locator('#recipe-select').selectOption(files[0].filename);
+  await page.waitForFunction(()=>APP_STATE.recipe_filename);
+  await page.locator('#btn-save-recipe').click();await page.locator('#recipe-save-choice button[value="cancel"]').click();
+  assert.deepEqual(actions.map(a=>a[0]),['load']);
+  await page.locator('#btn-save-recipe').click();const saved=page.waitForResponse(r=>r.url().endsWith('/save'));
+  await page.getByText('覆盖原自动线',{exact:true}).click();await saved;
+  assert.equal(actions.at(-1)[1].overwrite,files[0].filename);
+  await page.locator('#btn-manage-recipes').click();await page.locator('#recipe-library select').selectOption(files[1].filename);
+  page.once('dialog',dialog=>dialog.accept());const deleted=page.waitForRequest(r=>r.url().endsWith('/delete'));
+  await page.getByText('删除文件',{exact:true}).click();assert.equal((await deleted).postDataJSON().filename,files[1].filename);
+  assert.equal(actions.filter(a=>a[0]==='load').length,1);
+});
+
+test('geometry previews stay silent off-card; a band drag and plus each commit once', async t=>{
+  const {page,requests}=await openFixture(t,undefined,state=>{
+    Object.assign(state.nodes[1],{block_id:'haadf_row_align',spectrum_preview:true});
+    Object.assign(state.nodes[3],{geometry_editor:true,block_id:'auto_partition',params_values:{method:'manual',one_direction:true,n_regions:2}});
+  },'root');
+  const calls=()=>requests.filter(([,u])=>u.endsWith('/geometry-editor')||u.endsWith('/spectrum')).length;
+  assert.equal(calls(),0);
+  await page.locator('[data-node-id="align"].workflow-node').click();
+  await page.locator('.spectrum-status').filter({hasText:'局部 EELS'}).waitFor();
+  assert.equal(await page.locator('.geometry-editor').count(),0);
+  await page.locator('[data-node-id="partition"].workflow-node').click();
+  const editor=page.locator('.geometry-editor svg');await editor.waitFor();await editor.scrollIntoViewIfNeeded();
+  const r=await editor.boundingBox();await page.mouse.move(r.x+r.width/2,r.y+r.height/2);await page.mouse.down();
+  await page.mouse.move(r.x+r.width*.7,r.y+r.height/2,{steps:5});
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  const sent=page.waitForRequest(req=>req.url().endsWith('/params'));await page.mouse.up();assert.ok((await sent).postDataJSON().params.cuts[0]>.65);
+  await page.waitForFunction(()=>APP_STATE.nodes.find(n=>n.node_id==='partition').params_values.cuts?.[0]>.65);
+  const add=page.waitForRequest(req=>req.url().endsWith('/params'));await page.getByText('＋ 边界',{exact:true}).click();assert.equal((await add).postDataJSON().params.n_regions,3);
+  await page.waitForFunction(()=>APP_STATE.nodes.find(n=>n.node_id==='partition').params_values.n_regions===3);
+  await page.locator('[data-node-id="root"].workflow-node').click(); const before=calls();await page.waitForTimeout(300);assert.equal(calls(),before);
+});
 
 async function assertFits(page) {
   const sizes = await page.evaluate(() => ({
@@ -436,7 +521,7 @@ test('drawer has merged image/background groups, zero/far sections, ordered oper
   await page.getByRole('button', {name:'在 HAADF 对齐 后追加或分叉',exact:true}).click();
   await page.locator('#drawer-modal.open').waitFor();
   assert.deepEqual(await page.locator('#drawer-cat-tabs button').allTextContents(), ['图像处理','背底扣除','物理量计算']);
-  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','降维','自动分区']);
+  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','降维','分区']);
   assert.equal(await page.getByRole('button', {name:/全部类别|全部选项|导出篮/}).count(), 0);
   await page.locator('#drawer-cat-tabs').getByRole('button', {name:'背底扣除',exact:true}).click();
   assert.equal(await page.locator('.drawer-add').count(), 9);

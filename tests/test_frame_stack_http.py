@@ -69,7 +69,7 @@ class FrameStackHTTPTests(unittest.TestCase):
                     nid = added["added_node_id"]
                     ui = next(n for n in added["state"]["nodes"] if n["node_id"] == nid)
                     self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
-                    self.assertEqual(ui["shape"], [12, 16, 2, 5])
+                    self.assertEqual(ui['shape'], [10, 13, 2, 5])
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
                     output = engine.cached_packets[nid]
                     figures = engine.cached_results[nid].figures
@@ -84,6 +84,12 @@ class FrameStackHTTPTests(unittest.TestCase):
                                 actual = np.load(io.BytesIO(archive.read(metadata["arrays"][key]["npy_file"])), allow_pickle=False)
                                 np.testing.assert_array_equal(actual, array)
                             self.assertIsNone(archive.testzip())
+                    self.assertEqual({f['slot_id'] for f in ui['linked_figures']},{'linked_eels','linked_haadf'})
+                    request('/api/endpoints', {})
+                    request(f'/api/nodes/{nid}/check-figure',{'slot_id':'linked_eels','checked':True,'target':'data'})
+                    with zipfile.ZipFile(io.BytesIO(request('/api/play',{},binary=True))) as archive:
+                        field = next(name for name in archive.namelist() if name.endswith('_linked_eels.npy'))
+                        np.testing.assert_array_equal(np.load(io.BytesIO(archive.read(field))),output.data)
                     before = engine.export_recipe_dict()
                     with self.assertRaises(HTTPError) as error:
                         request(f"/api/nodes/{nid}/params", {"params": {"reference_frame": 99}}, "PATCH")

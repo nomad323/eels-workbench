@@ -237,14 +237,20 @@ def make_image_figure(
         im = ax.imshow(plot_data, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto", extent=extent, interpolation="nearest")
 
     if overlay_mask is not None and overlay_mask.shape == image.shape:
-        ax.contour(
-            overlay_mask,
-            levels=np.unique(overlay_mask[np.isfinite(overlay_mask)]),
-            colors=["#F59E0B", "#10B981", "#EF4444", "#3B82F6"],
-            linewidths=1.1,
-            extent=extent,
-            origin="upper",
-        )
+        # Draw class changes on pixel edges, not contours through class centers.
+        # Use the same (possibly cropped or descending) extent as the raster.
+        from matplotlib.collections import LineCollection
+        left, right, bottom, top = im.get_extent()
+        xe, ye = np.linspace(left, right, nx + 1), np.linspace(top, bottom, ny + 1)
+        for vertical, a, b in ((True, overlay_mask[:, :-1], overlay_mask[:, 1:]),
+                               (False, overlay_mask[:-1], overlay_mask[1:])):
+            r, c = np.nonzero(np.isfinite(a) & np.isfinite(b) & (a != b))
+            if vertical:
+                start, stop = (xe[c+1], ye[r]), (xe[c+1], ye[r+1])
+            else:
+                start, stop = (xe[c], ye[r+1]), (xe[c+1], ye[r+1])
+            segments = np.stack((np.column_stack(start), np.column_stack(stop)), axis=1)
+            ax.add_collection(LineCollection(segments, colors='#10B981', linewidths=1.1), autolim=False)
 
     if highlight_row is not None and 0 <= highlight_row < ny:
         y_pos = float(y_vals[highlight_row]) if y_vals is not None and len(y_vals) > highlight_row else float(highlight_row)
