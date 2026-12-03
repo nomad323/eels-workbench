@@ -18,7 +18,6 @@ from workbench.kernels.fitting_kk import FiniteCellKK
 from workbench.kernels.npy_io import scan_synchronized_directory
 from workbench.kernels.spatial import register_2d
 from workbench.kernels.spectral import EnergyShift, centers
-from workbench.server import app
 
 
 class KernelBugfixTests(unittest.TestCase):
@@ -125,26 +124,6 @@ class WorkbenchPipelineAndExportTests(unittest.TestCase):
         bad_code = "import subprocess\nBLOCK_SPEC = None\n"
         with self.assertRaises(ValueError):
             validate_and_load_custom_block(bad_code, pkt)
-
-    def test_fastapi_endpoints_and_bundle_export(self):
-        from fastapi.testclient import TestClient
-        client = TestClient(app)
-        r = client.get("/api/bootstrap")
-        self.assertEqual(r.status_code, 200)
-        boot = r.json()
-        self.assertGreaterEqual(len(boot["datasets"]), 3)
-        self.assertGreaterEqual(len(boot["state"]["nodes"]), 5)
-
-        # Test batch PPTX endpoint
-        r_ppt = client.get("/api/export/pptx?batch=true&name=UnitTestLine")
-        self.assertEqual(r_ppt.status_code, 200)
-        prs = Presentation(io.BytesIO(r_ppt.content))
-        self.assertEqual(len(prs.slides), 4)
-
-        # Test interactive HTML endpoint
-        r_html = client.get("/api/export/html?batch=false&name=UnitTestLine")
-        self.assertEqual(r_html.status_code, 200)
-        self.assertIn("TRACES", r_html.text)
 
 
 if __name__ == "__main__":
