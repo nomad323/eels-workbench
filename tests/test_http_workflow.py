@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -100,6 +101,112 @@ class WorkflowHTTPTests(unittest.TestCase):
             invalid.exception.close()
         finally:
             self.engine.load_recipe_dict(recipe)
+
+    @unittest.skipUnless(os.getenv('EELS_TEST_LARGE_HTTP') == '1', 'opt-in multi-GiB Linux disk test')
+    def test_reported_shape_over_real_multipart_and_pooling(self):
+        """Run explicitly on Linux with >= 9 GiB free disk; never upload experimental data."""
+        import resource
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            shape = (40, 100, 130, 1028)
+            source = folder / 'Acquire Synchronized EELS Image 777.npy'
+            companion = folder / 'Acquire Synchronized HAADF 777.npy'
+            data = np.lib.format.open_memmap(source, mode='w+', shape=shape, dtype=np.float32)
+            data[:2, :2, 0, 0] = [[1., 2.], [3., 4.]]
+            data[1, 1, -1, -1] = np.inf
+            del data
+            np.save(companion, np.ones(shape[:2], dtype=np.uint16))
+            boundary = 'workbench-full-size-synthetic'
+            def header(path):
+                return f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="case/{path.name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+            ending = f'--{boundary}--\r\n'.encode()
+            files = (source, companion)
+            def body():
+                for path in files:
+                    yield header(path)
+                    with path.open('rb') as fp:
+                        while chunk := fp.read(1 << 20):
+                            yield chunk
+                    yield b'\r\n'
+                yield ending
+            size = sum(len(header(p)) + p.stat().st_size + 2 for p in files) + len(ending)
+            request = Request(self.origin + '/api/imports/upload-directory', data=body(), headers={
+                'Content-Type': f'multipart/form-data; boundary={boundary}', 'Content-Length': str(size)})
+            engine = WorkbenchEngine(folder)
+            session = folder / 'session'; session.mkdir()
+            with patch.multiple(self.module, DATA_DIR=session, IMPORT_QUEUE=None, engine=engine):
+                # Limit private-data growth, not file mappings. A regression must
+                # fail this test rather than ask the host OOM killer to intervene.
+                soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+                line = next(s for s in Path('/proc/self/status').read_text().splitlines() if s.startswith('VmData:'))
+                cap = int(line.split()[1]) * 1024 + (512 << 20)
+                resource.setrlimit(resource.RLIMIT_DATA, (min(soft, cap) if soft >= 0 else cap, hard))
+                try:
+                    with urlopen(request, timeout=180) as response:
+                        queue = json.load(response)['queue']
+                    root = self.request('/api/imports/apply', {'group_id': queue['groups'][0]['group_id']})['node_id']
+                    added = self.request('/api/nodes', {'block_id': 'spatial_pooling', 'parent_id': root})
+                    nid = added['added_node_id']
+                    self.assertEqual(added['state']['nodes'][-1]['shape'], list(shape))
+                    self.assertTrue(np.isnan(engine.cached_packets[nid].data[1, 1, -1, -1]))
+                    updated = self.request('/api/nodes/' + nid + '/params', {'params': {'y_factor': 2, 'x_factor': 2}}, 'PATCH')
+                    node = updated['state']['nodes'][-1]
+                    self.assertEqual(node['shape'], [20, 50, 130, 1028])
+                    self.assertEqual(node['figures'][0]['slot_id'], 'spatial_image')
+                    self.assertEqual(engine.cached_packets[nid].data[0, 0, 0, 0], 10.)
+                    self.assertEqual(engine.cached_packets[nid].haadf[0, 0], 4.)
+                    self.assertTrue(np.isnan(engine.cached_packets[nid].data[0, 0, -1, -1]))
+                    self.assertEqual(self.request('/api/bootstrap')['state']['nodes'][-1]['shape'], node['shape'])
+                finally:
+                    resource.setrlimit(resource.RLIMIT_DATA, (soft, hard))
+                    engine.clear_session()
+
+    def test_paired_pooling_disk_errors_rollback_and_download_cleanup_over_http(self):
+        from workbench.kernels import large_arrays as storage
+        from workbench.packet import DataPacket
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            engine = WorkbenchEngine(folder)
+            eels = 'Acquire Synchronized EELS Image 777.npy'
+            data = np.arange(4*6*3*10, dtype='f4').reshape(4, 6, 3, 10)
+            data[0, 0, 1, 3] = np.inf
+            np.save(folder / eels, data)
+            np.save(folder / 'Acquire Synchronized HAADF 777.npy', np.ones((4, 6), dtype='u2'))
+            with patch.multiple(self.module, DATA_DIR=folder, engine=engine, IMPORT_QUEUE=None), \
+                    patch.object(storage, 'MAP_BYTES', 32), patch.object(storage, 'TILE_VALUES', 60):
+                root = self.request('/api/imports/apply', {'anchor': eels})['node_id']
+                add = {'parent_id': root, 'block_id': 'spatial_pooling'}
+                with patch.object(DataPacket, 'claim_check_summary', side_effect=AssertionError('catalog rescanned source')):
+                    self.assertEqual(self.request('/api/catalog/' + root)['upstream_claim_check']['shape'], list(data.shape))
+                with patch.object(storage.shutil, 'disk_usage', side_effect=OSError('test-full')):
+                    with self.assertRaises(HTTPError) as error:
+                        self.request('/api/nodes', add)
+                    self.assertEqual(error.exception.code, 400)
+                    self.assertIn('临时空间', json.loads(error.exception.read())['detail']); error.exception.close()
+                self.assertEqual(list(engine.nodes), [root])
+                nid = self.request('/api/nodes', add)['added_node_id']
+                updated = self.request('/api/nodes/' + nid + '/params', {'params': {'x_factor': 2, 'y_factor': 2}}, 'PATCH')
+                node = next(n for n in updated['state']['nodes'] if n['node_id'] == nid)
+                self.assertEqual(node['shape'], [2, 3, 3, 10])
+                self.assertEqual(node['axes'], ['y', 'x', 'q', 'E'])
+                self.assertTrue(node['figures'][0]['data_url'].startswith('data:image/png;base64,'))
+                np.testing.assert_array_equal(engine.cached_packets[nid].haadf, np.full((2, 3), 4.))
+                self.assertTrue(np.isnan(engine.cached_packets[nid].data[0, 0, 1, 3]))
+                self.assertEqual(node['claim_check'], engine.cached_packets[nid].claim_check_summary())
+                self.request('/api/endpoints', {'params': {'formats': ['png'], 'figure_keys': [nid + '::spatial_image']}})
+                with patch.object(self.module, 'build_workflow_exports', side_effect=ValueError('synthetic failed export')):
+                    with self.assertRaises(HTTPError) as error:
+                        self.request('/api/play', {}, binary=True)
+                    error.exception.close()
+                self.assertFalse(list(folder.glob('.play-*')))
+                with zipfile.ZipFile(io.BytesIO(self.request('/api/play', {}, binary=True))) as archive:
+                    self.assertTrue(any(name.endswith('spatial_image.png') for name in archive.namelist()))
+                    self.assertIsNone(archive.testzip())
+                deadline = time.monotonic() + 2
+                while list(folder.glob('.play-*')) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertFalse(list(folder.glob('.play-*')))
+                engine.clear_session()
 
     def test_momentum_import_endpoint_returns_local_eq_map_without_mutating_workflow(self):
         with tempfile.TemporaryDirectory() as folder:

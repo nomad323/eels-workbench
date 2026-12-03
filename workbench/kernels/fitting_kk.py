@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import operator
 import numpy as np
 
+from .large_arrays import empty_output, reduce_array
 from .spectral import _spectrum_tiles, align_energy
 
 
@@ -39,16 +40,17 @@ class WindowIntegral:
         return cls(len(e), indices, weights)
 
     def apply(self, counts: np.ndarray) -> np.ndarray:
-        a = np.asarray(counts, dtype=np.float64)
+        a = np.asarray(counts)
         if a.ndim == 0 or a.shape[-1] != self.channels:
             raise ValueError("Counts must match the prepared energy axis")
         if self.indices.size == 0:
             return np.zeros(a.shape[:-1], dtype=np.float64)
-        out = np.empty(a.shape[:-1], dtype=np.float64)
+        out = empty_output(a.shape[:-1])
+        contiguous = np.all(np.diff(self.indices) == 1)
+        selected_channels = slice(self.indices[0], self.indices[-1] + 1) if contiguous else self.indices
         # Budget the working set by the selected channels, not the full spectrum.
         for tile in _spectrum_tiles(a.shape[:-1] + (len(self.indices),)):
-            selected = a[tile][..., self.indices]
-            selected *= self.weights
+            selected = np.multiply(a[tile][..., selected_channels], self.weights, dtype=np.float64)
             out[tile] = np.sum(selected, axis=-1)
         return out
 
@@ -59,17 +61,7 @@ def strict_axis_sum(
     mode: str = "mean_valid",
 ) -> np.ndarray:
     """Aggregate over selected spatial/momentum axes while respecting NaN support."""
-    arr = np.asarray(a, dtype=np.float64)
-    if not axes_to_sum:
-        return arr.copy()
-    if mode == "strict_common":
-        return np.sum(arr, axis=axes_to_sum)
-    finite = np.isfinite(arr)
-    count = np.sum(finite, axis=axes_to_sum)
-    total = np.sum(arr, axis=axes_to_sum, where=finite)
-    if mode == "sum_valid":
-        return np.where(count > 0, total, np.nan)
-    return np.divide(total, count, out=np.full(np.shape(total), np.nan), where=count > 0)
+    return reduce_array(a, axes_to_sum, mode)
 
 
 # --- Pearson VII + Bounded Soft-L1 Solver ---
@@ -249,7 +241,7 @@ def fit_powerlaw_background(
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Vectorized log-linear Power-Law background A * E^(-r) across 1D/2D/3D spectra."""
     e = np.asarray(e, dtype=np.float64)
-    arr = np.asarray(spectra, dtype=np.float64)
+    arr = np.asarray(spectra)
     lo, hi = float(bg_window[0]), float(bg_window[1])
     if lo <= 0:
         # Shift relative to minimum if operating in uncalibrated channel mode or near zero
@@ -277,12 +269,14 @@ def fit_powerlaw_background(
     eval_mask = e_eff >= lo_eff
     eval_log = np.log(e_eff[eval_mask])
     post_mask = e_eff > hi_eff
-    background = np.full(arr.shape, np.nan)
-    net = np.full(arr.shape, np.nan)
+    background = empty_output(arr.shape)
+    net = empty_output(arr.shape)
     parameters = np.empty(arr.shape[:-1] + (2,))
     negatives = post_count = 0
     for tile in _spectrum_tiles(arr.shape):
-        part = arr[tile]
+        part = np.asarray(arr[tile], dtype=np.float64)
+        background[tile].fill(np.nan)
+        net[tile].fill(np.nan)
         flat = part.reshape(-1, arr.shape[-1])
         sub = flat[:, mask]
         if bg_windows is None:
@@ -345,7 +339,7 @@ class FiniteCellKK:
         e = (left + right) / 2.0 if evaluation is None else np.asarray(evaluation, dtype=np.float64)
         if e.ndim != 1 or not np.all(np.isfinite(e) & (e >= 0)):
             raise ValueError("Expected finite nonnegative evaluation energies")
-        kernel = np.empty((len(e), len(left)), dtype=np.float64)
+        kernel = empty_output((len(e), len(left)))
         lsq, rsq = left ** 2, right ** 2
         for tile in _spectrum_tiles(kernel.shape):
             centers = e[tile][:, None]
@@ -365,14 +359,20 @@ class FiniteCellKK:
         weights.setflags(write=False)
         return cls(kernel, weights)
 
-    def apply(self, loss: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        loss = np.asarray(loss, dtype=np.float64)
+    def apply(self, loss: np.ndarray, *, zero_nonfinite=False, out=None) -> tuple[np.ndarray, np.ndarray]:
+        loss = np.asarray(loss)
         if loss.ndim == 0 or loss.shape[-1] != len(self.weights):
             raise ValueError("Loss must match the prepared cells")
-        moment = np.empty(loss.shape[:-1], dtype=np.float64)
-        for tile in _spectrum_tiles(loss.shape):
-            moment[tile] = np.sum(loss[tile] * self.weights, axis=-1)
-        return loss @ self.kernel.T, moment
+        moment = empty_output(loss.shape[:-1])
+        if out is None:
+            out = empty_output(loss.shape[:-1] + (len(self.kernel),))
+        for tile in _spectrum_tiles(loss.shape[:-1] + (max(len(self.weights), len(self.kernel)),)):
+            part = np.asarray(loss[tile], dtype=np.float64)
+            if zero_nonfinite:
+                part = np.where(np.isfinite(part), part, 0.)
+            moment[tile] = np.sum(part * self.weights, axis=-1)
+            np.matmul(part, self.kernel.T, out=out[tile])
+        return out, moment
 
 
 def fourier_log_deconv(
@@ -382,23 +382,27 @@ def fourier_log_deconv(
     damping_ratio: float = 0.01,
 ) -> tuple[np.ndarray, dict]:
     """Regularized finite-band Fourier-log single-scattering deconvolution."""
-    a = np.asarray(a, dtype=np.float64)
+    a = np.asarray(a)
     e, de = _grid(e)
+    if not a.ndim or a.shape[-1] != len(e):
+        raise ValueError('Spectra must match the energy axis')
     iz = int(np.argmin(np.abs(e)))
     zmask = (e >= zlp_window[0]) & (e <= zlp_window[1])
     if np.count_nonzero(zmask) < 3:
         raise ValueError("ZLP window must cover at least 3 channels around E=0")
 
-    out = np.full(a.shape, np.nan)
+    out = empty_output(a.shape)
     nfft = int(2 ** np.ceil(np.log2(len(e) * 2)))
     shifts_idx = (np.arange(len(e)) - iz) % nfft
     thickness = []
     for tile in _spectrum_tiles(a.shape[:-1] + (nfft,)):
-        part = a[tile]
+        part = np.asarray(a[tile], dtype=np.float64)
         transformed, t = _fourier_log_tile(part.reshape(-1, len(e)), zmask, nfft, shifts_idx, de, damping_ratio)
         if t.size:
             out[tile] = transformed.reshape(part.shape)
             thickness.append(t)
+        else:
+            out[tile].fill(np.nan)
     if not thickness:
         return out, {"valid_spectra": 0}
     t = np.concatenate(thickness)

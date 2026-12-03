@@ -11,6 +11,8 @@ python run.py --port 8765
 
 浏览器打开 `http://127.0.0.1:8765` 即可使用。网站不提供“选择已导入数据”或历史数据列表，启动不扫描 `sample_data/`、不读取导入清单、不加载实验数组或生成示例树；在导入页明确选择文件后才读取。
 
+**大文件 / WSL：**如果浏览器提示 `Failed to fetch` 且终端显示 `python3` 被杀死，请检查内核 OOM 日志和临时盘。现在 Pooling 分块计算，大结果使用临时磁盘映射，保留完整 q/E 轴和 float64 输出。可用 `TMPDIR=/var/tmp .venv/bin/python run.py` 指定磁盘目录。40×100×130×1028 配对案例的空间预算、同尺寸实测和限制见 [`docs/large_files.md`](docs/large_files.md)。
+
 ### 桌面工作台布局
 
 - **上方只有图，下方是积木树**。去掉软件标题与顶部工具栏，图区约占窗口高度的 42%，其余空间给树。积木名称居中，参数侧栏始终显示，点击节点即可在图左侧调参；没有展开 / 收起参数按钮。
@@ -37,7 +39,7 @@ python run.py --port 8765
 
 目录内规范命名自动按相对父目录、前缀、采集模式及编号配对；多个格式候选保留待手动选择，不静默偏好 NPY 或 DM4。例如 `Sequence Synchronized EELS 129.npy` 配同目录的 `Sequence Synchronized EELS 129.json` 与 `Sequence Synchronized HAADF 129.dm4`；缺 JSON 的 NPY 默认按 ch/px 导入，DM4 始终使用内置标尺。多个编号全部缓存，但不会因此读取全部数组或进入现有 Play 的批量执行路径。页面刷新可恢复待处理队列，点击“应用导入”只处理当前编号。详见 [`docs/directory_imports.md`](docs/directory_imports.md)。
 
-上传分块暂存于系统临时目录，保留相对路径并拒绝路径穿越/符号链接；同名不同内容拒绝覆盖，不改实验源文件。只在实际应用当前编号时读取原 dtype 的只读 NPY 映射或使用 `ncempy` 解码 DM4；EELS 与 HAADF 可混用格式，DM4 索引仍可分别设置。支持 Nion 与原扁平 JSON 标尺；需要物理能量的拟合/绑定节点仍拒绝 ch 标尺。缓存和数据仅限服务会话，不写 `sample_data/` 或 `.workbench-imports.json`，正常关闭服务后释放内存并删除临时副本；重启须重新上传，配方不携带原数组。API 数据响应使用 `Cache-Control: no-store`，旧源文件和清单不读取、不删除；强杀进程/断电可能留下临时文件，不承诺安全擦除。
+上传分块暂存于系统临时目录，保留相对路径并拒绝路径穿越/符号链接；同名不同内容拒绝覆盖，不改实验源文件。只在实际应用当前编号时读取原 dtype 的只读 NPY 映射或使用 `ncempy` 映射选定的实数 DM4 数据集；EELS 与 HAADF 可混用格式，DM4 索引仍可分别设置。支持 Nion 与原扁平 JSON 标尺；需要物理能量的拟合/绑定节点仍拒绝 ch 标尺。缓存和数据仅限服务会话，不写 `sample_data/` 或 `.workbench-imports.json`，正常关闭服务后释放内存并删除临时副本；重启须重新上传，配方不携带原数组。API 数据响应使用 `Cache-Control: no-store`，旧源文件和清单不读取、不删除；强杀进程/断电可能留下临时文件，不承诺安全擦除。
 
 ## 积木分类与共享零峰方法
 

@@ -5,6 +5,8 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..kernels.large_arrays import check_dense_work, reduce_array
+from ..kernels.spectral import _spectrum_tiles
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -52,7 +54,10 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
 
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
     sp_shape = spectra.shape[:-1]
-    valid_px = np.all(np.isfinite(spectra), axis=-1).ravel()
+    valid_grid = np.empty(sp_shape, dtype=bool)
+    for tile in _spectrum_tiles(spectra.shape):
+        valid_grid[tile] = np.isfinite(spectra[tile]).all(axis=-1)
+    valid_px = valid_grid.ravel()
 
     if not np.any(valid_px):
         raise ValueError("自动分区没有完整有效谱，请先检查数据支持域")
@@ -71,12 +76,17 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         if method == "haadf_quantile":
             warnings.append("HAADF 缺失或网格不匹配；本次使用谱形聚类分区，需复核。")
             method = "spectral_kmeans"
-        # Spectral SVD feature clustering
-        sub = spectra[valid_px.reshape(sp_shape)]  # owned gather, not a reshaped copy of the full input
+        # A full deterministic SVD is not streamable in this implementation.
+        # Account for the gather, LAPACK copy, reduced U/V and gesdd workspace.
+        m, n = int(valid_px.sum()), spectra.shape[-1]
+        rank = min(m, n)
+        check_dense_work(8 * (2*m*n + (m+n)*rank + 4*rank**2), '谱分区完整 SVD')
+        sub = spectra[valid_grid]  # owned gather, not a reshaped copy of the full input
         sub -= np.mean(sub, axis=0, keepdims=True)
         u, s, _ = np.linalg.svd(sub, full_matrices=False)
         n_comp = min(4, u.shape[1])
         feats = u[:, :n_comp] * s[:n_comp]
+        del sub, u, s, _  # no longer needed by k-means or the region reductions
         label_flat[valid_px] = _simple_kmeans(feats, k=k)
 
     label_map = label_flat.reshape(sp_shape)
@@ -90,8 +100,21 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         if np.any(mask_c):
             tag = f"area {cid + 1}"
             new_masks[tag] = mask_c
-            # Every selected row was already checked for complete finite support.
-            region_series[tag] = np.mean(spectra[mask_c], axis=0)
+            region_series[tag] = np.zeros(spectra.shape[-1])
+
+    # Only gather tile-sized sets of complete rows. Do not materialize a copy
+    # of every valid spectrum just to compute the all-region mean.
+    mean_all = np.zeros(spectra.shape[-1])
+    for tile in _spectrum_tiles(spectra.shape):
+        part = spectra[tile]
+        mean_all += part[valid_grid[tile]].sum(axis=0, dtype=np.float64)
+        for cid, mask in area_masks.items():
+            tag = f'area {cid}'
+            if tag in region_series:
+                region_series[tag] += part[mask[tile]].sum(axis=0, dtype=np.float64)
+    mean_all /= np.count_nonzero(valid_grid)
+    for tag, total in region_series.items():
+        total /= np.count_nonzero(new_masks[tag])
 
     meta = dict(pkt.meta)
     meta["partition_label_map"] = label_map.astype(float)
@@ -101,7 +124,6 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     meta["partition_area_masks"] = area_masks
 
     # Downstream sees reduced 1D multi-spectra + preserved masks & HAADF!
-    mean_all = np.mean(spectra[valid_px.reshape(sp_shape)], axis=0)
     return pkt.copy_with(
         kind="multi_spectra",
         axes=["E"],
@@ -203,7 +225,7 @@ def _extract_1d_curves(pkt: DataPacket, prefix: str = "") -> dict[str, np.ndarra
             return {f"{prefix}EELS 谱": pkt.data}
         sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
         name = f"area {pkt.meta['area_index']}" if "area_index" in pkt.meta else "均值谱"
-        return {f"{prefix}{name}": np.nanmean(pkt.data, axis=sp)}
+        return {f"{prefix}{name}": reduce_array(pkt.data, sp, 'nanmean')}
     return {}
 
 
@@ -240,7 +262,12 @@ def _compute_cross_compare(pkt: DataPacket, params: dict[str, Any], ctx: dict[st
                     merged[k] = np.interp(e_main, e_ref[order], curve[order], left=np.nan, right=np.nan)
 
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    base_1d = pkt.data if pkt.data.ndim == 1 else np.nanmean(pkt.data, axis=sp)
+    if pkt.data.ndim == 1:
+        base_1d = pkt.data
+    elif not pkt.series:
+        base_1d = next(iter(merged.values()))  # already reduced the main input
+    else:
+        base_1d = reduce_array(pkt.data, sp, 'nanmean')
     return pkt.copy_with(
         kind="multi_spectra",
         axes=["E"],

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .large_arrays import empty_output, tile_shape, tiles
+
 
 def warp_rows(
     a: np.ndarray,
@@ -39,32 +41,36 @@ def warp_cube(
     u: np.ndarray | None = None,
 ) -> np.ndarray:
     """Strict x-only per-channel resampling; trailing axes are independent."""
-    a = np.asarray(a, dtype=np.float64)
+    a = np.asarray(a)
     if a.ndim < 3 or len(boundary) != len(a):
         raise ValueError("Expected spatial cube (ny, nx, ...) and matching row shift trace")
     if u is None:
         u = np.arange(a.shape[1], dtype=np.float64)
     u = np.asarray(u, dtype=np.float64)
-    out = np.zeros((len(a), len(u)) + a.shape[2:], dtype=np.float64)
+    out = empty_output((len(a), len(u)) + a.shape[2:])
+    steps = tile_shape(out.shape[1:])
     extra = (None,) * (a.ndim - 2)
     for y in range(len(a)):
         pos = u + float(boundary[y])
         j = np.floor(pos).astype(int)
         f = pos - j
-        target = out[y]
-        target[~np.isfinite(f)] = np.nan
-        for dj, w in [(0, 1.0 - f), (1, f)]:
-            source = j + dj
-            inside = (source >= 0) & (source < a.shape[1])
-            needed = w > 1e-10
-            target[needed & ~inside] = np.nan
-            use = needed & inside
-            if not use.any():
-                continue
-            samples = a[y, source[use]]  # owned gather; never write to upstream
-            samples[~np.isfinite(samples)] = np.nan
-            samples *= w[use][(...,) + extra]
-            target[use] += samples
+        for key in tiles(out.shape[1:], steps):
+            x = key[0]
+            target = out[(y, *key)]
+            target.fill(0.)
+            target[~np.isfinite(f[x])] = np.nan
+            for dj, w in [(0, 1.0 - f[x]), (1, f[x])]:
+                source = j[x] + dj
+                inside = (source >= 0) & (source < a.shape[1])
+                needed = w > 1e-10
+                target[needed & ~inside] = np.nan
+                use = needed & inside
+                if not use.any():
+                    continue
+                samples = np.asarray(a[(y, source[use], *key[1:])], dtype=np.float64)
+                samples[~np.isfinite(samples)] = np.nan
+                samples *= w[use][(...,) + extra]
+                target[use] += samples
     return out
 
 
@@ -74,7 +80,7 @@ def align_along_axis(
     align_axis: int = 1,
 ) -> np.ndarray:
     """Align a 2D image or 3D cube along spatial axis 0 or 1 according to 1D shifts."""
-    arr = np.asarray(cube_or_img, dtype=np.float64)
+    arr = np.asarray(cube_or_img)
     if arr.ndim == 2:
         if align_axis == 1:
             warped, _ = warp_rows(arr, shifts)

@@ -6,6 +6,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
+from ..kernels.large_arrays import copy_output, float64_input, reduce_array
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -41,7 +42,7 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
             coords[pkt.axes[idx]].offset += start * coords[pkt.axes[idx]].scale
     sum_axes = tuple(pkt.axes.index(ax) for ax in chosen)
     work = pkt.data[tuple(slicer)]
-    reduced = strict_axis_sum(work, sum_axes, mode=agg_mode) if sum_axes else work.copy()
+    reduced = strict_axis_sum(work, sum_axes, mode=agg_mode)
     remaining = [ax for ax in pkt.axes if ax not in chosen]
     # Companions on the same non-E grid follow cropping and spatial projection.
     spatial_shape = tuple(pkt.data.shape[i] for i in non_e)
@@ -53,17 +54,19 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
     meta = dict(pkt.meta)
     spatial_changed = bool(project_axes) or any(s.start is not None for s in spatial_slices)
     if haadf is not None and haadf.shape != spatial_shape and spatial_changed:
-        meta["unmapped_haadf"] = haadf
+        meta["unmapped_haadf"] = float64_input(haadf)
         haadf = None
         warnings.append("积分后无法将 HAADF 映射到当前网格；原图保留在上游及元数据，不作为已同步投影的图像。")
     if haadf is not None and haadf.shape == spatial_shape:
         haadf = haadf[spatial_slices]
         if project_axes:
             haadf = strict_axis_sum(haadf, project_axes, mode=agg_mode)
+    if haadf is not None:
+        haadf = float64_input(haadf)
     for name, mask in list(masks.items()):
         if mask.shape == spatial_shape:
             projected = mask[spatial_slices]
-            masks[name] = np.any(projected, axis=project_axes) if project_axes else projected.copy()
+            masks[name] = np.any(projected, axis=project_axes) if project_axes else copy_output(projected, bool)
         elif spatial_changed:
             meta.setdefault("unmapped_masks", {})
             meta["unmapped_masks"] = {**meta["unmapped_masks"], name: mask}
@@ -72,7 +75,7 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
     background = pkt.background
     if background is not None and background.shape == pkt.data.shape:
         cropped = background[tuple(slicer)]
-        background = strict_axis_sum(cropped, sum_axes, mode=agg_mode) if sum_axes else cropped.copy()
+        background = strict_axis_sum(cropped, sum_axes, mode=agg_mode)
     return pkt.copy_with(
         kind="spectrum_1d" if remaining == ["E"] else "image_2d" if "E" not in remaining else "eels_cube",
         axes=remaining, data=reduced, coords={ax: coords[ax] for ax in remaining if ax in coords},
@@ -104,8 +107,7 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
         image = np.moveaxis(pkt.data, (pkt.axes.index(y_axis), pkt.axes.index(x_axis)), (-2, -1))
         if image.ndim > 2:
             axes = tuple(range(image.ndim - 2))
-            count = np.sum(np.isfinite(image), axis=axes)
-            image = np.divide(np.nansum(image, axis=axes), count, out=np.full(image.shape[-2:], np.nan), where=count > 0)
+            image = reduce_array(image, axes, 'display_mean')
         fig = make_image_figure(image, slot_id="integrated_2d_profile", title=f"积分结果 {y_axis}–{x_axis}",
                                 x_vals=pkt.axis_values(x_axis), y_vals=pkt.axis_values(y_axis),
                                 x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh")
@@ -155,7 +157,7 @@ register_block(
             ),
             ParamSpec("log_y", "对数纵坐标 (Log Y 实时)", kind="checkbox", tier="light", default=False),
         ],
-        compute_fn=_compute_spatial_integrate,
+        native_input=True, compute_fn=_compute_spatial_integrate,
         render_fn=_render_spatial_integrate,
     )
 )
@@ -166,7 +168,7 @@ register_block(
 def _compute_window_map(pkt: DataPacket, _params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     # The guide does not depend on display-only window/cmap changes.
     axes = tuple(i for i, ax in enumerate(pkt.axes) if ax != "E")
-    guide = np.nanmean(pkt.data, axis=axes)
+    guide = reduce_array(pkt.data, axes, 'nanmean')
     return pkt.copy_with(meta={**pkt.meta, "window_map_guide": guide},
                          provenance=pkt.provenance + ["energy_window_mapper"])
 
@@ -187,7 +189,7 @@ def _render_window_map(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     integrator = WindowIntegral.prepare(e_vals, (lo_e, hi_e))
     mapped_2d = integrator.apply(np.moveaxis(pkt.data, pkt.axes.index("E"), -1))
     if mapped_2d.ndim > 2:
-        mapped_2d = np.nanmean(mapped_2d, axis=0)
+        mapped_2d = reduce_array(mapped_2d, tuple(range(mapped_2d.ndim - 2)), 'nanmean')
 
     sp_axes = [ax for ax in pkt.axes if ax != "E"]
     y_ax = sp_axes[-2] if len(sp_axes) >= 2 else sp_axes[0]

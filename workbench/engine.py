@@ -12,8 +12,16 @@ import numpy as np
 from threading import RLock
 
 from .block_spec import BLOCK_REGISTRY, BlockResult
+from .kernels.large_arrays import float64_input
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
+
+
+def _science_packet(packet):
+    """Retain the float64 data/HAADF contract without anonymous multi-GiB casts."""
+    data = float64_input(packet.data)
+    haadf = float64_input(packet.haadf) if packet.haadf is not None else None
+    return packet if data is packet.data and haadf is packet.haadf else packet.copy_with(data=data, haadf=haadf)
 
 
 @dataclass
@@ -493,20 +501,22 @@ class WorkbenchEngine:
                 raise ValueError(f"真空数据源尚未导入: {key}")
             ctx["vacuum_packet"] = _compute_ingest(None, BLOCK_REGISTRY["ingest_synchronized"].default_params(),
                                                    {"paired_item": self.datasets[key]})
-        # Raw NPY imports may stay read-only/native-dtype mapped for cheap local
-        # inspection. Explicit science nodes retain the previous float64 inputs.
-        if parent is not None and not defn.is_root and node.block_id != "export_sink" and (
-                parent.data.dtype != np.float64 or parent.haadf is not None and parent.haadf.dtype != np.float64):
-            parent = parent.copy_with(data=np.asarray(parent.data, dtype=np.float64),
-                                      haadf=np.asarray(parent.haadf, dtype=np.float64) if parent.haadf is not None else None)
+        # Only reviewed numerical paths opt in to tile-local promotion. For
+        # wider-than-double floats the original finite domain is that of the cast.
+        if parent is not None and not defn.is_root and node.block_id != 'export_sink':
+            if not defn.native_input or any(a is not None and a.dtype.kind == 'f' and a.dtype.itemsize > 8
+                                            for a in (parent.data, parent.haadf)):
+                parent = _science_packet(parent)
         output = defn.compute_fn(parent, node.params, ctx)
+        if defn.native_input:
+            output = _science_packet(output)  # includes unchanged companions and paused/pass-through results
         if export_slots is None or defn.is_temporary:
             figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
         else:
             from .plotting import export_figure_slots
             with export_figure_slots(export_slots):
                 figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
-        return BlockResult(output, figures, metrics, status, reason)
+        return BlockResult(output, figures, metrics, status, reason, value_stats=ctx.get('output_value_stats'))
 
     def _sync_partition_areas(self, nid, packet):
         for index in range(1, int(packet.meta.get("partition_count", 0)) + 1):
@@ -636,11 +646,18 @@ class WorkbenchEngine:
         return {"active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
                 "nodes": nodes_ui, "export_cart": sorted(export_items, key=lambda x: (x["slide_page"], x["node_id"]))}
 
+    def claim_check(self, nid):
+        with self._lock:
+            packet = self.cached_packets.get(nid)
+            return self._claim_check(nid, packet) if packet is not None else {}
+
     def _claim_check(self, nid, packet):
         # Same immutable packet on light/view-only changes: do not rescan a 4D cube.
         cached = self._claim_checks.get(nid)
         if cached is None or cached[0] is not packet:
-            cached = (packet, packet.claim_check_summary())
+            result = self.cached_results.get(nid)
+            stats = result.value_stats if result and result.packet is packet else None
+            cached = (packet, packet.claim_check_summary(stats=stats) if stats is not None else packet.claim_check_summary())
             self._claim_checks[nid] = cached
         return deepcopy(cached[1])  # callers cannot mutate the cached summary
 

@@ -13,7 +13,8 @@ def _safe_name(value):
     return "".join(c if c.isalnum() or c in "_-" else "_" for c in str(value)).strip("_") or "output"
 
 
-def build_workflow_exports(engine, datasets):
+def build_workflow_exports(engine, datasets, *, destination=None):
+    """Use a seekable binary destination for large HTTP downloads; legacy callers get bytes."""
     engine = engine.snapshot()
     if engine.active_dataset is None:
         raise ValueError("请先导入数据")
@@ -42,7 +43,7 @@ def build_workflow_exports(engine, datasets):
         # don't keep each sample's scientific packets alive while building ZIPs.
         runs[key] = engine.run_recipe_on_dataset(item, retain_results=False, figure_formats=formats_by_figure)
     manifest = []
-    buf = io.BytesIO()
+    buf = io.BytesIO() if destination is None else destination
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
         for node in terminals:
             keys = selections[node.node_id]
@@ -83,4 +84,4 @@ def build_workflow_exports(engine, datasets):
                                           "root_datasets": run.get("root_datasets", {})} for run in selected_runs]})
         archive.writestr("outputs.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         archive.writestr("pipeline.workflow.json", json.dumps(engine.export_recipe_dict(), ensure_ascii=False, indent=2))
-    return buf.getvalue()
+    return buf.getvalue() if destination is None else None

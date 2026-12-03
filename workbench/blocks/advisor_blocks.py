@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..kernels.large_arrays import reduce_array
 from ..packet import DataPacket
 from ..plotting import make_spectra_figure
 
@@ -78,7 +79,7 @@ def _analyze_pre_edge_intuition(e_vals: np.ndarray, mean_spec: np.ndarray, targe
 def _compute_ai_advisor(pkt: DataPacket, params: dict[str, Any], ctx: dict[str, Any]) -> DataPacket:
     e_vals = pkt.axis_values("E")
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    mean_spec = np.nanmean(pkt.data, axis=sp) if sp else pkt.data
+    mean_spec = reduce_array(pkt.data, sp, 'nanmean') if sp else pkt.data
 
     manual_edge = float(params.get("expected_edge_eV", 0.0) or 0.0)
     target_e = manual_edge if manual_edge > 0 else None

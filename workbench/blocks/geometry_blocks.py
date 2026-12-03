@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..kernels.large_arrays import reduce_array
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
@@ -46,11 +47,7 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
         moved = np.moveaxis(array, tuple(names.index(a) for a in plane), (0, 1))
         if moved.ndim == 2:
             return moved
-        valid = np.isfinite(moved)
-        dims = tuple(range(2, moved.ndim))
-        count = valid.sum(axis=dims)
-        return np.divide(np.sum(moved, axis=dims, where=valid), count,
-                         out=np.full(moved.shape[:2], np.nan), where=count > 0)
+        return reduce_array(moved, tuple(range(2, moved.ndim)))
 
     plane_shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in plane)
     haadf_names = None
@@ -72,7 +69,7 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     for key, mask in masks.items():
         names = non_e if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in non_e) else plane
         if mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in names):
-            transformed = warp(mask.astype(float), names)
+            transformed = warp(mask, names)
             masks[key] = np.isfinite(transformed) & (transformed > .5)
         else:
             warnings.append(f"掩膜 {key} 网格不匹配，未作对齐；请复核。")
@@ -194,7 +191,7 @@ register_block(
                 ],
             ),
         ],
-        compute_fn=_compute_haadf_align,
+        native_input=True, compute_fn=_compute_haadf_align,
         render_fn=_render_haadf_align,
     )
 )
@@ -344,7 +341,7 @@ register_block(
             ParamSpec("rezero_axis", "零峰归零", kind="checkbox", tier="heavy", default=True),
             ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
         ],
-        compute_fn=_compute_zlp_align,
+        native_input=True, compute_fn=_compute_zlp_align,
         render_fn=_render_zlp_align,
     )
 )

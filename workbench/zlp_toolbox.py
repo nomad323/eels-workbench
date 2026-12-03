@@ -6,12 +6,14 @@ and core-loss power-law blocks are intentionally not replaced.
 """
 from copy import deepcopy
 import json
+import math
 
 import numpy as np
 
 from .block_spec import ParamSpec
 from .fit_windows import parse_windows, resolve_windows, window_params
 from .fit_display import display_range
+from .kernels.large_arrays import copy_output, empty_output, full_output, has_finite
 from .kernels.spectral import _spectrum_tiles
 from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, prepare_profile, validate_settings
 from .plotting import make_image_figure, make_spectra_figure
@@ -87,10 +89,11 @@ def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=No
             # Same data, model, settings and ordered windows: a second solve is
             # not an independent sensitivity test. Preserve both diagnostic
             # records (including failures) without aliasing writable arrays.
-            fits.append(deepcopy(fits[0]))
+            fits.append({k: copy_output(v, v.dtype) if isinstance(v, np.ndarray) else deepcopy(v)
+                         for k, v in fits[0].items()})
             continue
-        bg = np.full((rows, length), np.nan)
-        support = np.zeros(bg.shape, bool)
+        bg = full_output((rows, length), np.nan)
+        support = full_output(bg.shape, False, bool)
         pars = np.full((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
         success = np.zeros(rows, bool); boundary = success.copy()
         r2 = np.full(rows, np.nan); mse = r2.copy()
@@ -126,15 +129,15 @@ def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=No
                     success[i], boundary[i] = True, result["boundary"]
                     r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
             start = sl.stop
-        fits.append(dict(background=bg.reshape(spectra.shape), background_valid=np.isfinite(bg).reshape(spectra.shape),
+        fits.append(dict(background=bg.reshape(spectra.shape), background_valid=np.isfinite(bg, out=empty_output(bg.shape, bool)).reshape(spectra.shape),
                          parameters=pars.reshape(shape + (pars.shape[-1],)), success=success.reshape(shape),
                          boundary=boundary.reshape(shape), r2=r2.reshape(shape), mse=mse.reshape(shape),
                          fit_channels=channels.reshape(shape), fit_mask=support.reshape(spectra.shape),
                          window_channels=window_counts.reshape(shape + (len(windows),)),
                          failure_reason=np.array(reasons).reshape(shape), numerical_warnings=sorted(numerical_warnings)))
     with np.errstate(over="ignore", invalid="ignore"):
-        residual = spectra - fits[0]["background"]
-        delta = fits[1]["background"] - fits[0]["background"]
+        residual = np.subtract(spectra, fits[0]['background'], out=empty_output(spectra.shape))
+        delta = np.subtract(fits[1]['background'], fits[0]['background'], out=empty_output(spectra.shape))
     overflow = False
     for tile in _spectrum_tiles(spectra.shape):
         for difference in (residual[tile], delta[tile]):
@@ -214,7 +217,7 @@ def compute_background(pkt, params, _ctx, *, method):
         warnings.append("未指定独立替代窗；当前没有独立窗口敏感性证据")
     elif primary == alternate:
         warnings.append("主/替代窗完全相同；零差值不能作为窗口稳健性的证据")
-    available = np.isfinite(residual).any() or any(np.isfinite(curve).any() for curve in new_series.values())
+    available = has_finite(residual) or any(np.isfinite(curve).any() for curve in new_series.values())
     if not available:
         warnings.append("本块没有有效主拟合残差，下游暂停；请检查标尺、窗口与支持域")
     report.update(configured=True, settings=settings, energy_to_mev=factor, arrays_axes=list(pkt.axes),
@@ -241,10 +244,10 @@ def _preview(pkt, array, position):
     non_e = [ax for ax in pkt.axes if ax != "E"]
     display_axis = "q" if "q" in non_e else non_e[-1]
     moved = np.moveaxis(array, (pkt.axes.index(display_axis), pkt.axes.index("E")), (-2, -1))
-    stack = moved.reshape((-1,) + moved.shape[-2:])
-    if position >= len(stack):
-        raise ValueError(f"预览位置索引须在 0–{len(stack)-1}，不自动改选位置")
-    image = stack[position]
+    positions = math.prod(moved.shape[:-2])
+    if position >= positions:
+        raise ValueError(f"预览位置索引须在 0–{positions-1}，不自动改选位置")
+    image = moved[np.unravel_index(position, moved.shape[:-2])]
     return _finite_mean(image, axis=0), image, display_axis, f" · 位置 {position}"
 
 

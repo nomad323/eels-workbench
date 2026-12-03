@@ -3,7 +3,8 @@ import numpy as np
 
 from .block_spec import ParamSpec
 from .fit_windows import energy_mev, resolve_windows, window_params
-from .kernels.spectral import align_energy, centers
+from .kernels.large_arrays import has_finite
+from .kernels.spectral import _spectrum_tiles, align_energy, centers
 from .kernels.vacuum_background import VacuumFFT, prepare_vacuum
 from .zlp_toolbox import _diagnostic_warnings, _fit_spectra, render_background
 
@@ -66,32 +67,47 @@ def prepare_template(pkt, params):
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定只用于能量对齐，不能当作真空背景模板")
     e, _ = energy_mev(pkt)
-    a = np.moveaxis(np.asarray(pkt.data, float), pkt.axes.index("E"), -1).reshape(-1, len(e))
-    rows = np.any(np.isfinite(a), axis=-1)
+    a = np.moveaxis(pkt.data, pkt.axes.index('E'), -1)
+    rows = np.empty(a.shape[:-1], dtype=bool)
+    for k in _spectrum_tiles(a.shape):
+        rows[k] = np.isfinite(a[k]).any(axis=-1)
     if not rows.any():
         raise ValueError("真空输入没有实测支持")
-    a = a[rows]
     align = params.get("template_align", True) and not pkt.meta.get("zlp_axis_rezeroed", False)
     failed = 0
     if align:
         if not e.min() <= 0 <= e.max():
             raise ValueError("真空标尺不含零点，不能把高损失峰当真空零峰；请核对文件/标尺")
         c, good = centers(a, 3, len(e) - 3)
-        failed = int((~good).sum())
+        failed = int(np.count_nonzero(rows & ~good))
         if not good.any():
             raise ValueError("真空输入未检测到有效零峰，不能猜测模板零点")
         ref = float(np.median(c[good]))
-        a = align_energy(a[good], c[good], ref)
+        rows = good
         e = e - (e[0] + ref * (e[1] - e[0]))
-    # Equal-weight valid rows, only their common finite support; no filling missed bins.
-    common = np.all(np.isfinite(a), axis=0)
-    shape = np.where(common, np.mean(np.where(np.isfinite(a), a, 0.), axis=0), np.nan)
+    # Common support and equal weights after the same global median reference.
+    # Do not gather or cache a complete aligned vacuum volume to get one curve.
+    common = np.ones(len(e), dtype=bool)
+    shape = np.zeros(len(e))
+    for k in _spectrum_tiles(a.shape):
+        select = rows[k]
+        if not np.any(select):
+            continue
+        part = np.asarray(a[k][select], dtype=np.float64)
+        if align:
+            part = align_energy(part, c[k][select], ref)
+        finite = np.isfinite(part)
+        common &= finite.all(axis=0)
+        shape += np.sum(part, axis=0, where=finite)
+    pooled_rows = int(np.count_nonzero(rows))
+    shape /= pooled_rows
+    shape[~common] = np.nan
     if not np.isfinite(shape).any() or np.nanmax(shape) <= 0:
         raise ValueError("真空输入没有共同正峰支持")
     shape /= np.nanmax(shape)
     if e[-1] < e[0]:
         e, shape = e[::-1], shape[::-1]
-    return e, shape, dict(sample_id=pkt.sample_id, axes=list(pkt.axes), pooled_rows=len(a), failed_peak_rows=failed,
+    return e, shape, dict(sample_id=pkt.sample_id, axes=list(pkt.axes), pooled_rows=pooled_rows, failed_peak_rows=failed,
                           aggregation="equal-weight mean after optional independent vacuum peak alignment, common measured support",
                           reference_q_matches_sample_verified=False, normalized_to="template peak; fitted A is count scale, not transmission")
 
@@ -141,7 +157,7 @@ def compute_vacuum(pkt, params, ctx):
     if alternate is None:
         warnings.append("未指定独立替代窗；不能以零差值声称窗口稳健")
     warnings.append("真空额外常数底为明确固定值，非拟合自由常数，也不代表已测暗电流；净谱不自动视为声子")
-    available = bool(np.isfinite(residual).any())
+    available = has_finite(residual)
     report.update(configured=True, version="vacuum-template-wls-v1", settings=settings,
                   parameter_order=["A_counts", "shift_meV"] + (["sigma_meV", "gamma_HWHM_meV"] if mode == "voigt" else []),
                   energy_to_mev=factor, arrays_axes=list(pkt.axes), fit_axes=[ax for ax in pkt.axes if ax != "E"],

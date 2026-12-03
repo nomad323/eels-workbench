@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..kernels.large_arrays import empty_output, tiles
 from ..kernels.npy_io import AxisCoord, parse_sidecar_calibrations
 from ..packet import DataPacket
 from ..import_data import load_signal
@@ -29,6 +30,17 @@ def _parse_rows_spec(rows_str: str, max_len: int) -> np.ndarray | None:
     idxs = [int(tok.strip()) for tok in s.split(",") if tok.strip().isdigit()]
     valid = [i for i in idxs if 0 <= i < max_len]
     return np.array(valid, dtype=int) if valid else None
+
+
+def _select_rows(array, indices):
+    if not len(indices):
+        raise ValueError('所选行区间为空')
+    if len(indices) == 1 or np.all(np.diff(indices) == 1):
+        return array[indices[0]:indices[-1] + 1]  # preserve the read-only mapping
+    out = empty_output((len(indices), *array.shape[1:]), array.dtype)
+    for tile in tiles(out.shape):
+        out[tile] = array[(indices[tile[0]], *tile[1:])]
+    return out
 
 
 def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str, Any]) -> DataPacket:
@@ -74,7 +86,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     # Optional explicit row selection along axis 0 (matching eels-process --rows rule)
     row_idx = _parse_rows_spec(params.get("rows", "all"), eels_arr.shape[0])
     if row_idx is not None and eels_arr.ndim >= 2:
-        eels_arr = eels_arr[row_idx]
+        eels_arr = _select_rows(eels_arr, row_idx)
         if axes[0] in coords:
             coords[axes[0]] = AxisCoord(
                 scale=coords[axes[0]].scale,
@@ -82,7 +94,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
                 unit=coords[axes[0]].unit,
             )
         if haadf_arr is not None and haadf_arr.ndim >= 1 and haadf_arr.shape[0] >= int(np.max(row_idx)) + 1:
-            haadf_arr = haadf_arr[row_idx]
+            haadf_arr = _select_rows(haadf_arr, row_idx)
             if haxes:
                 hc = hcoords[haxes[0]]
                 hcoords[haxes[0]] = AxisCoord(hc.scale, hc.offset + float(row_idx[0]) * hc.scale, hc.unit)

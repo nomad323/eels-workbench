@@ -7,7 +7,7 @@ description: Author, verify, and promote modular STEM-EELS Scratch blocks or com
 ## 1. 标准数据包契约 (`DataPacket`)
 每个积木接收上游 `pkt: DataPacket`，可通过以下标准接口访问数据与物理坐标（无需猜维度序号）：
 - `pkt.axes`: 语义轴列表，例如 `["y", "x", "E"]`、`["z", "q", "E"]` 或 `["E"]`
-- `pkt.data`: 主科学数组（显式科学算子沿用 `float64`；原始 NPY 导入可为只读原 dtype 映射），缺测/越界支持域严格用 `np.nan` 表示
+- `pkt.data`: 主科学数组（显式科学算子沿用 `float64`；原始 NPY/实数 DM4 导入可为只读原 dtype 映射，大数值结果也可由临时磁盘支持；普通积木仍接收 float64，分块提升须单独验证），缺测/越界支持域严格用 `np.nan` 表示
 - `pkt.axis_values("E")`: 获取指定轴的一维物理坐标数组（自动应用 `offset` 与 `scale`）
 - `pkt.axis_label("E")`: 带单位的标准坐标轴标签
 - `pkt.haadf`: 同谱配对 HAADF 二维数组（可能为 `None`）

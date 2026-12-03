@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,7 @@ from .exporter import (
     build_delivery_zip,
     build_interactive_html_report,
 )
+from .kernels.large_arrays import temporary_parent
 from .kernels.npy_io import scan_synchronized_directory
 from .import_data import available_files, item_from_selection, resolve_import
 from .import_queue import DirectoryImportQueue, upload_relative_path
@@ -53,12 +54,17 @@ engine = WorkbenchEngine(ROOT_DIR)
 async def lifespan(app):
     global DATA_DIR, IMPORT_QUEUE
     # No project data scan or import manifest. Large arrays can still use read-only mmap.
-    with tempfile.TemporaryDirectory(prefix="eels-workbench-session-") as directory:
+    with tempfile.TemporaryDirectory(dir=temporary_parent(), prefix="eels-workbench-session-") as directory:
         DATA_DIR = Path(directory)
         IMPORT_QUEUE = DirectoryImportQueue(DATA_DIR)
+        # Starlette rolls multipart uploads over *before* entering our route.
+        # Put its stdlib spools on the same disk, not a RAM-backed /tmp.
+        previous_tempdir = tempfile.tempdir
+        tempfile.tempdir = directory
         try:
             yield
         finally:
+            tempfile.tempdir = previous_tempdir
             engine.clear_session()
             DATA_DIR = None
             IMPORT_QUEUE = None
@@ -282,6 +288,8 @@ async def save_uploads(files, directory, *, relative=False):
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
+            if hasattr(upload, 'close'):
+                await upload.close()  # release a multipart spool before staging the next file
         saved.append(path.as_posix())
     return saved
 
@@ -406,7 +414,7 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
     return {
         "parent_id": parent_id,
         "upstream_axes": pkt.axes if pkt else [],
-        "upstream_claim_check": pkt.claim_check_summary() if pkt else {},
+        "upstream_claim_check": engine.claim_check(parent_id) if pkt else {},
         "blocks": items,
     }
 
@@ -507,7 +515,7 @@ def api_forge_template(req: ForgeBlockReq) -> dict[str, Any]:
     pkt = engine.cached_packets.get(req.parent_id)
     if pkt is None:
         raise HTTPException(status_code=400, detail="请先选定一个已计算的上游节点")
-    summary = pkt.claim_check_summary()
+    summary = engine.claim_check(req.parent_id)
     code = generate_scratch_block_template(req.prompt, summary)
     return {"code": code, "claim_check_sent_to_agent": summary}
 
@@ -573,13 +581,28 @@ def _collect_runs(batch_same_modality: bool = False) -> list[dict[str, Any]]:
     return [engine.run_recipe_on_dataset(it, retain_results=False) for it in matched]
 
 
+class _SessionDownload(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            Path(self.path).unlink(missing_ok=True)  # also on interrupted sends
+
+
 @app.post("/api/play")
 def api_play() -> Response:
+    path = None
     try:
-        content = build_workflow_exports(engine, scan_synchronized_directory(session_directory()))
-        return Response(content=content, media_type="application/zip",
-                        headers={"Content-Disposition": 'attachment; filename="EELS_Outputs.zip"'})
+        directory = session_directory()
+        # Build the complete, validated archive before sending any headers. No
+        # partial-success ZIP, whole-ZIP heap buffer, or project output file.
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.play-', suffix='.tmp', delete=False) as fp:
+            path = Path(fp.name)
+            build_workflow_exports(engine, scan_synchronized_directory(directory), destination=fp)
+        return _SessionDownload(path, media_type='application/zip', filename='EELS_Outputs.zip')
     except Exception as exc:
+        if path is not None:
+            path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

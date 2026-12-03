@@ -34,10 +34,21 @@ def load_signal(path, modality, dataset_index=0):
     except ImportError as exc:
         raise ValueError('DM4 解码器未安装：请在当前项目环境安装 requirements.txt 中的 ncempy') from exc
     try:
-        with fileDM(str(path), verbose=False) as reader:
-            result = reader.getDataset(dataset_index)
-        data = np.asarray(result['data'])
-        sizes, units, origins = result['pixelSize'], result['pixelUnit'], result['pixelOrigin']
+        with fileDM(str(path), verbose=False, on_memory=False) as reader:
+            # getDataset copies the complete signal. getMemmap uses the same
+            # thumbnail-aware dataset index but drops singleton dimensions and
+            # returns no calibration. Restore the declared dimensions and the
+            # matching (fast-to-slow on disk) calibration slice, as in ncempy.
+            mapped = reader.getMemmap(dataset_index)
+            ii = dataset_index if reader.numObjects == 1 else dataset_index + 1
+            rank = int(reader.dataShape[ii])
+            if not 1 <= rank <= 4:
+                raise ValueError('不支持的 DM4 标尺维数')
+            fast_shape = (reader.xSize[ii], reader.ySize[ii], reader.zSize[ii], reader.zSize2[ii])[:rank]
+            data = mapped.reshape(tuple(int(n) for n in reversed(fast_shape)))
+            start = sum(int(n) for n in reader.dataShape[:ii])
+            sizes, units, origins = (values[start:start + rank][::-1] for values in
+                                     (reader.scale, reader.scaleUnit, reader.origin))
         if data.dtype.kind not in 'biuf' or data.ndim < 1 or len(sizes) != data.ndim or len(origins) != data.ndim:
             raise ValueError('DM4 数据或维度标尺不受支持')
         # Same coordinate convention as ncempy.dmReader, without its four-decimal rounding.
@@ -54,7 +65,7 @@ def load_signal(path, modality, dataset_index=0):
                 permutation.remove(energy[0]); permutation.append(energy[0])
                 data = data.transpose(permutation)
                 calibrations = [calibrations[i] for i in permutation]
-        return data.astype(np.float64, copy=True), dict(dimensional_calibrations=calibrations,
+        return data, dict(dimensional_calibrations=calibrations,
                     calibration_source='DM4 embedded coordinates: (index-pixelOrigin)*pixelSize (ncempy.fileDM)' , dm4_axis_permutation=permutation)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError, AssertionError, UnicodeError, OverflowError) as exc:
         raise ValueError(f'DM4 解码失败（未按 NPY 读取）：{exc}') from exc

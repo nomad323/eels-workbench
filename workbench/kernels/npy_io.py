@@ -63,15 +63,18 @@ def load_npy_safe(path: str | Path, *, mmap: bool = False) -> np.ndarray:
     with p.open("rb") as fp:
         shape, dtype = read_npy_header(fp)
         size = math.prod(shape) * dtype.itemsize
-        if mmap:
-            if p.stat().st_size < fp.tell() + size:
-                raise OSError("Truncated NPY data")
-            if not size:
-                empty = np.empty(shape, dtype=dtype); empty.setflags(write=False)
-                return empty
-            return np.memmap(p, dtype=dtype, mode="r", offset=fp.tell(), shape=shape, order="C")
-        raw = read_exact(fp, size)
-    return np.frombuffer(raw, dtype=dtype).reshape(shape).astype(np.float64, copy=True)
+        if p.stat().st_size < fp.tell() + size:
+            raise OSError('Truncated NPY data')
+        if not size:
+            empty = np.empty(shape, dtype=dtype if mmap else np.float64)
+            empty.setflags(write=not mmap)
+            return empty
+        source = np.memmap(fp, dtype=dtype, mode='r', offset=fp.tell(), shape=shape, order='C')
+    if mmap:
+        return source
+    # Independent writable float64 output, without a second, file-sized bytes object.
+    from .large_arrays import copy_output
+    return copy_output(source, np.float64)
 
 
 def to_jsonable(x: Any) -> Any:

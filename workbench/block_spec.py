@@ -8,9 +8,8 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
-import numpy as np
-
-from .packet import DataPacket
+from .kernels.large_arrays import has_finite
+from .packet import DataPacket, ValueStats
 from .plotting import RenderedFigure
 
 
@@ -66,6 +65,7 @@ class BlockResult:
     metrics: dict[str, Any] = field(default_factory=dict)
     status: str = "ok"  # "ok" | "needs_review" (yellow light for low-confidence AI intuition or uncalibrated ROI)
     status_reason: str = ""
+    value_stats: ValueStats | None = None  # optional fused reduction for this result's packet only
 
 
 @dataclass
@@ -90,6 +90,10 @@ class BlockDefinition:
     # render_fn(computed_packet, all_params, context) -> (list[RenderedFigure], dict[str, Any], status, reason)
     compute_fn: Callable[..., DataPacket] | None = None
     render_fn: Callable[..., tuple[list[RenderedFigure], dict[str, Any], str, str]] | None = None
+
+    # Opt in only for blocks which cast/accumulate at their numerical boundary.
+    # Existing/custom blocks continue to receive float64 data and HAADF.
+    native_input: bool = False
 
     def default_params(self) -> dict[str, Any]:
         from copy import deepcopy
@@ -217,7 +221,7 @@ def validate_and_load_custom_block(
         raise ValueError("`compute_fn` 必须返回合法的 `DataPacket` 实例")
     if out_pkt.data.ndim != len(out_pkt.axes):
         raise ValueError(f"输出数组维度 ({out_pkt.data.ndim}) 与声明的语义轴 {out_pkt.axes} 数量不一致！")
-    if not np.any(np.isfinite(out_pkt.data)):
+    if not has_finite(out_pkt.data):
         raise ValueError("输出数组全部为 NaN/Inf，未通过有效支持域自检")
 
     figs, metrics, status, status_reason = defn.render_fn(out_pkt, defaults, {})

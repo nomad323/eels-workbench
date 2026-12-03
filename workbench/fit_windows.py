@@ -12,6 +12,7 @@ from scipy.ndimage import maximum_filter1d
 from scipy.signal import find_peaks, savgol_filter
 
 from .block_spec import ParamSpec
+from .kernels.large_arrays import reduce_array
 
 
 def parse_windows(value, name="拟合窗"):
@@ -84,12 +85,8 @@ def energy_mev(pkt):
 
 
 def pooled_spectrum(pkt):
-    moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
-    data = moved.reshape(-1, moved.shape[-1])
-    finite = np.isfinite(data)
-    count = finite.sum(axis=0)
-    return np.divide(np.sum(data, axis=0, dtype=np.float64, where=finite), count,
-                     out=np.full(data.shape[-1], np.nan), where=count > 0)
+    axes = tuple(i for i, axis in enumerate(pkt.axes) if axis != 'E')
+    return reduce_array(pkt.data, axes) if axes else np.where(np.isfinite(pkt.data), pkt.data, np.nan).astype(np.float64, copy=False)
 
 
 def _integer(params, key, default, minimum):

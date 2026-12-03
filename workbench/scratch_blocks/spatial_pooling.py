@@ -1,11 +1,113 @@
 """Non-overlapping spatial pooling with explicit edge and missing-support policies."""
 from __future__ import annotations
 
+import math
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec
+from ..kernels import large_arrays
+from ..kernels.large_arrays import empty_output, reduction_tiles, tile_shape, tiles
+from ..packet import ValueStats
 from ..kernels.npy_io import AxisCoord
 from .spatial_crop import SPATIAL, integer, render as render_spatial, transform_companions, transformed_meta
+
+
+class _Projection:
+    """Observe finalized output tiles while hot, instead of rereading a multi-GiB file for display and state."""
+    def __init__(self, shape, axes):
+        self.keep = [i for i, ax in enumerate(axes) if ax in SPATIAL][-2:]
+        self.reduce = tuple(i for i in range(len(shape)) if i not in self.keep)
+        shape = tuple(shape[i] for i in self.keep)
+        self.total = np.zeros(shape)
+        self.count = np.zeros(shape, dtype=np.intp)
+        self.stats = ValueStats()
+
+    def add(self, key, part, valid=None):
+        if valid is None:
+            valid = np.isfinite(part)
+        n = int(np.count_nonzero(valid))
+        self.stats.add(part, n)
+        dst = tuple(key[i] for i in self.keep)
+        if n == part.size:
+            self.total[dst] += np.sum(part, axis=self.reduce)
+            self.count[dst] += math.prod(part.shape[i] for i in self.reduce)
+        elif n:
+            self.total[dst] += np.sum(part, axis=self.reduce, where=valid)
+            self.count[dst] += valid.sum(axis=self.reduce)
+
+    def mean(self):
+        np.divide(self.total, self.count, out=self.total, where=self.count != 0)
+        self.total[self.count == 0] = np.nan
+        return self.total
+
+
+def _pool_array(array, factors, mode, mask=False, *, check_trim=False, projection=None):
+    shape = tuple(n // f for n, f in zip(array.shape, factors))
+    out = empty_output(shape, bool if mask else np.float64)
+    group = math.prod(factors)
+    missing = False
+    if group == 1:
+        # Default on insertion. No reshape/reduction, cube-sized bool mask or
+        # eager source promotion. Keep independent storage and strict Inf → NaN.
+        for key in tiles(shape):
+            target = out[key]
+            np.copyto(target, array[key], casting='unsafe')
+            valid = None
+            if not mask and array.dtype.kind == 'f':
+                valid = np.isfinite(target)
+                if not valid.all():
+                    missing = True
+                    np.copyto(target, np.nan, where=~valid)
+            if projection is not None:
+                projection.add(key, target, valid)
+        return out, missing
+
+    ends = tuple(n * f for n, f in zip(shape, factors))
+    trimmed = array[tuple(slice(end) for end in ends)]
+    # Split each dimension in place (even a transposed or trimmed view). Do
+    # not flatten the source or gather pixels into a second dense volume.
+    blocks = trimmed.reshape(tuple(v for pair in zip(shape, factors) for v in pair))
+    axes = tuple(range(1, blocks.ndim, 2))
+    with np.errstate(invalid='ignore', over='ignore'):
+        for src, dst, first, last in reduction_tiles(blocks.shape, axes, tile_shape(blocks.shape)):
+            part, target = blocks[src], out[dst]
+            if part.dtype.kind == 'f' and part.dtype.itemsize > 8:
+                part = part.astype(np.float64)  # preserve the science input's representable domain
+            if mask:
+                if first:
+                    np.all(part, axis=axes, out=target)
+                else:
+                    target &= np.all(part, axis=axes)
+                continue
+            if first:
+                np.sum(part, axis=axes, dtype=np.float64, out=target)
+            else:
+                target += np.sum(part, axis=axes, dtype=np.float64)
+            if array.dtype.kind == 'f' and not np.isfinite(target).all():
+                # Preserve finite-input overflow as before; only nonfinite
+                # *contributors* invalidate a cell, including lone +/-Inf.
+                invalid = ~np.isfinite(part).all(axis=axes)
+                if invalid.any():
+                    missing = True
+                    np.copyto(target, np.nan, where=invalid)
+            if last:
+                if mode == 'mean':
+                    target /= group
+                if projection is not None:
+                    projection.add(dst, target)
+    # The existing warning covers the whole primary input, including discarded
+    # edges. Inspect only disjoint edge slabs, never rescan the kept volume.
+    if check_trim and not missing and array.dtype.kind == 'f':
+        kept = [slice(None)] * array.ndim
+        for i, end in enumerate(ends):
+            if end != array.shape[i]:
+                kept[i] = slice(end, None)
+                edge = array[tuple(kept)]
+                if any(not np.isfinite(edge[k]).all() for k in tiles(edge.shape)):
+                    missing = True
+                    break
+                kept[i] = slice(end)
+    return out, missing
 
 
 def compute(pkt, params, ctx):
@@ -30,29 +132,22 @@ def compute(pkt, params, ctx):
         coord = coords.setdefault(axis, AxisCoord(1., 0., "px"))
         coord.offset += (factor - 1) * coord.scale / 2
         coord.scale *= factor
-    def pool(array, axes, mask):
-        # Reshape all spatial blocks before reducing once. This avoids the wrong
-        # weighting that repeated nanmean would give partly missing 2D blocks.
-        slices, shape, reduction = [], [], []
-        for i, axis in enumerate(axes):
-            factor = factors.get(axis, 1)
-            count = array.shape[i] // factor
-            slices.append(slice(0, count * factor))
-            shape.extend((count, factor))
-            reduction.append(2 * i + 1)
-        blocks = np.asarray(array[tuple(slices)]).reshape(shape)
-        reduction = tuple(reduction)
-        if mask:
-            return np.all(blocks, axis=reduction)
-        valid = np.all(np.isfinite(blocks), axis=reduction)
-        with np.errstate(invalid="ignore", over="ignore"):
-            result = np.sum(blocks, axis=reduction, dtype=np.float64)
-            if mode == "mean":
-                result /= np.prod([shape[i] for i in reduction])
-        return np.where(valid, result, np.nan)
-    data = pool(pkt.data, pkt.axes, False)
-    haadf, masks, background = transform_companions(pkt, pool)
-    if np.any(~np.isfinite(pkt.data)):
+    def axis_factors(axes):
+        return tuple(factors.get(axis, 1) for axis in axes)
+
+    main_factors = axis_factors(pkt.axes)
+    shape = tuple(n // f for n, f in zip(pkt.data.shape, main_factors))
+    # For mapped results the extra passes for the 1D/2D projection and exact
+    # claim check otherwise fault the output back from disk. Same finite counts.
+    display_shape = [n for n, ax in zip(shape, pkt.axes) if ax in SPATIAL][-2:]
+    projection = (_Projection(shape, pkt.axes) if math.prod(shape) * 8 >= large_arrays.MAP_BYTES
+                  and len(display_shape) < len(shape) and math.prod(display_shape) <= large_arrays.TILE_VALUES else None)
+    data, missing = _pool_array(pkt.data, main_factors, mode, check_trim=True, projection=projection)
+    if projection is not None:
+        ctx['spatial_preview'] = (data, projection.mean())
+        ctx['output_value_stats'] = projection.stats
+    haadf, masks, background = transform_companions(pkt, lambda a, axes, mask: _pool_array(a, axis_factors(axes), mode, mask)[0])
+    if missing:
         warnings.append("Pooling：含缺测/非有限像素的合并单元保留 NaN，不按零补齐或跨支持域求平均；掩膜采用全覆盖规则。")
     return pkt.copy_with(data=data, coords=coords, haadf=haadf, masks=masks, background=background,
                          series={}, meta=transformed_meta(pkt), warnings=list(dict.fromkeys(warnings)),
@@ -72,5 +167,5 @@ BLOCK_SPEC = BlockDefinition(
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均"}]),
         ParamSpec("edge_policy", "非整除边缘", kind="select", default="trim", options=[
             {"value": "trim", "label": "裁去末端余量并提示"}, {"value": "error", "label": "拒绝非整除尺寸"}]),
-    ], compute_fn=compute, render_fn=render,
+    ], native_input=True, compute_fn=compute, render_fn=render,
 )

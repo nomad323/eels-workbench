@@ -9,6 +9,23 @@ from .kernels.npy_io import AxisCoord, to_jsonable
 
 
 @dataclass
+class ValueStats:
+    """Exact Claim-Check reductions; chunks must be disjoint finalized values."""
+    finite: int = 0
+    lo: float = float('inf')
+    hi: float = -float('inf')
+
+    def add(self, chunk, count):
+        self.finite += count
+        if count == chunk.size:
+            self.lo = min(self.lo, float(chunk.min()))
+            self.hi = max(self.hi, float(chunk.max()))
+        elif count or not np.isnan(chunk).all():
+            self.lo = min(self.lo, float(np.nanmin(chunk)))
+            self.hi = max(self.hi, float(np.nanmax(chunk)))
+
+
+@dataclass
 class DataPacket:
     """Immutable-by-convention semantic data bundle passed between Scratch blocks."""
     sample_id: str
@@ -81,28 +98,25 @@ class DataPacket:
     def spatial_axes(self) -> list[str]:
         return [ax for ax in self.axes if ax in ("y", "x", "z", "q", "t")]
 
-    def claim_check_summary(self) -> dict[str, Any]:
+    def claim_check_summary(self, *, stats: ValueStats | None = None) -> dict[str, Any]:
         """Compact ~300-byte JSON Claim-Check summary safe for Pi Agent context (no raw arrays!)."""
         # Stream metadata scans: importing a read-only 4D NPY must not allocate
         # a cube-sized finite mask or an eager float64 copy just for the UI.
-        finite_count, val_min, val_max = 0, float("inf"), -float("inf")
-        if self.data.size:
-            for chunk in np.nditer(self.data, flags=["external_loop", "buffered"], order="K", buffersize=262144):
-                finite_count += int(np.count_nonzero(np.isfinite(chunk)))
-                if np.any(~np.isnan(chunk)):
-                    val_min = min(val_min, float(np.nanmin(chunk)))
-                    val_max = max(val_max, float(np.nanmax(chunk)))
-        finite_frac = finite_count / self.data.size if self.data.size else 0.0
-        if not finite_count:
-            val_min = val_max = 0.0
+        if stats is None:
+            stats = ValueStats()
+            for chunk in np.nditer(self.data, flags=['external_loop', 'buffered', 'zerosize_ok'], order='K', buffersize=262144):
+                count = chunk.size if chunk.dtype.kind in 'biu' else int(np.count_nonzero(np.isfinite(chunk)))
+                stats.add(chunk, count)
+        finite_frac = stats.finite / self.data.size if self.data.size else 0.0
+        val_min, val_max = (stats.lo, stats.hi) if stats.finite else (0., 0.)
         ranges = {}
         for idx, ax in enumerate(self.axes):
-            vals = self.axis_values(ax)
+            length = self.data.shape[idx]
             coord = self.coords.get(ax, AxisCoord())
             ranges[ax] = {
-                "length": int(self.data.shape[idx]),
-                "min": round(float(vals[0]), 4) if len(vals) else 0.0,
-                "max": round(float(vals[-1]), 4) if len(vals) else 0.0,
+                "length": int(length),
+                "min": round(float(coord.offset), 4) if length else 0.0,
+                "max": round(float(coord.offset + (length - 1) * coord.scale), 4) if length else 0.0,
                 "scale": round(float(coord.scale), 6),
                 "unit": coord.unit,
             }

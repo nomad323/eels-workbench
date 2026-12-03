@@ -11,6 +11,7 @@ from ..kernels.fitting_kk import (
     fit_powerlaw_background,
     fourier_log_deconv,
 )
+from ..kernels.large_arrays import empty_output, has_finite, reduce_array
 from ..kernels.spectral import _spectrum_tiles
 from ..packet import DataPacket
 from ..fit_windows import display_params, energy_mev, parse_windows, pooled_spectrum, window_params
@@ -82,13 +83,13 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
                                  primary=primary if absolute else [[lo_e * factor, hi_e * factor]], alternate=[],
                                  energy_unit="meV" if coord and coord.unit in ("eV", "meV") else "ch")
     warnings = list(pkt.warnings)
-    meta["unavailable"] = not bool(np.isfinite(net).any())
+    meta["unavailable"] = not has_finite(net)
     if meta["unavailable"]:
         warnings.append("所选窗口无足够局部有效支持；拟合/残差保留 NaN，请调整绝对能量区间")
     if absolute:
-        attempted = np.any(np.isfinite(moved), axis=-1)
-        success = np.any(np.isfinite(np.moveaxis(bg, pkt.axes.index("E"), -1)), axis=-1)
-        failed = int(np.count_nonzero(attempted & ~success))
+        fitted = np.moveaxis(bg, pkt.axes.index('E'), -1)
+        failed = sum(int(np.count_nonzero(np.isfinite(moved[t]).any(axis=-1) & ~np.isfinite(fitted[t]).any(axis=-1)))
+                     for t in _spectrum_tiles(moved.shape))
         if failed:
             warnings.append(f"Power-law 有 {failed} 条局部谱缺少足够正值拟合支持；背景/残差保留 NaN")
     if fit_info["negative_post_edge_fraction"] > 0.08:
@@ -174,7 +175,7 @@ register_block(
             ParamSpec("win_lo_pct", "旧背景窗起点 (%)", kind="hidden", default=32.0),
             ParamSpec("win_hi_pct", "旧背景窗终点 (%)", kind="hidden", default=46.0),
         ],
-        compute_fn=_compute_powerlaw,
+        native_input=True, compute_fn=_compute_powerlaw,
         render_fn=_render_powerlaw,
     )
 )
@@ -187,7 +188,7 @@ def _scale_pearson_background(values, bg_1d, fit_mask):
     use = fit_mask & np.isfinite(bg_1d)
     weights = bg_1d[use]
     squares = weights ** 2
-    out = np.empty(values.shape, dtype=np.float64)
+    out = empty_output(values.shape)
     for tile in _spectrum_tiles(values.shape):
         part = values[tile]
         # Keep the same energy-contiguous reduction for both cube and local preview.
@@ -211,7 +212,7 @@ def _preview_pearson_bg(raw, trace, params, pooled=None):
         return _compute_pearson_bg(trace, params, {})
     if pooled is None:
         axes = tuple(i for i, a in enumerate(raw.axes) if a != "E")
-        pooled = np.nanmean(raw.data, axis=axes, dtype=np.float64)
+        pooled = reduce_array(raw.data, axes, 'nanmean')
     model = _compute_pearson_bg(trace.copy_with(data=pooled), params, {})
     if model.meta.get("unavailable"):
         return model.copy_with(data=trace.data, background=None)
@@ -246,7 +247,7 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     neg_penalty = float(params.get("neg_penalty", 4.0))
 
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    y_pool = np.nanmean(pkt.data, axis=sp, dtype=np.float64) if sp else pkt.data
+    y_pool = reduce_array(pkt.data, sp, 'nanmean') if sp else pkt.data
     bg_1d, res_1d, info = fit_pearson_background_1d(
         e_vals,
         y_pool,
@@ -261,7 +262,7 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     if pkt.data.ndim > 1:
         moved = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
         bg_full = np.moveaxis(_scale_pearson_background(moved, bg_1d, fit_mask), -1, pkt.axes.index("E"))
-        res_full = pkt.data - bg_full
+        res_full = np.subtract(pkt.data, bg_full, out=empty_output(pkt.data.shape))
     else:
         bg_full, res_full = bg_1d, res_1d
     series = {}
@@ -294,7 +295,7 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     )
     if editor is not None:
         meta["window_editor"] = editor
-    meta["unavailable"] = not bool(np.isfinite(res_full).any())
+    meta["unavailable"] = not has_finite(res_full)
     return pkt.copy_with(
         data=res_full, series=series,
         background=bg_full,
@@ -343,8 +344,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         other_ax = "q" if "q" in pkt.axes else [ax for ax in pkt.axes if ax != "E"][-1]
         data = np.moveaxis(pkt.data, (pkt.axes.index(other_ax), pkt.axes.index("E")), (-2, -1))
         dims = tuple(range(data.ndim - 2))
-        count = np.isfinite(data).sum(axis=dims) if dims else None
-        map_2d = np.divide(np.nansum(data, axis=dims), count, out=np.full(data.shape[-2:], np.nan), where=count > 0) if dims else data
+        map_2d = reduce_array(data, dims, 'display_mean') if dims else data
         figs.append(
             make_image_figure(
                 map_2d,
@@ -424,13 +424,15 @@ def _compute_kk_deconv(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     damping = float(params.get("damping_ratio", 0.015))
     e_vals = pkt.axis_values("E")
 
+    axis = pkt.axes.index('E')
+    spectra = np.moveaxis(pkt.data, axis, -1)
     if mode == "fourier_log":
         span = float(e_vals[-1] - e_vals[0])
         hw = max(0.04 * span, float(np.median(np.diff(e_vals))) * 3.0)
-        c0 = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(np.nanmean(pkt.data.reshape(-1, len(e_vals)), axis=0)))])
-        ssd, info = fourier_log_deconv(pkt.data, e_vals - c0, zlp_window=(-hw, hw), damping_ratio=damping)
+        c0 = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(reduce_array(spectra, tuple(range(spectra.ndim - 1)), 'nanmean')))])
+        ssd, info = fourier_log_deconv(spectra, e_vals - c0, zlp_window=(-hw, hw), damping_ratio=damping)
         meta = dict(pkt.meta, kk_mode="fourier_log", kk_info=info)
-        return pkt.copy_with(data=ssd, meta=meta, provenance=pkt.provenance + ["fourier_log_ssd"])
+        return pkt.copy_with(data=np.moveaxis(ssd, -1, axis), meta=meta, provenance=pkt.provenance + ["fourier_log_ssd"])
 
     # FiniteCellKK Cauchy PV transform on positive energy axis
     de = float(np.median(np.diff(e_vals)))
@@ -438,23 +440,25 @@ def _compute_kk_deconv(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     if np.count_nonzero(pos_mask) < 6:
         e_pos = np.arange(1, len(e_vals) + 1, dtype=np.float64) * max(de, 0.1)
         left, right = e_pos - 0.45 * max(de, 0.1), e_pos + 0.45 * max(de, 0.1)
-        pv, moment = FiniteCellKK.prepare(left, right).apply(np.where(np.isfinite(pkt.data), pkt.data, 0.0))
-        out = pv
+        out, moment = FiniteCellKK.prepare(left, right).apply(spectra, zero_nonfinite=True)
     else:
         sub_e = e_vals[pos_mask]
         left, right = sub_e - 0.49 * de, sub_e + 0.49 * de
-        pv, moment = FiniteCellKK.prepare(left, right).apply(np.where(np.isfinite(pkt.data[..., pos_mask]), pkt.data[..., pos_mask], 0.0))
-        out = np.full_like(pkt.data, np.nan)
-        out[..., pos_mask] = pv
+        indices = np.flatnonzero(pos_mask)  # affine axis: positive cells form a contiguous slice
+        start, stop = indices[0], indices[-1] + 1
+        out = empty_output(spectra.shape)
+        out[..., :start] = np.nan
+        out[..., stop:] = np.nan
+        _, moment = FiniteCellKK.prepare(left, right).apply(spectra[..., start:stop], zero_nonfinite=True, out=out[..., start:stop])
 
     meta = dict(pkt.meta, kk_mode="finite_cell_kk", kk_info={"median_static_moment": round(float(np.nanmedian(moment)), 4)})
-    return pkt.copy_with(data=out, meta=meta, provenance=pkt.provenance + ["finite_cell_kk"])
+    return pkt.copy_with(data=np.moveaxis(out, -1, axis), meta=meta, provenance=pkt.provenance + ["finite_cell_kk"])
 
 
 def _render_kk_deconv(pkt: DataPacket, _params: dict[str, Any], _ctx: dict[str, Any]):
     e_vals = pkt.axis_values("E")
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    curve = np.nanmean(pkt.data, axis=sp) if sp else pkt.data
+    curve = reduce_array(pkt.data, sp, 'nanmean') if sp else pkt.data
     mode = pkt.meta.get("kk_mode", "fourier_log")
     label = "单散射分布 SSD (Fourier-Log)" if mode == "fourier_log" else "有限带 KK 主值积分 Re-proxy"
     fig = make_spectra_figure(
@@ -489,7 +493,7 @@ register_block(
             ),
             ParamSpec("damping_ratio", "频域阻尼比 (Fourier-Log)", kind="slider", tier="heavy", default=0.015, min_val=0.001, max_val=0.1, step=0.005),
         ],
-        compute_fn=_compute_kk_deconv,
+        native_input=True, compute_fn=_compute_kk_deconv,
         render_fn=_render_kk_deconv,
     )
 )
