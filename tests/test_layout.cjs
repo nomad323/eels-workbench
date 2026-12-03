@@ -1249,6 +1249,32 @@ test('tree delete-selected can remove the primary import with its confirmed depe
   assert.equal(await page.locator('#dataset-controls').isVisible(),true);
 });
 
+test('workshop keeps edited code when reopened or when a slow generation returns', async t => {
+  const {page} = await openFixture(t);
+  const pending = [];
+  await page.route('**/api/agent/forge-template', route => { pending.push(route); });
+  const editor = page.locator('#smith-code-editor'), generate = page.locator('#btn-smith-generate');
+  await page.getByRole('button', {name: '工坊'}).click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await pending[0].fulfill({json: {code: 'generated 1'}});
+  await page.waitForFunction(() => document.getElementById('smith-code-editor').value === 'generated 1');
+  await editor.fill('edited by hand');
+  await page.locator('#btn-close-smith').click();
+  await page.getByRole('button', {name: '工坊'}).click();
+  assert.equal(await editor.inputValue(), 'edited by hand');
+  assert.equal(pending.length, 1);
+  await generate.click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await editor.fill('edited while generating');
+  await pending[1].fulfill({json: {code: 'generated 2'}});
+  await page.waitForFunction(() => !document.getElementById('btn-smith-generate').disabled);
+  assert.equal(await editor.inputValue(), 'edited while generating');
+  await generate.click();
+  await page.waitForFunction(() => document.getElementById('btn-smith-generate').disabled);
+  await pending[2].fulfill({json: {code: 'generated 3'}});
+  await page.waitForFunction(() => document.getElementById('smith-code-editor').value === 'generated 3');
+});
+
 test('per-role uploads are explicit, JSON is optional, and applying replaces the selected root', async t => {
   const {page}=await openFixture(t,undefined,state=>{state.nodes[0].dataset={group_key:'demo'};},'root');
   const uploads=[], resolutions=[];let available=[], applied;

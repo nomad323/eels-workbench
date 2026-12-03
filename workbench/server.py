@@ -564,7 +564,10 @@ def api_promote_block(req: PromoteBlockReq) -> dict[str, Any]:
 def api_agent_compose(req: AgentComposeReq) -> dict[str, Any]:
     modality = engine.active_dataset.modality if engine.active_dataset else "EELS"
     recipe = compose_workflow_for_goal(req.goal, active_modality=modality)
-    engine.load_recipe_dict(recipe)
+    try:
+        engine.load_recipe_dict(recipe)  # transactional: the current workflow survives a failure
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"编排出的流程无法在当前数据上运行，已保留原流程: {exc}") from exc
     return {"recipe": recipe, "state": engine.serialize_state()}
 
 

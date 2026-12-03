@@ -1168,20 +1168,27 @@ function openSmithModal(node) {
   document.getElementById("smith-claim-check").textContent = JSON.stringify(node.claim_check || {});
   document.getElementById("smith-verify-feedback").style.display = "none";
   document.getElementById("smith-modal").classList.add("open");
-  generateSmithCode();
+  // Reopening the workshop must not replace code that was already generated or edited.
+  if (!document.getElementById("smith-code-editor").value.trim()) generateSmithCode();
 }
 
 async function generateSmithCode() {
   const prompt = document.getElementById("smith-prompt-input").value.trim();
-  if (!prompt || !ACTIVE_SMITH_PARENT) return;
+  const editor = document.getElementById("smith-code-editor"), button = document.getElementById("btn-smith-generate");
+  if (!prompt || !ACTIVE_SMITH_PARENT || button.disabled) return;
+  const before = editor.value;
+  button.disabled = true;
   try {
     const res = await apiFetch("/api/agent/forge-template", {
       method: "POST",
       body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, prompt }),
     });
-    document.getElementById("smith-code-editor").value = res.code;
+    if (editor.value === before) editor.value = res.code;
+    else showToast("生成期间代码已被修改，未覆盖；需要替换请再次点击生成", 4000);
   } catch (err) {
     showToast("生成代码失败: " + err.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
