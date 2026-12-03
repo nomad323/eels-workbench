@@ -273,6 +273,9 @@
     function energy(event) { const [lo,hi]=domain();return Math.max(lo,Math.min(hi,lo+(point(event,spectrum).x-48)/570*(hi-lo))); }
     function changeWindow(event) {
       if (!drag) return;
+      // A click, or pointer jitter below 3 plot units, is not an edit and must not create a manual draft.
+      if (!drag.moved && Math.abs(point(event, spectrum).x - drag.x) < 3) return;
+      drag.moved = true;
       const delta = energy(event) - drag.start, pair = drag.pair.slice();
       const x = data.x.filter(Number.isFinite), lo = Math.min(...x), hi = Math.max(...x), epsilon = Math.abs(x[1] - x[0]) / 100;
       if (drag.side === 'move') { const d = Math.max(lo - pair[0], Math.min(hi - pair[1], delta)); pair[0] += d; pair[1] += d; }
@@ -283,11 +286,12 @@
     }
     spectrum.addEventListener('pointerdown', event => {
       const target = event.target.closest('[data-window]'); if (!target || event.button !== 0) return;
-      event.preventDefault(); document.activeElement?.blur(); const index = Number(target.dataset.window); drag = { index, side: target.dataset.side, start: energy(event), pair: windows[index].slice() }; onWindows(clone(windows), true); spectrum.setPointerCapture(event.pointerId);
+      event.preventDefault(); document.activeElement?.blur(); const index = Number(target.dataset.window); drag = { index, side: target.dataset.side, start: energy(event), x: point(event, spectrum).x, pair: windows[index].slice(), moved: false }; spectrum.setPointerCapture(event.pointerId);
     });
     spectrum.addEventListener('pointermove', event => { if (drag) changeWindow(event); });
-    spectrum.addEventListener('pointerup', event => { if (!drag) return; changeWindow(event); drag = null; onWindows(clone(windows), false); });
-    spectrum.addEventListener('pointercancel', () => { if (drag) { drag = null; onWindows(clone(windows), false); } });
+    const endDrag = () => { const moved = drag.moved; drag = null; if (moved) onWindows(clone(windows), false); };
+    spectrum.addEventListener('pointerup', event => { if (!drag) return; changeWindow(event); endDrag(); });
+    spectrum.addEventListener('pointercancel', () => { if (drag) endDrag(); });
     spectrum.addEventListener('keydown', event => {
       const target = event.target.closest('[data-window]'); if (!target || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
       event.preventDefault(); const index = Number(target.dataset.window), side = Number(target.dataset.side), step = Math.abs(data.x[1] - data.x[0]);
