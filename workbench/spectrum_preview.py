@@ -159,18 +159,27 @@ def momentum_preview(pkt, requested, *, include_image=True, params=None, haadf_c
                   color_label="asinh scaled" if mode == "asinh" else "log₁₀ intensity" if mode == "log" else "Intensity (a.u.)",
                   norm_mode=mode)
     result = dict(indices=indices, eq_map=eq_map,
-                  axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)], value=i) for a, i in indices.items()],
-                  note="局部 E–q 图（保留完整 q / E 轴，未做空间或动量积分；强度缩放仅用于显示）")
+                  axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)], value=i) for a, i in indices.items()])
+    notes = ["局部 E–q 图（保留完整 q / E 轴，未做空间或动量积分；强度缩放仅用于显示）"]
     if mode == "log":
-        result["note"] += "；log 下非正强度不显示，科学数据保持不变"
-    if not np.isfinite(image).any():
-        result["note"] += "；当前位置无有效 EELS 支持，未补零或改选位置"
+        notes.append("log 下非正强度不显示，科学数据保持不变")
+    return _finish_preview(result, pkt, params, include_image, haadf_cache, notes,
+                           has_signal=np.isfinite(image).any())
+
+
+def _finish_preview(result, pkt, params, include_image, haadf_cache, notes, *, has_signal, fit_paused=False):
+    # Preserve the descriptive API note, but only report actionable diagnostics in the gallery.
+    warnings = []
+    if not has_signal:
+        warnings.append("当前位置无有效 EELS 支持，未补零或改选位置")
+    if fit_paused:
+        warnings.append("拟合暂停 / 未配置，仅显示原谱")
     if include_image:
-        result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
+        result["haadf"] = haadf_view(pkt, result["indices"], cmap=params.get("haadf_cmap", "magma"),
                                     percentile=params.get("percentile", 99.5), cache=haadf_cache)
         if pkt.haadf is not None and result["haadf"] is None:
-            result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
-    return to_jsonable(result)
+            warnings.append("HAADF 与当前命名网格不匹配，未启用伪联动")
+    return to_jsonable(dict(result, warnings=warnings, note="；".join(notes + warnings)))
 
 
 def local_display_curves(pkt, raw, indices, raw_indices, *, background):
@@ -212,17 +221,9 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
                                scale=params.get("spectrum_scale", "linear"), lo=display_lo, hi=float(np.max(x))),
                   extrapolated=extrapolated,
                   axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)],
-                             value=indices[a]) for a in indices],
-                  note="局部 EELS（位置与 q 均显式选择，未积分）" if "q" in pkt.axes else "局部 EELS（未做空间积分）")
-    if not np.isfinite(curves["原始谱"]).any():
-        result["note"] += "；当前位置无有效 EELS 支持，未补零或改选位置"
+                             value=indices[a]) for a in indices])
+    notes = ["局部 EELS（位置与 q 均显式选择，未积分）" if "q" in pkt.axes else "局部 EELS（未做空间积分）"]
     if np.any(extrapolated):
-        result["note"] += "；窗外模型为显示外推，不改变下游科学数组/有效域"
-    if pkt.meta.get("unavailable"):
-        result["note"] += "；拟合暂停 / 未配置，仅显示原谱"
-    if include_image:
-        result["haadf"] = haadf_view(pkt, indices, cmap=params.get("haadf_cmap", "magma"),
-                                    percentile=params.get("percentile", 99.5), cache=haadf_cache)
-        if pkt.haadf is not None and result["haadf"] is None:
-            result["note"] += "；HAADF 与当前命名网格不匹配，未启用伪联动"
-    return to_jsonable(result)
+        notes.append("窗外模型为显示外推，不改变下游科学数组/有效域")
+    return _finish_preview(result, pkt, params, include_image, haadf_cache, notes,
+                           has_signal=np.isfinite(curves["原始谱"]).any(), fit_paused=bool(pkt.meta.get("unavailable")))

@@ -561,9 +561,14 @@ function previewKind(node, fig) {
   return fig.curve_layout ? 'curve' : 'image';
 }
 
-function appendFigureControls(node, card) {
-  const list = element("div", "figures-list multi-figures");
-  list.setAttribute("aria-label", "节点图件与逐图导出（非临时局部预览）");
+function layoutGallery(gallery) {
+  const count = gallery.querySelectorAll(".fig-item, .geometry-editor, .haadf-point-view:not([hidden]), .spectrum-plot-pane:not([hidden])").length;
+  const columns = count === 4 ? 2 : Math.max(1, Math.min(count, 3));
+  gallery.style.setProperty("--plot-columns", columns);
+  gallery.toggleAttribute("data-multi-row", count > columns);
+}
+
+function appendFigureControls(node, card, gallery) {
   const legacy = element('details','legacy-figure-controls');
   legacy.appendChild(element('summary','','已有静态图件的导出选择'));
   (node.figures || []).forEach(fig => {
@@ -591,9 +596,8 @@ function appendFigureControls(node, card) {
       item.append(img);
     }
     item.append(figureToolbar(node, fig));
-    list.appendChild(item);
+    gallery.appendChild(item);
   });
-  if (list.childElementCount) card.appendChild(list);
   if (legacy.childElementCount > 1) card.appendChild(legacy);
 }
 
@@ -616,8 +620,11 @@ function syncFigureToolbar(item, figure) {
 }
 
 function buildBlockCardDOM(node, views = {}) {
-  const card = element("article", "block-card" + (node.spectrum_preview || node.geometry_editor ? " linked-view-card" : ""));
+  const card = element("article", "block-card");
   card.id = `card-${node.node_id}`; card.views = views;
+  const gallery = element("div", "plot-gallery");
+  gallery.setAttribute("role", "group");
+  gallery.setAttribute("aria-label", "节点图件与逐图导出");
   const shell = element("section", "inspector-shell");
   const panel = element("div", "params-panel");
   panel.setAttribute("aria-label", "当前节点参数");
@@ -633,10 +640,10 @@ function buildBlockCardDOM(node, views = {}) {
     const datasetControls = document.getElementById("dataset-controls");
     panel.appendChild(datasetControls);
   }
-  if (node.geometry_editor) card.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
-  if (node.spectrum_preview) card.appendChild(SpectrumView.create(node,
+  if (node.spectrum_preview) gallery.appendChild(SpectrumView.create(node,
     (windows, dragging, released) => queueFitWindows(node.node_id, windows, dragging, released), fig => figureToolbar(node,fig),
-    active => pointFitPriority(node.node_id, active), views.spectrum ??= {}));
+    active => pointFitPriority(node.node_id, active), views.spectrum ??= {}, () => layoutGallery(gallery)));
+  if (node.geometry_editor) gallery.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
@@ -649,15 +656,15 @@ function buildBlockCardDOM(node, views = {}) {
   });
   panel.appendChild(pBox);
   if (advancedBox.childElementCount) { advanced.appendChild(advancedBox); panel.appendChild(advanced); }
-  const figures = node.figures || [];
-  if (figures.length) {
-    appendFigureControls(node, card);
-  } else if (node.block_id === "export_sink") {
+  if (node.block_id === "export_sink") {
     const slides = element("div", "export-slides-scroll");
     slides.id = "export-slides-container";
     card.appendChild(slides);
-  } else if (!node.spectrum_preview) {
-    card.appendChild(element("p", "empty-hint", node.status_reason || "此节点暂未生成图件。请检查参数或上游数据。"));
+  } else {
+    card.appendChild(gallery);
+    if (node.figures?.length) appendFigureControls(node, card, gallery);
+    else if (!gallery.childElementCount) gallery.appendChild(element("p", "empty-hint", node.status_reason || "此节点暂未生成图件。请检查参数或上游数据。"));
+    layoutGallery(gallery);
   }
   const metrics = element("div", "metrics-bar");
   Object.entries(node.metrics || {}).forEach(([key, value]) => metrics.appendChild(element("span", "metric-tag", `${key}: ${value}`)));
@@ -703,7 +710,7 @@ function buildParamControlDOM(node, spec, value) {
   }
   const row = document.createElement("div");
   const isWindows = spec.kind === "windows" || spec.name === "primary_windows";
-  row.className = "param-row" + (isWindows || ["node_ref", "text", "dataset"].includes(spec.kind) ? " wide" : "");
+  row.className = "param-row";
 
   const labelLine = document.createElement("div");
   labelLine.className = "param-label-line";
@@ -739,7 +746,7 @@ function buildParamControlDOM(node, spec, value) {
 
   if (isWindows) {
     row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId,
-      factor:units.factor, step:units.show(Math.abs((node.window_editor?.x || [0,1]).slice(0,2).reduce((a,b) => b-a))),
+      factor:units.factor, step:FitWindowUI.channelStep(node.energy_axis, units.unit || 'meV', node.window_editor?.x, units.factor),
       onCommit: windows => {
         if (spec.name === "primary_windows") queueFitWindows(nodeId, windows || [], false);
         else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" }, true);
@@ -747,7 +754,6 @@ function buildParamControlDOM(node, spec, value) {
     return row;
   }
   if (["axes", "multiselect", "node_refs", "figure_refs"].includes(spec.kind)) {
-    row.classList.add("wide");
     const choices = element("div", "multi-choices");
     choices.id = controlId;
     choices.setAttribute("role", "group");
@@ -1035,13 +1041,14 @@ async function patchNodeParam(nodeId, patch, isLight, fitAttempt = null) {
         const oldSlots = Array.from(card.querySelectorAll(".fig-item"), item => [item.dataset.slotId, item.dataset.kind]);
         const nextSlots = updated.figures.filter(f => !hiddenByLinkedPlot(updated,f)).map(f => [f.slot_id, previewKind(updated,f)]);
         if (JSON.stringify(oldSlots) !== JSON.stringify(nextSlots)) {
-          // Only replace figure widgets: keep parameters, focus, description and scroll intact.
-          const viewer = card.querySelector(".spectrum-view");
-          const editor = card.querySelector('.geometry-editor');
-          card.querySelectorAll('.curve-preview').forEach(view => view.dispose());
-          card.replaceChildren(...[editor,viewer].filter(Boolean));
-          if (updated.figures.length) appendFigureControls(updated, card);
-          else if (!updated.spectrum_preview) card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
+          // Replace only the changed output widgets; leave the live viewers and parameters mounted.
+          const gallery = card.querySelector(".plot-gallery");
+          gallery.querySelectorAll(".curve-preview").forEach(view => view.dispose());
+          gallery.querySelectorAll(".fig-item, .empty-hint").forEach(item => item.remove());
+          card.querySelector(".legacy-figure-controls")?.remove();
+          if (updated.figures.length) appendFigureControls(updated, card, gallery);
+          else if (!gallery.childElementCount) gallery.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
+          layoutGallery(gallery);
         }
         card.querySelectorAll(".fig-item").forEach(item => {
           const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);

@@ -5,30 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="类 Scratch 分叉积木树 STEM-EELS 与同谱 HAADF 可扩展数据处理工作台，支持受限 Pi Agent 造块转正与固定网格累加 PPT 批量导出。" />
   <title>STEM-EELS 积木工作台 · Scratch Tree &amp; Pi Agent Workbench</title>
-  <link rel="stylesheet" href="/static/styles/index.css?v=absolute-crop-1" />
+  <link rel="stylesheet" href="/static/styles/index.css?v=full-sidebar-1" />
 </head>
 <body>
   <main class="workspace">
-    <section class="canvas-pane" aria-label="当前积木图件与参数">
-      <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与状态">
-        <section id="project-status" class="project-status" aria-label="工作台状态" aria-busy="false">
-          <p id="import-status" role="status" aria-live="polite" class="import-status">就绪，请选择数据。</p>
-          <progress id="project-progress" max="100" hidden aria-label="当前任务进度"></progress>
-        </section>
-      </aside>
-      <div class="figure-stage">
-        <div class="figure-stage-head">
-          <details id="export-options" class="global-export-options">
-            <summary>导出设置</summary>
-            <div class="export-options-panel">
-              <label>图片格式<select id="export-image-format" aria-label="全局图片导出格式"><option value="png">PNG</option><option value="svg">SVG</option></select></label>
-              <label>数据格式<select id="export-data-format" aria-label="全局数据导出格式"><option value="npy">NPY</option><option value="mat">MAT</option><option value="txt">TXT</option></select></label>
-              <p>即时导出与流程导出共用；数据附说明 JSON。</p>
-            </div>
-          </details>
-        </div>
-        <div id="active-node-root" class="active-node-root"></div>
+    <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与状态">
+      <section id="project-status" class="project-status" aria-label="工作台状态" aria-busy="false">
+        <p id="import-status" role="status" aria-live="polite" class="import-status">就绪，请选择数据。</p>
+        <progress id="project-progress" max="100" hidden aria-label="当前任务进度"></progress>
+      </section>
+    </aside>
+    <section class="figure-stage" aria-label="当前积木图件">
+      <div class="figure-stage-head">
+        <details id="export-options" class="global-export-options">
+          <summary>导出设置</summary>
+          <div class="export-options-panel">
+            <label>图片格式<select id="export-image-format" aria-label="全局图片导出格式"><option value="png">PNG</option><option value="svg">SVG</option></select></label>
+            <label>数据格式<select id="export-data-format" aria-label="全局数据导出格式"><option value="npy">NPY</option><option value="mat">MAT</option><option value="txt">TXT</option></select></label>
+            <p>即时导出与流程导出共用；数据附说明 JSON。</p>
+          </div>
+        </details>
       </div>
+      <div id="active-node-root" class="active-node-root"></div>
     </section>
     <section class="workflow-pane" aria-label="积木树">
       <div class="workflow-head">
@@ -178,14 +176,14 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/js/workflow-layout.js"></script>
-  <script src="/static/js/fit-windows.js?v=absolute-crop-1"></script>
+  <script src="/static/js/fit-windows.js?v=full-sidebar-1"></script>
   <script src="/static/js/plot-viewport.js?v=absolute-crop-1"></script>
   <script src="/static/js/curve-preview.js?v=absolute-crop-1"></script>
-  <script src="/static/js/spectrum-view.js?v=absolute-crop-1"></script>
+  <script src="/static/js/spectrum-view.js?v=full-sidebar-1"></script>
   <script src="/static/js/geometry-editor.js?v=local-notices-1"></script>
   <script src="/static/js/recipe-library.js"></script>
   <script src="/static/js/stitch-editor.js?v=absolute-crop-1"></script>
   <script src="/static/js/import-ui.js"></script>
-  <script src="/static/js/app.js?v=absolute-crop-1"></script>
+  <script src="/static/js/app.js?v=full-sidebar-1"></script>
 </body>
 </html>

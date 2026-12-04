@@ -16,15 +16,16 @@
   const spectrumViewBox = height => `${spectrumLeft} 0 ${640 - spectrumLeft} ${height}`;
   const verticalLabel = (x, y) => ({transform:`rotate(-90 ${x} ${y})`, class:'plot-y-label'});
   const {extent, limits, ticks} = PlotViewport;
-  function create(node, onWindows, toolbar, pointPriority = () => {}, state = {}) {
+  function create(node, onWindows, toolbar, pointPriority = () => {}, state = {}, onLayout = () => {}) {
     const box = el('section', 'spectrum-view');
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
     const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
-    box.classList.toggle('fit-view', fitView);
     const controls = el('div', 'spectrum-position-controls');
+    const header = el('div', 'spectrum-header');
     const plots = el('div', 'linked-spectrum-plots');
     const imageBox = el('div', 'haadf-point-view');
+    imageBox.hidden = true;
     const image = sv('svg', { role: 'img', 'aria-label': 'HAADF 局部谱位置图' });
     imageBox.appendChild(image);
     const spectrum = sv('svg', { viewBox: spectrumViewBox(360), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS、拟合谱及绝对能量拟合窗' });
@@ -54,15 +55,19 @@
     const rawTop = 33, rawBottom = 290;
     plots.append(imageBox, spectrumBox);
     for (const fig of node.linked_figures || []) {
-      const host = fig.slot_id === 'linked_haadf' ? imageBox : fig.slot_id === 'linked_fit' ? mainPane :
-        fig.slot_id === 'linked_residual' ? residualPane : spectrumBox;
+      const host = fig.slot_id === 'linked_haadf' ? imageBox : fig.slot_id === 'linked_residual' ? residualPane : mainPane;
       host.classList.add('linked-export'); host.dataset.slotId = fig.slot_id;
       host.appendChild(toolbar(fig));
     }
     const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
+    function showStatus(message = '') {
+      status.textContent = message;
+      header.hidden = !message && !controls.childElementCount;
+    }
     const closeZoom = el('button', 'btn close-plot-zoom', '关闭放大（Esc）');
     closeZoom.type = 'button'; closeZoom.hidden = true;
-    box.append(closeZoom, controls, plots, status);
+    header.append(controls, status);
+    box.append(closeZoom, header, plots);
     let zoomSource = null;
     box.openZoom = type => {
       zoomSource = type === 'image' ? image : type === 'residual' ? residual : spectrum;
@@ -299,7 +304,7 @@
       };
       const residualValues = selected(curves['残差'], residualView), hasFit = curves['拟合谱']?.some(Number.isFinite);
       resetResidualPane(fitView || Object.hasOwn(curves, '残差'), residualValues.length ? '' :
-        curves['残差'] ? '当前位置和显示能区内没有有效残差。' : '暂无拟合残差，请查看下方拟合状态。');
+        curves['残差'] ? '当前位置和显示能区内没有有效残差。' : '暂无拟合残差，请查看拟合状态。');
       const title = draftWindows !== null ? previewPending ? '局部 EELS · 正在预拟合（未更新下游）' : '局部 EELS · 临时预拟合（未更新下游）' :
         hasFit ? '局部 EELS · 原谱 / 拟合' : '局部 EELS · 原谱';
       text(spectrum,333,17,title,{'font-weight':'bold',class:'plot-title'});
@@ -348,6 +353,7 @@
       const notice = residual.querySelector('.residual-notice'); if (notice) residual.append(notice);
       const windowLayer = sv('g', {'clip-path':`url(#${rawAxis.clipId})`});
       spectrum.appendChild(windowLayer);
+      const step = FitWindowUI.channelStep(node.energy_axis, unit, x, factor);
       for (const [i, pair] of windows.entries()) {
         const a=Math.max(lo,pair[0]),b=Math.min(hi,pair[1]);if(a>=b)continue;
         windowLayer.appendChild(sv('rect',{x:px(a),y:rawTop,width:px(b)-px(a),height:rawBottom-rawTop,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
@@ -361,7 +367,8 @@
           windowLayer.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:rawTop,y2:rawBottom,class:'fit-window-boundary',
             stroke:'#2563eb','stroke-width':1,'vector-effect':'non-scaling-stroke','pointer-events':'none'}));
         }
-        text(spectrum,px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
+        const bounds = FitWindowUI.shortPair(pair.map(value => value * factor), step);
+        text(spectrum,px(a)+4,28,`${bounds.join('–')} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
       }
       const extrapolated = data.extrapolated?.some(Boolean);
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
@@ -393,7 +400,6 @@
       else if (drag.side === '0') pair[0] = Math.max(lo, Math.min(pair[1] - epsilon, pair[0] + delta));
       else pair[1] = Math.min(hi, Math.max(pair[0] + epsilon, pair[1] + delta));
       windows[drag.index] = delta === 0 ? drag.pair.slice() : pair.map(nice); drawSpectrum(); onWindows(clone(windows), true);
-      status.textContent = '拟合窗口已变化，正在重算原谱 / 拟合谱 / 残差…';
     }
     spectrum.addEventListener('pointerdown', event => {
       const target = event.target.closest('[data-window]'); if (!target || event.button !== 0 || event.ctrlKey || !event.isPrimary) return;
@@ -431,11 +437,12 @@
         data = next; previewPending = draftWindows !== requestedDraft;
         // Keep a newer pointer position while an older request was in flight.
         if (!pointDrag && !pointPending) { indices = { ...next.indices }; positions.set(positionKey, { ...indices }); }
-        prepareAxes(); drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
-          (draftWindows !== null ? ' · 当前仅为局部预览；松开拟合窗即更新整份数据。' : '');
+        prepareAxes(); drawImage(); drawControls(); drawSpectrum();
+        showStatus((next.warnings || []).join('；'));
+        onLayout();
       } catch (error) {
         if (error.name !== 'AbortError' && serial === sequence && box.isConnected) {
-          status.textContent = '局部谱读取失败：' + error.message;
+          showStatus('局部谱读取失败：' + error.message);
           if (!data) resetResidualPane(fitView, '未能读取局部谱，暂无残差。');
         }
       }

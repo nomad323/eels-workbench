@@ -517,9 +517,14 @@ class WorkflowHTTPTests(unittest.TestCase):
                 applied = self.request('/api/imports/apply', selection)
                 root = applied['node_id']
                 self.assertEqual(len(applied['state']['nodes']), 1)
+                self.assertEqual(applied['state']['nodes'][0]['energy_axis'],
+                                 {'native': 'meV', 'display': 'meV', 'channel_step': 1.})
                 child = self.request('/api/nodes', {'parent_id': root, 'block_id': 'eels_spatial_integrate'})['added_node_id']
-                fit = self.request('/api/nodes', {'parent_id': root, 'block_id': 'zlp_exppoly2',
-                    'params': {'primary_windows': [[-60., -20.], [20., 60.]]}})['added_node_id']
+                fit_response = self.request('/api/nodes', {'parent_id': root, 'block_id': 'zlp_exppoly2',
+                    'params': {'primary_windows': [[-60., -20.], [20., 60.]]}})
+                fit = fit_response['added_node_id']
+                fit_axis = next(n['energy_axis'] for n in fit_response['state']['nodes'] if n['node_id'] == fit)
+                self.assertEqual(fit_axis['channel_step'], 1.)
                 before = isolated.export_recipe_dict()
                 packets = dict(isolated.cached_packets)
                 preview = self.request(f'/api/nodes/{fit}/spectrum', {'indices': {'y': 0, 'x': 1},

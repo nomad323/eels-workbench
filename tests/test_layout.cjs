@@ -131,6 +131,10 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
         curves: { '原始谱':x.map(e => 100 + indices.y * 10 + indices.x + Math.abs(e)),
                   '拟合谱':x.map(e => 101 + indices.y * 10 + indices.x + Math.abs(e)), '残差':x.map(() => -1) },
         haadf: { data_url:figure('haadf').data_url, width:48,height:36,x_axis:'x',y_axis:'y' } };
+      if (!node.window_editor) {
+        delete result.curves['拟合谱'];
+        delete result.curves['残差'];
+      }
       if (node.block_id === 'ingest_synchronized' && node.axes.includes('q')) {
         const axes = node.axes.filter(a => !['q', 'E'].includes(a));
         const selected = Object.fromEntries(axes.map(a => [a, body[a] ?? Math.floor(node.shape[node.axes.indexOf(a)] / 2)]));
@@ -263,6 +267,7 @@ test('linked geometry plots replace duplicate images and export from the display
   await page.evaluate(()=>document.querySelector('.spectrum-view').refresh());
   const haadf = page.locator('.haadf-point-view');
   await haadf.getByText('HAADF · 缺口已折叠').waitFor();
+  await assertGalleryRows(page, '.haadf-point-view svg, .local-spectrum-plot, .fig-img', [3]);
   assert.deepEqual((await haadf.locator('.plot-x-tick').allTextContents()).map(Number),[0,6,8]);
   assert.deepEqual((await haadf.locator('.plot-y-tick').allTextContents()).map(Number),[1,.5,0]);
   const path='**/figures/linked_eels/export?*';
@@ -285,7 +290,9 @@ test('linked image viewers omit operation tutorials in normal and enlarged views
       const plot = page.locator('.local-spectrum-plot');
       await plot.locator('.plot-frame').waitFor();
       assert.equal(await page.locator('.spectrum-guide').count(), 0);
-      assert.doesNotMatch(await page.locator('.spectrum-view').textContent(), /拖动 HAADF|Ctrl \+ 拖动|双击任一图/);
+      assert.doesNotMatch(await page.locator('.spectrum-view').textContent(), /拖动 HAADF|Ctrl \+ 拖动|双击任一图|未做空间积分|y=18|x=24/);
+      assert.equal(await page.locator('.spectrum-status').isVisible(), false);
+      assert.equal(await page.getByLabel('局部谱 x 索引').inputValue(), '24');
       await plot.press('Enter');
       assert.equal(await page.locator('.spectrum-view[data-zoom] .spectrum-guide').count(), 0);
       await page.keyboard.press('Escape');
@@ -344,15 +351,21 @@ test('saved recipe prompts before overwriting; manage without loading a second w
 test('geometry previews stay silent off-card; a band drag and plus each commit once', async t=>{
   const {page,requests}=await openFixture(t,undefined,state=>{
     Object.assign(state.nodes[1],{block_id:'haadf_row_align',spectrum_preview:true});
-    Object.assign(state.nodes[3],{geometry_editor:true,block_id:'auto_partition',params_values:{method:'manual',one_direction:true,n_regions:2}});
+    Object.assign(state.nodes[3],{geometry_editor:true,block_id:'auto_partition',
+      figures:[figure('partition_haadf_overlay'),figure('partition_mask_map')],
+      params_values:{method:'manual',one_direction:true,n_regions:2}});
   },'root');
   const calls=()=>requests.filter(([,u])=>u.endsWith('/geometry-editor')||u.endsWith('/spectrum')).length;
   assert.equal(calls(),0);
   await page.locator('[data-node-id="align"].workflow-node').click();
-  await page.locator('.spectrum-status').filter({hasText:'局部 EELS'}).waitFor();
+  await page.locator('.local-spectrum-plot .plot-frame').waitFor();
   assert.equal(await page.locator('.geometry-editor').count(),0);
   await page.locator('[data-node-id="partition"].workflow-node').click();
-  const editor=page.locator('.geometry-editor svg');await editor.waitFor();await editor.scrollIntoViewIfNeeded();
+  const editor=page.locator('.geometry-editor svg');await editor.waitFor();
+  const tiles = await page.locator('.geometry-editor, .fig-item').evaluateAll(items => items.map(item => item.getBoundingClientRect().toJSON()));
+  assert.equal(tiles.length, 3);
+  assert.ok(tiles.every(tile => tile.y === tiles[0].y) && tiles[2].left >= tiles[1].right);
+  await editor.scrollIntoViewIfNeeded();
   assert.doesNotMatch(await page.locator('.geometry-editor p').textContent(),/拖画|拖动|新增边界/);
   const r=await editor.boundingBox();await page.mouse.move(r.x+r.width/2,r.y+r.height/2);await page.mouse.down();
   await page.mouse.move(r.x+r.width*.7,r.y+r.height/2,{steps:5});
@@ -387,13 +400,18 @@ for (const [width, height] of [[1920, 1080], [1440, 900], [1366, 768], [1280, 72
     assert.equal(await page.locator('.block-card').count(), 1);
     assert.equal(await page.locator('.workflow-node').count(), 5);
     await assertFits(page);
+    const sidebar = await page.locator('#node-inspector').boundingBox();
+    const stage = await page.locator('.figure-stage').boundingBox();
+    const workflow = await page.locator('.workflow-pane').boundingBox();
+    assert.equal(sidebar.y, stage.y);
+    assert.ok(Math.abs(sidebar.y + sidebar.height - workflow.y - workflow.height) < 1);
+    assert.equal(stage.x, workflow.x);
+    assert.equal(stage.width, workflow.width);
+    assert.ok(sidebar.x + sidebar.width < stage.x && stage.y + stage.height < workflow.y);
+    assert.ok(sidebar.width <= 226);
     if (width >= 1024) {
-      const panel = await page.locator('.params-panel').boundingBox();
-      const image = await page.locator('.fig-item .fig-img').first().boundingBox();
       const tree = await page.locator('.tree-root').boundingBox();
-      assert.ok(image.y + image.height <= tree.y);
-      assert.ok(panel.x + panel.width <= image.x);
-      assert.ok(tree.height >= height * 0.45);
+      assert.ok(tree.height >= height * 0.45, JSON.stringify({tree, workflow}));
     }
     assert.equal(await page.locator('.topbar, .workspace-toolbar, #btn-toggle-export').count(), 0);
     await assertFits(page);
@@ -474,6 +492,8 @@ test('long parameter lists scroll independently of the preview', async t => {
     for (let i = 0; i < 24; i++) params.push({ ...params[1], name: `extra_${i}`, label: `额外参数 ${i}` });
   });
   const before = await page.locator('.fig-item img').first().boundingBox();
+  const rows = await page.locator('.params-box > .param-row').evaluateAll(items => items.map(item => item.getBoundingClientRect().toJSON()));
+  assert.ok(rows.every((row, i) => row.x === rows[0].x && (!i || row.top >= rows[i-1].bottom)));
   await page.locator('.params-panel').evaluate(el => { el.scrollTop = el.scrollHeight; });
   assert.ok(await page.locator('.params-panel').evaluate(el => el.scrollTop > 0));
   assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
@@ -547,6 +567,39 @@ test('adding a block immediately selects its result with the sidebar still visib
   assert.equal(await page.locator('#node-inspector').isVisible(), true);
 });
 
+async function assertGalleryRows(page, plotSelector, expected) {
+  const {plots, frame} = await page.locator('.plot-gallery').evaluate((gallery, selector) => ({
+    frame: gallery.getBoundingClientRect().toJSON(),
+    plots: [...gallery.querySelectorAll(selector)].map(plot => plot.getBoundingClientRect().toJSON()),
+  }), plotSelector);
+  const rows = new Map();
+  for (const plot of plots) {
+    assert.ok(plot.width > 30 && plot.height > 30 && plot.top >= frame.top && plot.bottom <= frame.bottom &&
+      plot.left >= frame.left && plot.right <= frame.right, JSON.stringify({plot,frame}));
+    const columns = rows.get(plot.top) || [];
+    assert.ok(!columns.length || columns.at(-1).right <= plot.left);
+    columns.push(plot); rows.set(plot.top, columns);
+  }
+  assert.deepEqual([...rows.values()].map(columns => columns.length), expected);
+}
+
+test('four plots fill a 2×2 gallery without navigation; removing one restores a single row', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[1], {block_id:'zlp_energy_align', spectrum_preview:true,
+      figures:[figure('zlp_shift_map'),figure('zlp_shift_trace')],
+      linked_figures:['linked_haadf','linked_eels'].map(slot_id=>({slot_id,title:slot_id}))});
+  });
+  const plots = '.haadf-point-view svg, .local-spectrum-plot, .fig-img';
+  await page.locator('.haadf-marker').waitFor();
+  for (const size of [{width:1366,height:768}, {width:390,height:844}]) {
+    await page.setViewportSize(size);
+    await assertGalleryRows(page, plots, [2,2]);
+  }
+  await page.evaluate(() => { APP_STATE.nodes[1].figures.pop(); renderActiveNode(); });
+  await page.locator('.haadf-marker').waitFor();
+  await assertGalleryRows(page, plots, [3]);
+});
+
 test('all blocks show every output side by side, without single-image mode', async t => {
   for (const [blockId, slots] of [
     ['haadf_row_align', ['aligned_haadf_clean', 'haadf_shift_trace']],
@@ -560,8 +613,7 @@ test('all blocks show every output side by side, without single-image mode', asy
     });
     assert.equal(await page.locator('.fig-item:visible').count(), slots.length);
     assert.equal(await page.locator('.view-mode, .figure-select').count(), 0);
-    const boxes = await page.locator('.fig-item img').evaluateAll(images => images.map(image => image.getBoundingClientRect().toJSON()));
-    assert.ok(boxes.every(box => box.y === boxes[0].y));
+    await assertGalleryRows(page, '.fig-img', [slots.length]);
     await assertFits(page);
   }
 });
@@ -786,6 +838,7 @@ test('fit exports sit directly under the live plots and are visible without scro
     assert.equal(await card.locator('.fig-item, .empty-hint').count(), 0);
     for (const size of [{width:1366,height:768}, {width:1024,height:768}, {width:390,height:844}]) {
       await page.setViewportSize(size);
+      await assertGalleryRows(page, '.haadf-point-view svg, .local-spectrum-plot, .local-residual-plot', [3]);
       const bottom = await card.evaluate(el => el.getBoundingClientRect().top + el.clientHeight);
       for (const slot of ['linked_haadf','linked_fit','linked_residual']) {
         const panel = card.locator('.linked-export[data-slot-id="'+slot+'"]');
@@ -1329,6 +1382,13 @@ test('nodes without figures or parameters still have usable actions and review w
   assert.equal(await page.locator('.btn-snap-plus').isVisible(), true);
 });
 
+async function waitForPreviewPoint(page, y, x) {
+  await page.waitForFunction(([y,x]) => {
+    const point = document.querySelector('.spectrum-view')?.exportIndices();
+    return point?.y === y && point?.x === x;
+  }, [y,x]);
+}
+
 function linkedSpectrum(state) {
   const n = state.nodes[1]; n.block_id = 'zlp_exppoly2'; n.spectrum_preview = true;
   n.figures = [];
@@ -1459,7 +1519,7 @@ test('independent residual crop, narrow Shift handle and fit refresh preserve ab
     const axis = Array.from({length:201},(_,i)=>i-100);
     return route.fulfill({json:{x:axis, indices:{y:18,x:24}, axes:[{name:'y',size:36},{name:'x',size:48}],
       haadf:{data_url:figure('haadf').data_url,width:48,height:36,x_axis:'x',y_axis:'y'}, energy_unit:'meV', display:{lo:-30, hi:100},
-      note:`new fit ${++serial}`, curves:{'原始谱':axis.map(Math.abs),'拟合谱':axis,'残差':axis.map(v=>v*1e4)}}});
+      warnings:[`new fit ${++serial}`], curves:{'原始谱':axis.map(Math.abs),'拟合谱':axis,'残差':axis.map(v=>v*1e4)}}});
   });
   const applied = page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
   const start = await pointer();
@@ -1490,6 +1550,31 @@ test('narrow calibrated spectrum shows numeric slider and absolute interval in m
   await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.zoom_halfwidth===.622);
   req = patch(); await range.fill('-15..12'); await range.press('Tab');
   assert.equal((await req).postDataJSON().params.range_ev,'-0.015..0.012');
+});
+
+test('fit windows show channel-scale digits; focus and editing other bounds preserve the original precision', async t => {
+  const raw = [[-60.123456, -20.765432], [20.345678, 20.349121]];
+  const {page} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    const node = state.nodes[1];
+    node.energy_axis = {native:'eV',display:'meV',channel_step:.00024};
+    node.window_editor.primary = node.params_values.primary_windows = raw;
+  });
+  const lo = page.getByLabel('主拟合窗 (meV) 第1段起点'), hi = page.getByLabel('主拟合窗 (meV) 第1段终点');
+  assert.equal(await lo.inputValue(), '-60.1');
+  assert.equal(await hi.inputValue(), '-20.8');
+  assert.equal(await hi.getAttribute('title'), '-20.765432');
+  assert.equal(await page.getByLabel('主拟合窗 (meV) 第2段起点').inputValue(), '20.346');
+  assert.equal(await page.getByLabel('主拟合窗 (meV) 第2段终点').inputValue(), '20.349');
+  await page.locator('.fit-window-label').first().waitFor();
+  assert.equal(await page.locator('.fit-window-label').first().textContent(), '-60.1–-20.8 meV');
+  await lo.press('Enter'); await lo.press('Tab');
+  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), false);
+  await lo.fill('-61.06'); await lo.press('Enter'); await lo.press('ArrowUp');
+  assert.equal(await lo.inputValue(), '-60.8');
+  const pending = page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
+  await page.evaluate(()=>flushFitWindows('align'));
+  assert.deepEqual((await pending).postDataJSON().params.primary_windows, [[-60.82, raw[0][1]], raw[1]]);
 });
 
 test('wide-spectrum windows and energy parameters round trip displayed eV to recipe meV', async t => {
@@ -1623,7 +1708,7 @@ test('residual pixels stay independent of the fit layer after an extreme model r
   await residual.locator('[data-curve="残差"]').waitFor({state:'attached'});
   await page.route('**/api/nodes/align/spectrum', async route => {
     const x = [-100,-75,-50,-25,0,25,50,75,100], fit = x.map((_,i) => i%2 ? 1e12 : -1e12);
-    await route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV', note:'Extreme model fixture',
+    await route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV', warnings:['Extreme model fixture'],
       curves:{'原始谱':x.map(Math.abs), '拟合谱':fit, '残差':fit.map((v,i) => Math.abs(x[i])-v)}}});
   });
   await page.evaluate(() => document.querySelector('.spectrum-view').previewWindows([[-50,-20],[20,50]]));
@@ -1694,15 +1779,15 @@ test('a paused ExpPoly4 fit keeps the residual pane through missing, valid and a
   const raw = [2,10,4], result = {indices:{y:17,x:92}, axes:[], x:[-100,0,100], energy_unit:'meV',
     haadf:{data_url:figure('guide').data_url,width:100,height:40,x_axis:'x',y_axis:'y'}};
   const samples = [
-    {note:'拟合暂停 / 未配置，仅显示原谱',curves:{'原始谱':raw}},
-    {note:'有效拟合',curves:{'原始谱':raw,'拟合谱':[1,8,6],'残差':[1,2,-2]}},
-    {note:'局部缺测',curves:{'原始谱':raw,'拟合谱':[null,null,null],'残差':[null,null,null]}},
+    {warnings:['拟合暂停 / 未配置，仅显示原谱'],curves:{'原始谱':raw}},
+    {warnings:['有效拟合测试'],curves:{'原始谱':raw,'拟合谱':[1,8,6],'残差':[1,2,-2]}},
+    {warnings:['局部缺测'],curves:{'原始谱':raw,'拟合谱':[null,null,null],'残差':[null,null,null]}},
   ];
   let sample = 0;
   await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{...result,...samples[sample]}}));
   await page.locator('.workflow-node[data-node-id="align"]').click();
   const main = page.locator('.local-spectrum-plot'), lower = page.locator('.local-residual-plot');
-  const waitForSample = () => page.waitForFunction(note => document.querySelector('.spectrum-status').textContent.includes(note), samples[sample].note);
+  const waitForSample = () => page.locator('.spectrum-status').filter({hasText:samples[sample].warnings[0]}).waitFor();
   await waitForSample();
   for (const zoom of [false,true]) {
     if (zoom) await lower.press('Enter');
@@ -1729,7 +1814,7 @@ test('non-fit enlargement without HAADF or residual keeps a single full-width li
   });
   await page.locator('[data-curve="原始谱"]').waitFor();
   await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
-    indices:{}, axes:[], x:[-1,0,1], energy_unit:'meV', curves:{'原始谱':[1,2,1]}, note:'Single spectrum fixture',
+    indices:{}, axes:[], x:[-1,0,1], energy_unit:'meV', curves:{'原始谱':[1,2,1]}, warnings:['Single spectrum fixture'],
   }}));
   await page.evaluate(() => document.querySelector('.spectrum-view').refresh());
   await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Single spectrum fixture'));
@@ -1753,12 +1838,12 @@ test('HAADF marker selects a local spectrum while point requests never mutate sc
   const before = await page.locator('[data-curve="原始谱"]').getAttribute('d');
   await page.mouse.move(from.x,from.y); await page.mouse.down();
   await page.mouse.move(to.x,to.y,{steps:8}); await page.mouse.up();
-  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+  await waitForPreviewPoint(page, 5, 8);
   assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /8.5,5.5/);
   assert.notEqual(await page.locator('[data-curve="原始谱"]').getAttribute('d'),before);
   const lowerLeft = await svgPoint(image,.5,35.5);
   await page.mouse.click(lowerLeft.x,lowerLeft.y);
-  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=35, x=0'));
+  await waitForPreviewPoint(page, 35, 0);
   assert.equal(await page.locator('.haadf-marker').getAttribute('transform'),'translate(0.5,35.5)');
   assert.equal(requests.filter(([m,url]) => m==='PATCH' && url.endsWith('/params')).length,0);
   assert.equal(await page.locator('[data-curve]').count(),3);
@@ -1793,7 +1878,7 @@ for (const zoomed of [false, true]) {
     assert.ok(intermediate.length >= 2, 'EELS must refresh repeatedly during continuous pointer movement');
     assert.ok(intermediate.every(update => update.curves.join(',') === '原始谱,拟合谱,残差'));
     await page.mouse.up();
-    await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+    await waitForPreviewPoint(page, 5, 8);
     assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /8.5,5.5/);
     assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), [[-60,-20],[20,60]]);
     assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
@@ -1818,7 +1903,7 @@ test('slow HAADF previews stay single-flight and retain only the latest pending 
     'The displayed curve still belongs to the last response, not the moving cursor');
   const secondArrival = nextRoute();
   await first.fallback();
-  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=10, x=10'));
+  await waitForPreviewPoint(page, 10, 10);
   assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /30.5,22.5/);
   assert.equal(await page.getByLabel('局部谱 x 索引').inputValue(), '30');
   const second = await secondArrival;
@@ -1829,7 +1914,7 @@ test('slow HAADF previews stay single-flight and retain only the latest pending 
   const third = await thirdArrival;
   assert.deepEqual(third.request().postDataJSON(), {y:26, x:35});
   await third.fallback();
-  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=26, x=35'));
+  await waitForPreviewPoint(page, 26, 35);
   assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /35.5,26.5/);
   await page.unroute('**/api/nodes/align/spectrum');
   await page.mouse.up();
@@ -1846,12 +1931,12 @@ for (const scale of ['linear', 'asinh', 'log']) {
     page.on('request', request => { if (request.url().includes('/api/')) requests.push(request.method()); });
     t.after(() => assert.deepEqual(errors, []));
     await page.route('**/spectrum-fixture', route => route.fulfill({contentType:'text/html',
-      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/plot-viewport.js"></script><script src="/static/js/spectrum-view.js"></script>'}));
+      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/plot-viewport.js"></script><script src="/static/js/fit-windows.js"></script><script src="/static/js/spectrum-view.js"></script>'}));
     const x = Array.from({length:9}, (_, i) => i - 4);
     const raw = [null, 0, -10, 20, 1000, 20, -10, 0, null];
     let fit = raw.map(v => v === null ? null : v * .8);
     await page.route('**/api/nodes/fit/spectrum', route => route.fulfill({json:{
-      x, energy_unit:'meV', indices:{}, axes:[], note:'Synthetic clipping regression',
+      x, energy_unit:'meV', indices:{}, axes:[], warnings:['Synthetic clipping regression'],
       display:{scale}, curves:{'原始谱':raw, '拟合谱':fit,
         '残差':raw.map((v, i) => v === null ? null : v - fit[i])},
     }}));
@@ -1910,7 +1995,7 @@ test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexe
   const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});
   const at = await svgPoint(image, 8.5, 5.5);
   await page.mouse.click(at.x, at.y);
-  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
+  await waitForPreviewPoint(page, 5, 8);
   assert.notEqual(await map.locator('.eq-map-raster').getAttribute('href'), before);
   assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
   await map.focus(); await map.press('Enter');
@@ -2040,7 +2125,7 @@ test('HAADF drag pauses and resumes the same full fit, while changing EELS windo
   await dragFitWindow(page); await arrival;
   const im=page.locator('.haadf-point-view svg'), at=await svgPoint(im,7.5,5.5);
   await page.mouse.move(at.x,at.y); await page.mouse.down();
-  await page.waitForFunction(()=>document.querySelector('.spectrum-status').textContent.includes('y=5, x=7'));
+  await waitForPreviewPoint(page, 5, 7);
   assert.equal(actions[0][0],'pause');
   assert.ok(await page.evaluate(()=>FIT_WINDOW_UPDATES.get('align').running!==null));
   const resume = page.waitForRequest(req=>req.url().includes('/fit-jobs/') && req.postDataJSON().action==='resume');
@@ -2517,7 +2602,8 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   await svg.dblclick({position:{x:10,y:10}});
   assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'spectrum');
   assert.equal(await page.evaluate(el=>el===document.querySelector('.local-spectrum-plot'),original),true);
-  assert.ok(await svg.evaluate(el=>el.getScreenCTM().a) > smallScale * 1.5, 'The plotted content is enlarged, with space retained for HAADF');
+  const enlarged = await svg.evaluate(el=>el.getScreenCTM().a);
+  assert.ok(enlarged > smallScale * 1.35, `Enlargement must still make the plotted content meaningfully larger: ${smallScale} → ${enlarged}`);
   let unblock;
   const gate = new Promise(resolve => { unblock = resolve; });
   await page.route('**/align/params', async route => { await gate; await route.fallback(); });

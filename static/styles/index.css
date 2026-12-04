@@ -206,13 +206,16 @@ select:focus, input[type="text"]:focus, textarea:focus {
   background: #FEF3C7;
 }
 
-/* Image-only stage with side inspector; all remaining space belongs to the workflow. */
+/* Full-height inspector on the left; previews and workflow share the right column. */
 .workspace {
-  display: grid; grid-template-rows: minmax(180px, 42vh) minmax(0, 1fr);
+  display: grid;
+  grid-template-areas: "inspector figures" "inspector workflow";
+  grid-template-columns: clamp(180px, 19vw, 226px) minmax(0, 1fr);
+  grid-template-rows: minmax(180px, 42vh) minmax(0, 1fr);
   flex: 1; min-height: 0; overflow: hidden; gap: 8px; padding: 8px;
 }
-.canvas-pane { display: flex; gap: 8px; min-width: 0; min-height: 0; overflow: hidden; }
-.figure-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.workspace:has(.plot-gallery[data-multi-row]) { grid-template-rows: minmax(180px, 50vh) minmax(0, 1fr); }
+.figure-stage { grid-area: figures; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .figure-stage-head { display: flex; justify-content: flex-end; flex-shrink: 0; height: 27px; }
 .global-export-options { position: relative; font-size: 11px; }
 .global-export-options > summary { padding: 3px 8px; cursor: pointer; }
@@ -222,11 +225,18 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .export-options-panel p { margin: 0; color: var(--text-secondary); }
 .active-node-root { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .block-card {
-  flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden;
+  flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
   background: var(--bg-surface); border: 1px solid var(--border-light); border-radius: var(--radius-md);
   box-shadow: var(--shadow-card);
 }
-.figures-list { flex: 1; display: flex; min-width: 0; min-height: 0; padding: 6px; gap: 8px; overflow: auto; }
+.plot-gallery {
+  flex: 1; min-width: 0; min-height: 0; display: grid; overflow: auto;
+  grid-template-columns: repeat(var(--plot-columns, 1), minmax(0, 1fr));
+  grid-auto-rows: minmax(124px, 1fr);
+  padding: 4px 6px; gap: 4px 8px;
+}
+.plot-gallery:has(.spectrum-view:not([data-zoom]) > .spectrum-header:not([hidden])) { grid-template-rows: auto; }
+.legacy-figure-controls { flex-shrink: 0; max-height: 35%; overflow: auto; padding: 0 6px; font-size: 11px; }
 .stitch-editor { flex: 1; width: 100%; height: 0; min-height: 80px; touch-action: none; cursor: grab; }
 .stitch-editor:active { cursor: grabbing; }
 .curve-preview, .curve-body, .curve-surface { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
@@ -250,7 +260,7 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .fig-item { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .fig-img { flex: 1; width: 100%; height: 0; min-width: 0; min-height: 60px; object-fit: contain; cursor: zoom-in; }
 .node-inspector {
-  flex: 0 0 310px; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  grid-area: inspector; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
   background: var(--bg-surface); border: 1px solid var(--border-light); border-radius: var(--radius-md);
 }
 .inspector-shell { display: flex; flex: 1; flex-direction: column; width: 100%; min-height: 0; }
@@ -271,12 +281,12 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .block-description, .drawer-description { font-size: 11.5px; color: var(--text-secondary); margin-bottom: 8px; }
 .block-description summary, .drawer-description summary { cursor: pointer; width: fit-content; color: var(--text-muted); }
 .block-description p, .drawer-description p { margin: 5px 0; line-height: 1.6; }
-.params-box { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+.params-box { display: flex; flex-direction: column; gap: 6px; }
 .param-row { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.param-row.wide { grid-column: 1 / -1; }
 .interval-rows { display: flex; flex-direction: column; gap: 4px; }
-.interval-pair { display: grid; grid-template-columns: minmax(0, 1fr) 10px minmax(0, 1fr) 25px; gap: 4px; align-items: center; }
-.interval-number { width: 100%; min-width: 0; min-height: 28px; }
+.interval-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 22px; gap: 3px; align-items: center; }
+.interval-number { width: 100%; min-width: 0; min-height: 28px; padding: 2px 3px; font: 11px var(--font-mono); appearance: textfield; }
+.interval-number::-webkit-inner-spin-button { appearance: none; }
 .interval-pair.is-invalid input { border-color: #f59e0b; }
 .interval-remove { padding: 2px; min-height: 26px; }
 .interval-add { margin-top: 4px; padding: 3px 7px; font-size: 10px; }
@@ -326,13 +336,14 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .cat-badge { font-size: 10.5px; padding: 2px 6px; border-radius: 4px; width: fit-content; }
 
 .workflow-pane {
-  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  grid-area: workflow; display: flex; flex-direction: column; min-height: 0; min-width: 0;
   background: var(--bg-surface); border: 1px solid var(--border-light); border-radius: var(--radius-md);
 }
-.workflow-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--border-light); }
+.workflow-head { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--border-light); }
 .workflow-head h2 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 12px; white-space: nowrap; }
-.workflow-tip { flex: 1; color: var(--text-muted); font-size: 11px; }
-#recipe-select { width: clamp(120px, 20vw, 280px); min-width: 0; font-size: 11px; }
+.workflow-head .btn { font-size: 11px; padding: 4px 8px; }
+.workflow-tip { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-size: 11px; }
+#recipe-select { width: clamp(110px, 14vw, 210px); min-width: 0; font-size: 11px; }
 .workflow-head > select { margin-left: auto; }
 .tree-root { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 18px; background: var(--bg-subtle); border-radius: 0 0 8px 8px; }
 .tree-content { position: relative; width: max-content; min-width: 100%; min-height: 100%; }
@@ -382,9 +393,8 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .edge-hit:focus { outline: none; }
 .is-unavailable { opacity: 0.55; border-style: dashed; }
 
-.agent-composer { position: relative; }
 .agent-composer summary { list-style: none; }
-.agent-composer-bar { position: absolute; z-index: 45; right: 0; bottom: calc(100% + 10px); display: flex; gap: 8px; padding: 10px; width: min(500px, 85vw); background: #FFFFFF; border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-elevated); }
+.agent-composer-bar { position: absolute; z-index: 45; right: 0; bottom: calc(100% + 6px); display: flex; gap: 8px; padding: 10px; width: min(500px, 100%); background: #FFFFFF; border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-elevated); }
 .agent-composer-bar input { flex: 1; min-width: 0; }
 .export-slides-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .drawer-section-title { grid-column: 1 / -1; margin: 8px 0 0; padding: 8px 0 5px; font-size: 13px; border-bottom: 1px solid var(--border-light); color: var(--text-secondary); }
@@ -593,45 +603,48 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .import-dm4-options input { width: 64px; min-width: 0; }
 .import-status { font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; margin: 5px 0; }
 .import-status.is-error { color: #b91c1c; }
-.block-card.linked-view-card { display: block; overflow: auto; }
-.spectrum-view { padding: 4px 10px; min-width: 0; }
-.geometry-editor { padding: 8px 12px; }
-.geometry-editor p { margin: 4px 0; }
-.geometry-editor svg { display: block; width: min(100%, 600px); min-height: 76px; max-height: 320px; background: #171923; touch-action: none; }
-.geometry-editor .btn { margin: 3px 6px 3px 0; }
-.linked-view-card > .figures-list { height: 280px; min-height: 220px; }
-.spectrum-status { font-size: 11px; margin: 2px 0; color: var(--text-secondary); }
-.spectrum-position-controls { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; }
-.spectrum-position-controls input { width: 65px; }
-.linked-spectrum-plots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 8px; }
-.linked-spectrum-plots.without-haadf { grid-template-columns: minmax(0, 1fr); }
-.haadf-point-view { min-width: 0; }
-.spectrum-panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; }
-.spectrum-plot-pane { min-width: 0; min-height: 0; overflow: hidden; contain: paint; }
-.spectrum-view:not([data-zoom]) .spectrum-panel.has-residual { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-.spectrum-view.fit-view:not([data-zoom]) .haadf-point-view svg { max-height: min(180px, 21vh); }
-.spectrum-panel.has-residual > .spectrum-plot-pane { background: white; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--border-light); }
-.local-spectrum-plot, .local-residual-plot { width: 100%; display: block; touch-action: none; overflow: hidden; }
-.local-spectrum-plot { max-height: 270px; }
-.spectrum-panel.has-residual .local-spectrum-plot, .local-residual-plot { max-height: min(180px, 21vh); }
+/* Flatten only the ordinary linked view: live plots, diagnostics and the region editor
+   are equal members of the same gallery. The enlarged view keeps its own linked layout. */
+.spectrum-view:not([data-zoom]),
+.spectrum-view:not([data-zoom]) :is(.linked-spectrum-plots, .spectrum-panel) { display: contents; }
+.spectrum-header {
+  grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; min-width: 0;
+}
+.spectrum-header[hidden], .spectrum-status:empty, .close-plot-zoom[hidden] { display: none; }
+.spectrum-status { font-size: 11px; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+.spectrum-position-controls { display: flex; gap: 4px 8px; flex-wrap: wrap; font-size: 11px; }
+.spectrum-position-controls:empty { display: none; }
+.spectrum-position-controls input { width: 52px; }
+.geometry-editor, .haadf-point-view, .spectrum-plot-pane {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+.geometry-editor p { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
+.geometry-editor .btn { margin: 2px 4px 2px 0; padding: 2px 5px; font-size: 11px; }
+.geometry-editor svg, .haadf-point-view svg, .spectrum-plot-pane > svg {
+  flex: 1; width: 100%; height: 0; min-height: 0; display: block; touch-action: none;
+}
+.haadf-point-view svg { cursor: crosshair; }
+.spectrum-plot-pane { overflow: hidden; contain: paint; }
+.haadf-point-view[hidden], .spectrum-plot-pane[hidden] { display: none; }
+.spectrum-panel.has-residual > .spectrum-plot-pane { border-radius: 4px; box-shadow: inset 0 0 0 1px var(--border-light); }
+.local-spectrum-plot, .local-residual-plot { overflow: hidden; }
 .local-spectrum-plot text, .local-residual-plot text { font-size: 12px; }
 .spectrum-view[data-zoom] {
-  position: fixed; inset: 3vh 3vw; z-index: 1200; display: flex; flex-direction: column;
-  padding: 16px; background: white; border: 1px solid var(--border-light); border-radius: 10px;
+  position: fixed; inset: 2vh 2vw; z-index: 1200; display: flex; flex-direction: column;
+  padding: 10px; background: white; border: 1px solid var(--border-light); border-radius: 10px;
   box-shadow: 0 0 0 100vmax #18181baa; overflow: auto;
 }
 .spectrum-view[data-zoom] .close-plot-zoom { align-self: flex-end; flex-shrink: 0; }
-.spectrum-view[data-zoom] .linked-spectrum-plots { flex: 1; min-height: 300px; align-items: stretch; }
-.spectrum-view[data-zoom] .haadf-point-view { display: flex; flex-direction: column; min-height: 0; }
-.spectrum-view[data-zoom] .haadf-point-view svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
-.spectrum-view[data-zoom] .spectrum-plot-pane:not([hidden]) { flex: 1; display: flex; flex-direction: column; }
+.spectrum-view[data-zoom] .linked-spectrum-plots {
+  flex: 1; min-height: 300px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px;
+}
+.spectrum-view[data-zoom] .without-haadf { grid-template-columns: minmax(0, 1fr); }
+.spectrum-view[data-zoom] .spectrum-panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; }
+.spectrum-view[data-zoom] .spectrum-plot-pane { flex: 1; }
 /* Isolate enlarged panes at compositing time too: a fit-layer repaint must not rerasterize the residual. */
 .spectrum-view[data-zoom] .residual-pane { transform: translateZ(0); }
-.spectrum-view[data-zoom] .spectrum-plot-pane > svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
 #import-cached-group-label { display: flex; flex-direction: column; gap: 4px; }
 #import-cached-group-label[hidden] { display: none; }
-.haadf-point-view[hidden], .spectrum-view[data-zoom] .haadf-point-view[hidden] { display: none; }
-.haadf-point-view svg { width: 100%; max-height: 245px; display: block; touch-action: none; cursor: crosshair; }
 .fit-window-band { cursor: grab; }
 .fit-window-handle { cursor: ew-resize; }
 .fit-window-handle:focus { outline: none; }
@@ -639,28 +652,37 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .fit-window-label { pointer-events: none; }
 .export-selection-summary { padding: 6px; margin: 0; font-size: 12px; }
 
+.fig-toolbar { container-type: inline-size; }
+@container (max-width: 245px) {
+  .figure-export-group:not([data-target="ppt"]) .fig-check-label span { display: none; }
+  .figure-export-group { gap: 2px; }
+}
+@container (max-width: 110px) {
+  .figure-export-group { flex-wrap: wrap; justify-content: center; max-width: 100%; }
+  .figure-export-group input[type="checkbox"] { margin: 1px; }
+  .figure-data-download, .figure-image-download { padding: 2px; font-size: 10px; }
+  .figure-page { width: 31px; padding: 2px; }
+}
+
 @media (max-width: 1100px) {
   .workflow-tip { display: none; }
   #recipe-select { width: 145px; }
   .workflow-head { gap: 4px; }
-  .node-inspector { flex-basis: 280px; }
   .workflow-node-card { width: 150px; }
 }
 @media (max-width: 700px) {
-  .fit-view:not([data-zoom]) .linked-spectrum-plots { grid-template-columns: minmax(0, 1fr); }
-  .spectrum-view.fit-view:not([data-zoom]) .haadf-point-view svg { max-height: 9vh; }
-  .fit-view:not([data-zoom]) .figure-export-group { gap: 2px; }
-  .fit-view:not([data-zoom]) .figure-export-group:not([data-target="ppt"]) .fig-check-label span { display: none; }
-  .workspace { padding: 5px; gap: 6px; grid-template-rows: minmax(180px, 44vh) minmax(0, 1fr); }
-  .node-inspector { flex: 0 0 43%; }
+  .workspace {
+    padding: 5px; gap: 6px;
+    grid-template-columns: clamp(108px, 36vw, 180px) minmax(0, 1fr);
+    grid-template-rows: minmax(180px, 44vh) minmax(0, 1fr);
+  }
   .workflow-tip, #workflow-node-count { display: none; }
   .workflow-head { padding: 4px; gap: 4px; }
   .workflow-head h2 { font-size: 11px; }
   #recipe-select { width: 125px; flex: 1; }
   .workflow-head .btn { font-size: 11px; padding: 5px 7px; }
-  .params-box { grid-template-columns: minmax(0, 1fr); }
   .params-panel { padding: 7px; }
   .tree-root { padding: 12px; }
-  .figures-list { padding: 2px; gap: 2px; }
+  .plot-gallery { padding: 2px; gap: 3px; }
   .inspector-heading { flex-wrap: wrap; }
 }

@@ -1,6 +1,6 @@
 {
   "schema": "eels-scratch-workflow-v1",
-  "name": "基础处理与分区",
+  "name": "基础处理与分区(带叠谱)",
   "description": "界面保存的自动线配方",
   "export_settings": {
     "image_format": "png",

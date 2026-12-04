@@ -28,8 +28,6 @@ window.GeometryEditor = {create(node, commit) {
       });
       msg.textContent = `当前网格 ${w} × ${h} px${data.haadf_guide ? '（左下为原点）' : ''}；${ranges.join('；')}`;
       const canvas = svg('svg',{viewBox:`0 0 ${w} ${h}`,'aria-label':'当前网格分区编辑器'});
-      canvas.style.aspectRatio = `${w}/${h}`;
-      canvas.style.maxWidth = `${Math.min(600, 320*w/h)}px`;
       const raster = svg('image',{href:data.image,width:w,height:h,preserveAspectRatio:'none'});
       const overlay = svg('g',{transform:`scale(${w} ${h})`});
       canvas.append(raster,overlay); box.append(canvas);

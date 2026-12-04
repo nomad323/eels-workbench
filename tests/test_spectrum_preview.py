@@ -51,6 +51,7 @@ class SpectrumPreviewTests(unittest.TestCase):
         self.assertIsNone(result['haadf']['y_axis'])
         self.assertEqual(result['haadf']['height'], 1)
         self.assertIn('q', result['note'])
+        self.assertEqual(result['warnings'], [])
 
     def test_momentum_import_retains_full_qe_at_named_position_and_frame(self):
         from matplotlib.image import imread
@@ -93,6 +94,9 @@ class SpectrumPreviewTests(unittest.TestCase):
         self.assertEqual(result['indices'], {'x': 0})
         self.assertIn('未补零或改选位置', result['note'])
         self.assertIn('不匹配', result['note'])
+        self.assertEqual(len(result['warnings']), 2)
+        self.assertIn('未补零或改选位置', result['warnings'][0])
+        self.assertIn('不匹配', result['warnings'][1])
         self.assertIsNone(result['haadf'])
         h = result['eq_map']
         self.assertEqual(h['x_coord']['unit'], 'ch')

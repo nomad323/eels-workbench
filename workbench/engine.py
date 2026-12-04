@@ -528,9 +528,11 @@ class WorkbenchEngine:
             for key in ("curves", "display", "extrapolated"):
                 base[key] = preview[key]
             base["note"] = preview["note"] + scope_note + "；局部临时预拟合，尚未更新科学节点和下游"
+            base["warnings"] = list(dict.fromkeys(base["warnings"] + preview["warnings"]))
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             base["curves"] = {"原始谱": base["curves"]["原始谱"]}
             base["note"] = "局部临时预拟合失败（正式节点未变）：" + str(exc)
+            base["warnings"].append(base["note"])
         base["preview_only"] = True
         return base
 
@@ -755,7 +757,7 @@ class WorkbenchEngine:
             if source is not None and 'E' in source.axes and (coord := source.coords.get('E')):
                 ends = (coord.indices[0], coord.indices[-1]) if coord.indices else (0, source.data.shape[source.axes.index('E')] - 1)
                 _, unit = energy_display_scale(coord.offset + coord.scale * np.asarray(ends), coord.unit)
-                energy_axis = dict(native=coord.unit, display=unit)
+                energy_axis = dict(native=coord.unit, display=unit, channel_step=float(abs(coord.scale)))
             values = dict(node.params)
             blocked = (self._descendants_of(nid) | {nid, node.parent_id}
                        if any(p["kind"] in ("node_ref", "node_refs") for p in cat["params"]) else set())

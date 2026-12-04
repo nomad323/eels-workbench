@@ -12,56 +12,97 @@
     return String(value).split(/[,，;；\n]+/).filter(Boolean).map(item => { const m = item.match(re); return m ? [Number(m[1]), Number(m[2])] : [null, null]; });
   }
   const format = windows => (windows || []).map(([lo, hi]) => `${lo}–${hi}`).join(', ');
-  function intervals({ value, label, id, onCommit, step = 1, factor = 1 }) {
+  function channelStep(axis, unit, x, factor) {
+    const inMeV = {meV:1, eV:1000};
+    if (axis?.channel_step > 0 && Number.isFinite(axis.channel_step)) {
+      if (axis.native === unit) return axis.channel_step;
+      if (inMeV[axis.native] && inMeV[unit]) return axis.channel_step * inMeV[axis.native] / inMeV[unit];
+    }
+    return Number.isFinite(x?.[0]) && Number.isFinite(x?.[1]) ? Math.abs(x[1] - x[0]) * factor : null;
+  }
+  function shortPair(pair, step) {
+    const compact = resolution => pair.map(value => {
+      if (value == null) return '';
+      if (!Number.isFinite(value) || !(resolution > 0) || !Number.isFinite(resolution)) return String(value);
+      const power = Math.floor(Math.log10(resolution) + 1e-10);
+      if (power < 0) return String(Number(value.toFixed(Math.min(100, -power))));
+      const magnitude = 10 ** power;
+      return String(Math.sign(value) * Math.round(Math.abs(value) / magnitude) * magnitude);
+    });
+    const shown = compact(step);
+    // Don't make two distinct bounds look identical for a manually entered sub-channel interval.
+    if (!pair.every(Number.isFinite) || !(pair[1] > pair[0]) || shown[0] !== shown[1]) return shown;
+    const finer = compact(pair[1] - pair[0]);
+    return finer[0] !== finer[1] ? finer : pair.map(String);
+  }
+  function intervals({ value, label, id, onCommit, step, factor = 1 }) {
     const box = text('div', 'interval-control'); box.id = id;
     box.setAttribute('role', 'group'); box.setAttribute('aria-label', label);
     const rows = text('div', 'interval-rows'); box.appendChild(rows);
     const scale = (v,k) => v == null || k === 1 ? v : Number((v*k).toPrecision(15));
-    const displayed = v => parse(v).map(pair => pair.map(n => scale(n,factor)));
-    let committed = JSON.stringify(displayed(value));
-    function submit() {
+    const originals = new WeakMap();
+    function write(row, pair) {
+      const full = pair.map(n => scale(n, factor));
+      const shown = shortPair(full, step);
+      row.querySelectorAll('input').forEach((input, side) => {
+        input.value = shown[side];
+        input.title = full[side] != null && shown[side] !== String(full[side]) ? String(full[side]) : '';
+        originals.set(input, {shown:input.value, raw:pair[side]});
+      });
+    }
+    function read(input) {
+      const previous = originals.get(input);
+      return input.value === previous.shown && Number.isFinite(previous.raw) ? previous.raw : scale(Number(input.value), 1/factor);
+    }
+    let committed = JSON.stringify(parse(value));
+    function submit(steppedInput, steppedValue) {
       const inputs = Array.from(rows.querySelectorAll('.interval-pair'));
       const values = [];
-      for (const pair of inputs) {
-        const [lo, hi] = pair.querySelectorAll('input');
-        if (lo.value === '' || hi.value === '' || !lo.validity.valid || !hi.validity.valid || Number(lo.value) >= Number(hi.value)) {
-          pair.classList.add('is-invalid'); return;
+      for (const row of inputs) {
+        const bounds = [...row.querySelectorAll('input')];
+        const pair = bounds.map(input => input === steppedInput ? steppedValue : read(input));
+        if (bounds.some(input => input.value === '' || !input.validity.valid) || !(pair[0] < pair[1])) {
+          row.classList.add('is-invalid'); return;
         }
-        pair.classList.remove('is-invalid'); values.push([Number(lo.value), Number(hi.value)]);
+        row.classList.remove('is-invalid'); values.push(pair);
       }
+      // Only edited endpoints are read back from the controls; unchanged ones retain recipe precision.
+      inputs.forEach((row, i) => write(row, values[i]));
       const key = JSON.stringify(values);
-      if (key !== committed) { committed = key; onCommit(values.length ? values.map(pair => pair.map(n => scale(n,1/factor))) : ''); }
+      if (key !== committed) { committed = key; onCommit(values.length ? values : ''); }
     }
     function add(pair = [null, null]) {
       const item = text('div', 'interval-pair');
       for (let side = 0; side < 2; side++) {
         const input = text('input', 'interval-number'); input.type = 'number'; input.step = 'any'; input.required = true;
-        input.placeholder = side ? '终点' : '起点'; input.value = pair[side] == null ? '' : String(pair[side]);
+        input.placeholder = side ? '终点' : '起点';
         input.setAttribute('aria-label', `${label} 第${rows.childElementCount + 1}段${side ? '终点' : '起点'}`);
-        input.addEventListener('blur', submit);
+        input.addEventListener('blur', () => submit());
         let armed = false;
         input.addEventListener('keydown', event => {
           if (event.key === 'Enter') { event.preventDefault(); armed = true; submit(); }
           if (armed && ['ArrowUp', 'ArrowDown'].includes(event.key) && input.value !== '') {
             event.preventDefault();
-            input.value = String(Number((Number(input.value) + (event.key === 'ArrowUp' ? 1 : -1) * (step || 1)).toPrecision(12)));
-            submit();
+            const direction = event.key === 'ArrowUp' ? 1 : -1;
+            const next = Number((read(input) + direction * (step || 1) / factor).toPrecision(15));
+            input.value = String(scale(next, factor));
+            submit(input, next);
           }
         });
         item.appendChild(input); if (!side) item.appendChild(text('span', '', '–'));
       }
       const remove = text('button', 'btn interval-remove', '×'); remove.type = 'button'; remove.setAttribute('aria-label', `删除${label}区间`);
       remove.onclick = () => { item.remove(); submit(); };
-      item.appendChild(remove); rows.appendChild(item);
+      item.appendChild(remove); rows.appendChild(item); write(item, pair);
     }
     box.setValues = values => {
-      const parsed = displayed(values), current = [...rows.querySelectorAll('.interval-pair')];
       if (box.contains(document.activeElement)) return; // preserve typed drafts, focus and key-repeat
+      const parsed = parse(values), current = [...rows.querySelectorAll('.interval-pair')];
       if (current.length !== parsed.length) { rows.replaceChildren(); parsed.forEach(add); }
-      else current.forEach((row, i) => row.querySelectorAll('input').forEach((input, side) => { input.value = parsed[i][side]; }));
+      else current.forEach((row, i) => write(row, parsed[i]));
       committed = JSON.stringify(parsed);
     };
-    const initial = displayed(value); initial.forEach(add);
+    parse(value).forEach(add);
     const addButton = text('button', 'btn interval-add', '＋ 区间'); addButton.type = 'button';
     addButton.onclick = () => { add(); rows.lastChild.querySelector('input').focus(); };
     box.appendChild(addButton);
@@ -112,5 +153,5 @@
     const apply = text('button', 'btn', '使用所选区间'); apply.type = 'button'; apply.onclick = () => { if (windows.length && start === null) onCommit('primary_windows', windows); };
     panel.append(clear, apply); return panel;
   }
-  root.FitWindowUI = { parse, format, intervals, picker };
+  root.FitWindowUI = { parse, format, intervals, picker, channelStep, shortPair };
 })(typeof window === 'undefined' ? globalThis : window);
