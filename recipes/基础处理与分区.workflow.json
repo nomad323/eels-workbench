@@ -33,6 +33,7 @@
       "params": {
         "reference_frame": 0,
         "max_shift": 10,
+        "trim_empty": false,
         "stack_mode": "sum",
         "min_ncc": 0.2,
         "min_overlap": 0.5,
@@ -54,6 +55,7 @@
         "align_dim": "dim1_fast",
         "max_shift": 10,
         "ref_mode": "median_profile",
+        "trim_empty": false,
         "damping": 0.85,
         "inspect_row": 12,
         "cmap": "magma"
@@ -90,6 +92,11 @@
       "parent_id": "n_716e5f",
       "params": {
         "method": "haadf_quantile",
+        "connected": true,
+        "one_direction": false,
+        "direction": "horizontal",
+        "cuts": [],
+        "polygons": [],
         "n_regions": 4,
         "normalize": true,
         "stack_offset": 0.0

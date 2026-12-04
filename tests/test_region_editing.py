@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.ndimage import label
 
+from workbench.block_spec import BLOCK_REGISTRY
 from workbench.blocks import load_builtin_blocks
 from workbench.blocks.partition_blocks import _compute_auto_partition as partition
 from workbench.blocks.geometry_blocks import _compute_haadf_align as align
@@ -24,6 +25,16 @@ class RegionEditingTests(unittest.TestCase):
     def setUp(self):
         y,x=np.indices((8,12)); self.image=((x+y)%2).astype(float)
         self.pkt=DataPacket('check', axes=['y','x','E'],data=np.repeat(self.image[...,None],4,axis=-1),haadf=self.image)
+
+    def test_partition_defaults_to_connected_with_xy_direction_labels(self):
+        block = BLOCK_REGISTRY['auto_partition']
+        params = {p['name']: p for p in block.to_catalog_item()['params']}
+        self.assertIs(params['connected']['default'], True)
+        self.assertEqual(params['direction']['default'], 'horizontal')
+        self.assertEqual(params['direction']['options'], [
+            {'value': 'horizontal', 'label': 'x'},
+            {'value': 'vertical', 'label': 'y'},
+        ])
 
     def test_joint_finite_support_connected_and_unconstrained(self):
         self.image[1,1]=np.nan

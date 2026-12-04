@@ -285,7 +285,7 @@ register_block(
             ParamSpec("connected", "每区联通（四邻接）", kind="checkbox", default=True),
             ParamSpec("one_direction", "单方向直线边界", kind="checkbox", default=False),
             ParamSpec("direction", "分区方向", kind="select", default="horizontal", options=[
-                {"value":"horizontal","label":"沿图像横向（竖边界）"},{"value":"vertical","label":"沿图像纵向（横边界）"}]),
+                {"value":"horizontal","label":"x"},{"value":"vertical","label":"y"}]),
             ParamSpec("cuts","直线边界",kind="hidden",default=[]),
             ParamSpec("polygons","手绘轮廓",kind="hidden",default=[]),
             ParamSpec("n_regions", "分区数量 k", kind="number", tier="heavy", default=3, min_val=2, max_val=5, step=1),

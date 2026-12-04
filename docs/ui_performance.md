@@ -40,6 +40,13 @@
 - `static/js/spectrum-view.js` 的主谱纵轴现仅使用当前能区内的原谱有限值，保留线性 / asinh / log 的显示变换；拟合谱及其窗外外推不参与定标。每个谱区独立 SVG 裁切，超出的模型曲线不再覆盖标题或下方残差图区；有符号残差仍独立定标。能量显示范围、拟合窗口、科学数组和节点导出图件不变。
 - 验证：`tests/test_layout.cjs` 新增三种显示尺度的独立查看器回归，修复前均复现零峰被压扁，修复后均通过；检查临时预拟合 / 正式刷新、主谱刻度稳定、模型坐标未被截值及各区裁切。既有 HAADF 拖点、拟合窗平移/缩放与数字焦点、方向键提交共 3 项通过；`tests.test_spectrum_preview` 和 `tests.test_result_previews` 共 23 项通过。均为合成数据或模拟接口，未操作运行中服务或实验数据。
 
+## 拟合谱 / 残差独立绘图区与联动放大
+
+- 问题：原谱、拟合谱与残差仍在同一个 SVG 内；选窗色带、边界和拖动命中区使用跨越上下谱区的高度，因而延伸进残差。原放大样式只显示所点图，隐藏另一张 HAADF / EELS 联动图。
+- `static/js/spectrum-view.js` 将原谱 / 拟合谱和有符号残差分为两个独立 SVG，各有坐标轴、图框、图例、纵轴定标、曲线裁切与视口溢出限制；保留共同且对齐的能量显示范围。选窗仅挂在主谱 SVG，拖动残差不会修改窗口；主谱仍按实测谱定标，不让越界模型撑大纵轴。
+- `static/styles/index.css` 将独立谱图纵向排布；双击或 Enter 任一 HAADF / EELS / 残差图，均在同一放大视图保留 HAADF 与对应位置 EELS，拟合时包含残差。保留拖点更新、选窗平移 / 缩放、方向键、Esc / 按钮关闭及焦点返回；同节点重绘继续保留放大和草稿。无 HAADF 时不留空列，无残差或 E–q 导入时不显示空残差图。科学算法、数组、2 秒正式提交规则及导出图件语义不变。
+- 验证：新增独立视口 / 选窗隔离与桌面、窄屏联动放大共 **3 项回归在修复前均失败、修复后通过**；另增无 HAADF / 无残差的单谱放大检查。相关前端选择检查共 **42 项通过**（`node --test --test-name-pattern='fit|Fit|windows|HAADF|spectrum|EELS|q-axis|q-E-only|linked plots|linked enlargement|linked geometry' tests/test_layout.cjs`，使用已有 Playwright）。覆盖 linear / asinh / log 越界裁切、轴对齐、HAADF 连续拖动、E–q 导入、窗口延迟提交 / 失败重试 / 重绘及交互放大。`tests.test_spectrum_preview`、`tests.test_result_previews` 与 `WorkflowHTTPTests.test_local_spectrum_endpoint_and_absolute_background_windows`、`WorkflowHTTPTests.test_momentum_import_endpoint_returns_local_eq_map_without_mutating_workflow` 共 **25 项通过**；修改的 JavaScript / 测试语法检查和 `git diff --check` 通过。均为本机模拟接口或临时合成数据，未验证用户运行会话 / 实验数组，未重启服务。
+
 ## 拟合窗延迟提交回退修复
 
 - 问题定位：`static/js/app.js` 的 `commitFitJob` 在请求排队/执行时将 `pending` 清空，但刷新逻辑把它误当作草稿已确认；旧显示响应可回填上次正式窗口（初始为默认窗）。完整重绘同样只取正式状态；失败重绘后只恢复图中草稿，未恢复数字区间。

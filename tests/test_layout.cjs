@@ -1286,6 +1286,104 @@ async function svgPoint(locator, x, y) {
     const transformed = point.matrixTransform(svg.getScreenCTM()); return {x:transformed.x,y:transformed.y}; }, {x,y});
 }
 
+test('fit and residual use independent SVG viewports with fit windows confined to the main plot', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  const main = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  assert.equal(await residual.count(), 1);
+  assert.equal(await residual.isVisible(), true);
+  assert.equal(await main.locator('[data-curve="残差"]').count(), 0);
+  assert.equal(await residual.locator('[data-curve="残差"]').count(), 1);
+  for (const plot of [main, residual]) {
+    assert.equal(await plot.locator('.plot-frame').count(), 1);
+    assert.equal(await plot.locator('.plot-x-label').count(), 1);
+    assert.equal(await plot.evaluate(svg => getComputedStyle(svg).overflow), 'hidden');
+  }
+  assert.equal(await residual.locator('[data-window], .fit-window-boundary').count(), 0);
+  const frame = await main.locator('.plot-frame').evaluate(rect => ({
+    top:Number(rect.getAttribute('y')), bottom:Number(rect.getAttribute('y')) + Number(rect.getAttribute('height')),
+  }));
+  const windows = await main.locator('[data-window], .fit-window-boundary').evaluateAll(nodes => nodes.map(n => ({
+    top:Number(n.getAttribute(n.tagName === 'line' ? 'y1' : 'y')),
+    bottom:n.tagName === 'line' ? Number(n.getAttribute('y2')) : Number(n.getAttribute('y')) + Number(n.getAttribute('height')),
+  })));
+  assert.equal(windows.length, 10);
+  assert.ok(windows.every(window => window.top === frame.top && window.bottom === frame.bottom));
+  const mainBox = await main.boundingBox(), residualBox = await residual.boundingBox();
+  assert.ok(mainBox.y + mainBox.height <= residualBox.y, 'Independent plots must not overlap');
+  for (const x of [48, 618]) {
+    const a = await svgPoint(main, x, 33), b = await svgPoint(residual, x, 33);
+    assert.ok(Math.abs(a.x - b.x) < 1, 'Both plots keep aligned energy axes');
+  }
+  const before = await main.locator('.fit-window-boundary').first().getAttribute('x1');
+  const from = await svgPoint(residual, 160, 65), to = await svgPoint(residual, 220, 65);
+  await page.mouse.move(from.x, from.y); await page.mouse.down();
+  await page.mouse.move(to.x, to.y, {steps:6}); await page.mouse.up();
+  assert.equal(await main.locator('.fit-window-boundary').first().getAttribute('x1'), before);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
+for (const viewport of [{width:1366,height:768}, {width:640,height:720}]) {
+  test(`linked enlargement shows live HAADF, EELS and residual together (${viewport.width}px)`, async t => {
+    const {page, requests} = await openFixture(t, viewport, linkedSpectrum);
+    await page.locator('.haadf-marker').waitFor();
+    const image = page.locator('.haadf-point-view svg'), main = page.locator('.local-spectrum-plot');
+    const residual = page.locator('.local-residual-plot');
+    for (const [source, type] of [[main, 'spectrum'], [image, 'image'], [residual, 'residual']]) {
+      await source.dblclick({position:{x:10,y:10}});
+      assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'), type);
+      for (const plot of [image, main, residual]) assert.equal(await plot.isVisible(), true);
+      if (type === 'spectrum') await page.screenshot({path:`/tmp/eels-linked-fit-zoom-${viewport.width}.png`});
+      const dialog = await page.locator('.spectrum-view').boundingBox();
+      const imageBox = await image.boundingBox(), mainBox = await main.boundingBox(), residualBox = await residual.boundingBox();
+      for (const bounds of [imageBox, mainBox, residualBox]) {
+        assert.ok(bounds.width > 100 && bounds.height > 60, 'Each linked plot remains usable');
+        assert.ok(bounds.x >= dialog.x && bounds.x + bounds.width <= dialog.x + dialog.width);
+        assert.ok(bounds.y >= dialog.y && bounds.y + bounds.height <= dialog.y + dialog.height);
+      }
+      assert.ok(imageBox.x + imageBox.width <= mainBox.x, 'HAADF stays beside the corresponding EELS');
+      assert.ok(mainBox.y + mainBox.height <= residualBox.y, 'Residual stays below the main spectrum');
+      for (const x of [48, 618]) {
+        const a = await svgPoint(main, x, 33), b = await svgPoint(residual, x, 33);
+        assert.ok(Math.abs(a.x - b.x) < 1, 'Enlarged energy axes stay aligned');
+      }
+      const previous = await page.locator('[data-curve="原始谱"]').getAttribute('d');
+      await image.focus(); await image.press('ArrowRight');
+      await page.waitForFunction(before => document.querySelector('[data-curve="原始谱"]').getAttribute('d') !== before, previous);
+      assert.equal(await residual.locator('[data-curve="残差"]').count(), 1);
+      await page.getByRole('button', {name:'关闭放大（Esc）'}).focus();
+      await page.keyboard.press('Escape');
+      assert.equal(await source.evaluate(svg => svg === document.activeElement), true);
+    }
+    // Enter uses the same linked enlargement, including when entered from residual.
+    await residual.focus(); await residual.press('Enter');
+    assert.equal(await image.isVisible(), true);
+    assert.equal(await main.isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+  });
+}
+
+test('enlargement without HAADF or residual keeps a single full-width live spectrum', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  await page.locator('[data-curve="原始谱"]').waitFor();
+  await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
+    indices:{}, axes:[], x:[-1,0,1], energy_unit:'meV', curves:{'原始谱':[1,2,1]}, note:'Single spectrum fixture',
+  }}));
+  await page.evaluate(() => document.querySelector('.spectrum-view').refresh());
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Single spectrum fixture'));
+  const main = page.locator('.local-spectrum-plot');
+  await main.focus(); await main.press('Enter');
+  assert.equal(await page.locator('.haadf-point-view').isVisible(), false);
+  assert.equal(await page.locator('.local-residual-plot').isVisible(), false);
+  assert.equal(await page.locator('[data-curve="残差"]').count(), 0);
+  const bounds = await main.boundingBox(), plots = await page.locator('.linked-spectrum-plots').boundingBox();
+  assert.ok(Math.abs(bounds.width - plots.width) < 1, 'No empty HAADF column is reserved');
+  await page.keyboard.press('Escape');
+  assert.equal(await main.evaluate(svg => svg === document.activeElement), true);
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
 test('HAADF marker selects a local spectrum while point requests never mutate scientific parameters', async t => {
   const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
   await page.locator('.haadf-marker').waitFor();
@@ -1318,7 +1416,7 @@ for (const zoomed of [false, true]) {
         const current = spectrum.querySelector('[data-curve="原始谱"]').getAttribute('d');
         if (current !== previous) window.pointPreviewUpdates.push({
           marker:document.querySelector('.haadf-marker').getAttribute('transform'),
-          curves:[...spectrum.querySelectorAll('[data-curve]')].map(n => n.dataset.curve),
+          curves:[...spectrum.closest('.spectrum-panel').querySelectorAll('[data-curve]')].map(n => n.dataset.curve),
         });
         previous = current;
       }).observe(spectrum, {childList:true});
@@ -1397,8 +1495,7 @@ for (const scale of ['linear', 'asinh', 'log']) {
     await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Synthetic clipping'));
     const original = page.locator('[data-curve="原始谱"]');
     const originalPath = await original.getAttribute('d');
-    const rawTicks = () => page.locator('.plot-y-tick').evaluateAll(nodes =>
-      nodes.filter(n => Number(n.getAttribute('y')) < 200).map(n => n.textContent));
+    const rawTicks = () => page.locator('.local-spectrum-plot .plot-y-tick').allTextContents();
     const originalTicks = await rawTicks();
     const oldFit = await page.locator('[data-curve="拟合谱"]').getAttribute('d');
 
@@ -1408,7 +1505,7 @@ for (const scale of ['linear', 'asinh', 'log']) {
     assert.equal(await original.getAttribute('d'), originalPath, 'The model must not rescale the measured ZLP');
     assert.deepEqual(await rawTicks(), originalTicks);
 
-    for (const [name, top, height] of [['原始谱',33,147], ['拟合谱',33,147], ['残差',215,75]]) {
+    for (const [name, top, height] of [['原始谱',33,257], ['拟合谱',33,257], ['残差',33,77]]) {
       const clip = await page.locator(`[data-curve="${name}"]`).evaluate(path => {
         const match = /^url\(#(.+)\)$/.exec(path.getAttribute('clip-path') || '');
         const rect = match && document.getElementById(match[1])?.querySelector('rect');
@@ -1447,6 +1544,11 @@ test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexe
   await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
   assert.notEqual(await map.locator('.eq-map-raster').getAttribute('href'), before);
   assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  await map.focus(); await map.press('Enter');
+  assert.equal(await image.isVisible(), true);
+  assert.equal(await map.isVisible(), true);
+  assert.equal(await page.locator('.local-residual-plot').isVisible(), false);
+  await page.keyboard.press('Escape');
   await page.screenshot({path:'/tmp/eels-import-eq-map.png'});
 });
 
@@ -1505,7 +1607,7 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   await input.press('ArrowUp'); await input.press('ArrowUp'); await input.press('ArrowUp');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]===-62);
   assert.equal(await page.evaluate(el=>el.isConnected && document.activeElement===el,handle),true);
-  const svg=page.getByRole('img',{name:'局部 EELS、拟合谱和残差及绝对能量拟合窗'});
+  const svg=page.getByRole('img',{name:'局部 EELS、拟合谱及绝对能量拟合窗'});
   const at = e=>48+(e+100)/200*570;
   const from=await svgPoint(svg,at(-40),190),to=await svgPoint(svg,at(-30),190);
   await page.mouse.move(from.x,from.y); await page.mouse.down(); await page.mouse.move(to.x,to.y,{steps:10}); await page.mouse.up();
@@ -1548,7 +1650,7 @@ async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
 async function assertFitDraft(page, start) {
   assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) - start) < .1);
   assert.ok(Math.abs(Number(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue()) - start) < .1);
-  assert.match(await page.locator('.plot-title').textContent(), /预拟合/);
+  assert.match(await page.locator('.local-spectrum-plot .plot-title').textContent(), /预拟合/);
 }
 
 test('fit draft survives an older response while its commit is queued and a newer drag during the commit', {timeout:20000}, async t => {
@@ -1663,7 +1765,7 @@ test('clicking a fit window without dragging creates no draft and keeps the sele
   await page.waitForTimeout(2300);
   assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'split');
-  assert.doesNotMatch(await page.locator('.plot-title').textContent(), /预拟合/);
+  assert.doesNotMatch(await page.locator('.local-spectrum-plot .plot-title').textContent(), /预拟合/);
   // A real drag still edits the window.
   await dragFitWindow(page);
   await page.waitForFunction(() => Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][0] + 50) < .1);
@@ -1993,11 +2095,11 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   const {page}=await openFixture(t,undefined,linkedSpectrum);
   const svg=page.locator('.local-spectrum-plot');
   await page.locator('[data-curve="原始谱"]').waitFor();
-  const original=await svg.elementHandle(), small=await svg.boundingBox();
+  const original=await svg.elementHandle(), smallScale=await svg.evaluate(el=>el.getScreenCTM().a);
   await svg.dblclick({position:{x:10,y:10}});
   assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'spectrum');
   assert.equal(await page.evaluate(el=>el===document.querySelector('.local-spectrum-plot'),original),true);
-  assert.ok((await svg.boundingBox()).width > small.width * 1.5);
+  assert.ok(await svg.evaluate(el=>el.getScreenCTM().a) > smallScale * 1.5, 'The plotted content is enlarged, with space retained for HAADF');
   await dragFitWindow(page);
   await assertFitDraft(page,-50);
   await page.evaluate(()=>applyState(structuredClone(APP_STATE)));
