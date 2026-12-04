@@ -24,12 +24,12 @@ class BlockCategoryTests(unittest.TestCase):
         self.assertIs(BLOCK_REGISTRY["pearson_background"].compute_fn, _compute_pearson_bg)
         self.assertIs(BLOCK_REGISTRY["fourier_kk_transform"].compute_fn, _compute_kk_deconv)
 
-    def test_dimension_reduction_renames_presentation_only(self):
+    def test_integration_name_restored_in_presentation_only(self):
         block = BLOCK_REGISTRY["eels_spatial_integrate"]
-        self.assertEqual(block.title, "降维")
-        self.assertEqual(block.to_catalog_item()["title"], "降维")
+        self.assertEqual(block.title, "积分")
+        self.assertEqual(block.to_catalog_item()["title"], "积分")
         self.assertIs(block.compute_fn, _compute_spatial_integrate)
-        self.assertEqual(next(p.label for p in block.params if p.name == "axes"), "降维轴")
+        self.assertEqual(next(p.label for p in block.params if p.name == "axes"), "积分轴")
         self.assertEqual(block.category, "integrate")
         self.assertEqual(block.default_params()["agg_mode"], "mean_valid")
 

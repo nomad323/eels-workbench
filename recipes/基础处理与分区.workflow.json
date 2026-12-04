@@ -1,0 +1,143 @@
+{
+  "schema": "eels-scratch-workflow-v1",
+  "name": "基础处理与分区",
+  "description": "界面保存的自动线配方",
+  "export_settings": {
+    "image_format": "png",
+    "data_format": "npy"
+  },
+  "nodes": [
+    {
+      "node_id": "n_6dfe0f",
+      "block_id": "ingest_synchronized",
+      "parent_id": null,
+      "params": {
+        "spectrum_scale": "linear",
+        "dm4_dataset": 0,
+        "haadf_dm4_dataset": 0,
+        "dataset_key": "",
+        "rows": "all",
+        "override_dispersion": 0.0,
+        "haadf_cmap": "magma",
+        "percentile": 99.5
+      },
+      "checked_figures": {
+        "raw_haadf": 1
+      },
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_ec453f",
+      "block_id": "frame_stack",
+      "parent_id": "n_6dfe0f",
+      "params": {
+        "reference_frame": 0,
+        "max_shift": 10,
+        "stack_mode": "sum",
+        "min_ncc": 0.2,
+        "min_overlap": 0.5,
+        "highpass_radius": 2,
+        "refinement_radius": 0.6,
+        "refinement_step": 0.1,
+        "cmap": "magma"
+      },
+      "checked_figures": {
+        "stacked_image": 1
+      },
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_305af2",
+      "block_id": "haadf_row_align",
+      "parent_id": "n_ec453f",
+      "params": {
+        "align_dim": "dim1_fast",
+        "max_shift": 10,
+        "ref_mode": "median_profile",
+        "damping": 0.85,
+        "inspect_row": 12,
+        "cmap": "magma"
+      },
+      "checked_figures": {
+        "aligned_haadf_clean": 1
+      },
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_716e5f",
+      "block_id": "zlp_energy_align",
+      "parent_id": "n_305af2",
+      "params": {
+        "alignment_mode": "auto",
+        "ref_node_id": "",
+        "binding_max_shift": 10,
+        "binding_min_ncc": 0.2,
+        "reference_search_lo_pct": 0.0,
+        "reference_search_hi_pct": 100.0,
+        "search_lo_pct": 2.0,
+        "search_hi_pct": 35.0,
+        "rezero_axis": true,
+        "zoom_halfwidth": 18.0
+      },
+      "checked_figures": {
+        "zlp_aligned_spectra": 1
+      },
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_faad08",
+      "block_id": "auto_partition",
+      "parent_id": "n_716e5f",
+      "params": {
+        "method": "haadf_quantile",
+        "n_regions": 4,
+        "normalize": true,
+        "stack_offset": 0.0
+      },
+      "checked_figures": {
+        "partition_haadf_overlay": 1
+      },
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_faad08_area_1",
+      "block_id": "partition_area",
+      "parent_id": "n_faad08",
+      "params": {
+        "area_index": 1
+      },
+      "checked_figures": {},
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_faad08_area_2",
+      "block_id": "partition_area",
+      "parent_id": "n_faad08",
+      "params": {
+        "area_index": 2
+      },
+      "checked_figures": {},
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_faad08_area_3",
+      "block_id": "partition_area",
+      "parent_id": "n_faad08",
+      "params": {
+        "area_index": 3
+      },
+      "checked_figures": {},
+      "checked_exports": {}
+    },
+    {
+      "node_id": "n_faad08_area_4",
+      "block_id": "partition_area",
+      "parent_id": "n_faad08",
+      "params": {
+        "area_index": 4
+      },
+      "checked_figures": {},
+      "checked_exports": {}
+    }
+  ]
+}

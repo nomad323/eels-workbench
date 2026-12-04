@@ -18,6 +18,11 @@ def load_builtin_blocks() -> None:
     register_block(stack)
     register_block(crop)
     register_block(pooling)
+    from ..scratch_blocks.q_balance_scan import BLOCK_SPEC as q_balance_scan
+    register_block(q_balance_scan)
+    from ..scratch_blocks import spectrum_stitch, logratio_thickness, spectrum_normalize
+    for module in (spectrum_stitch, logratio_thickness, spectrum_normalize):
+        register_block(module.BLOCK_SPEC)
     from ..scratch_blocks.partition_area import BLOCK_SPEC as area
     from ..scratch_blocks.export_sink import BLOCK_SPEC as output
     register_block(area)

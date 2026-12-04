@@ -57,7 +57,10 @@ BLOCK_SPEC = BlockDefinition(
 - `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性平移配准；逐帧 HAADF 优先，无 HAADF 时使用 EELS 强度投影。参考帧可选（默认 0），同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。非循环、逐通道所有帧共同有效域，掩膜取共同覆盖；新块默认同步裁去有效图像外接框外的空行/列；低相关/无纹理/错网格拒绝叠加，触界提示。分块提升为 float64，无完整已对齐多帧副本；静态 HAADF 不冒充逐帧采集，旧积分谱/网格诊断需重算。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
 - `spatial_crop` (Crop · 空间裁剪, 分类 `geometry`): x/y/z 像素索引起止，左闭右开，终点 0 到轴末端；同步 HAADF/背景/掩膜及坐标原点，E/q/t 不裁切。定义：`workbench/scratch_blocks/spatial_crop.py`
 - `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。两块不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。
-- `eels_spatial_integrate` (降维, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
+- `eels_spatial_integrate` (积分, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
+- `spectrum_stitch` (拼谱, `integrate`): 主谱 + `ref_node_id`；手动拖第二谱的能移/正倍率及接缝，自动在共同实测区间最小化均谱密度差。无重叠仅对照、暂停下游；成功时按通道份额拼接到较粗等距轴。见 `docs/stitch_thickness_normalize.md`。
+- `spectrum_normalize` (归一化, `integrate`): 原谱积分/峰高/拟合背景积分，指定 eV 窗或全谱；背景同步缩放，非法分母整谱 NaN。
+- `logratio_thickness` (测厚, `physics`): 完整已校零低损谱、显式零峰半宽与可选总窗；有限带表观 t/λ 或给定 λ 的条件 nm，只移除 E 轴。
 - `energy_window_map` (能量窗积分衬度图, 分类 `integrate`): 部分通道覆盖积分实时滑块成图
 - `auto_partition` (分区, 分类 `partition`): 只用共同有效像素；衬度/位置/谱形判据，默认四邻接，可关闭联通或限制为单方向直线。手动可拖线、加线或画闭合区域；不可行几何须提示暂停。2–5 个独立 area，旧配方仍可载入。
 - `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留原维度、区外 NaN；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`
@@ -71,4 +74,5 @@ BLOCK_SPEC = BlockDefinition(
 - `zlp_exp2` (双指数 Exp2, 分类 `zlp`): 双非负振幅指数分量，有界 SciPy 拟合。定义：`workbench/scratch_blocks/zlp_exp2.py`
 - `zlp_vacuum` (真空零峰, 分类 `zlp`): 导入或引用实测真空模板，直接缩放/平移或真 Voigt FFT 卷积 WLS，固定额外底默认0；保留 NaN/负残差与 padding/未知尾部警告。定义：`workbench/scratch_blocks/zlp_vacuum.py`
 - `fourier_kk_transform` (Fourier-Log 去卷积 / 有限带 KK, 分类 `physics` / 物理量计算): 单散射去卷积与有限带 KK 主值算子
+- `q_balance_scan` (Q_scan · q 窗详细平衡诊断，分类 `physics`): 仅接收显式聚合后的双侧 q–E 谱。拟合窗 meV，不默认使用项目窗口；全 q 基线及等宽滑窗 T0/b/R²/RMSE、可选噪声 SNR 与零点扰动。不修改科学数组、不自动选窗，逐窗表随基线图导出。定义：`workbench/scratch_blocks/q_balance_scan.py`；见 `docs/q_balance_scan.md`。
 - `ai_window_advisor` (AI 直觉背景窗参谋, 分类 `advisor`): 只出推荐背景窗与置信度，低置信度亮黄灯复核

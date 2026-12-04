@@ -19,7 +19,7 @@ def selected_axes(pkt: DataPacket, params: dict[str, Any]) -> list[str]:
         legacy = params.get("axes_mode", "all_spatial")
         return spatial[:1] if legacy == "dim0_only" else spatial[1:2] if legacy == "dim1_only" and len(spatial) > 1 else spatial
     if not isinstance(chosen, list) or any(ax not in pkt.axes for ax in chosen):
-        raise ValueError(f"降维轴必须从当前输入 {pkt.axes} 中多选")
+        raise ValueError(f"积分轴必须从当前输入 {pkt.axes} 中多选")
     return list(dict.fromkeys(chosen))
 
 
@@ -93,7 +93,7 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
         fig = make_spectra_figure(
             values, pkt.series or {"积分结果": pkt.data},
             slot_id="integrated_eels_1d" if axis == "E" else "integrated_profile_1d",
-            title=f"降维 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
+            title=f"积分 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
             e_range=(values[0] + lo * (values[-1] - values[0]), values[0] + hi * (values[-1] - values[0])),
             weight_mode=str(params.get("weight_mode", "none")) if axis == "E" else "none", log_y=bool(params.get("log_y", False)),
         )
@@ -120,14 +120,14 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
 register_block(
     BlockDefinition(
         block_id="eels_spatial_integrate",
-        title="降维",
+        title="积分",
         category="integrate",
         summary="沿选定空间/动量轴 (如维度 1,2 全积分，或仅单轴线扫/选定 q 区间) 求平均谱或总和谱",
         produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
         requires_all_axes=["E"],
         requires_min_spatial_dims=0,
         params=[
-            ParamSpec("axes", "降维轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
+            ParamSpec("axes", "积分轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
             ParamSpec(
                 name="agg_mode",
                 label="有效像素聚合口径",

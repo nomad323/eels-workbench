@@ -31,14 +31,14 @@ let TREE_LAYOUT_FRAME = 0;
 // Presentation aliases only: IDs, parameters and saved workflows stay unchanged.
 const BLOCK_LABELS = {
   ingest_synchronized: "导入", ingest_zlp_reference: "零峰绑定", zlp_vacuum: "真空零峰", haadf_row_align: "HAADF Align", zlp_energy_align: "ZLP Align",
-  eels_spatial_integrate: "降维", energy_window_map: "能窗成图", auto_partition: "分区",
+  eels_spatial_integrate: "积分", energy_window_map: "能窗成图", auto_partition: "分区",
   cross_branch_compare: "分支对比", powerlaw_background: "C·E^(−r)", pearson_background: "Pearson BG",
   fourier_kk_transform: "Fourier / KK", ai_window_advisor: "AI 选窗", export_sink: "终点",
 };
 const PARAM_LABELS = {
   align_dim: "对齐轴", max_shift: "最大位移 (px)", ref_mode: "参考", damping: "阻尼",
   inspect_row: "检视行", cmap: "色卡", haadf_cmap: "HAADF 色卡", map_cmap: "色卡", percentile: "对比度 (%)",
-  axes_mode: "降维轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
+  axes_mode: "积分轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
   transform_mode: "变换", method: "方法",
   override_dispersion: "色散 (0=标尺)", rows: "扫描行", search_lo_pct: "寻峰起点 (%)",
   search_hi_pct: "寻峰终点 (%)", rezero_axis: "零峰归零", zoom_halfwidth: "显示半宽",
@@ -561,7 +561,8 @@ function appendFigureControls(node, card) {
     img.addEventListener("click", () => openLightbox(img.src, img.alt, img));
     img.addEventListener("keydown", event => { if (event.key === "Enter") openLightbox(img.src, img.alt, img); });
     const toolbar = figureToolbar(node, fig);
-    item.append(img, toolbar);
+    const manualStitch = fig.slot_id === 'stitch_inputs' && node.stitch_editor;
+    item.append(manualStitch ? StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false)) : img, toolbar);
     list.appendChild(item);
   });
   if (list.childElementCount) card.appendChild(list);
@@ -944,7 +945,7 @@ async function patchNodeParam(nodeId, patch, isLight) {
           const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);
           if (!figure) return;
           const img = item.querySelector(".fig-img");
-          img.src = figure.data_url; img.alt = figure.title;
+          if (img) { img.src = figure.data_url; img.alt = figure.title; }
           syncFigureToolbar(item, figure);
         });
         syncFitWindowState(nodeId, updated);

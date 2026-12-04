@@ -665,8 +665,13 @@ class WorkbenchEngine:
                                 spec["label"] = spec["label"].replace("z", "x", 1)
                 if node.block_id == 'auto_partition' and spec['name']=='direction' and not values.get('one_direction'):
                     spec['kind']='hidden'
+                if node.block_id == "spectrum_stitch":
+                    manual = values.get("stitch_mode") == "manual"
+                    if (manual and spec['name'] in ('search_ev', 'shift_trials', 'min_pairs')) or (not manual and spec['name'] in ('gain', 'shift_ev', 'join_pct')):
+                        spec['kind'] = 'hidden'
                 if spec["kind"] in ("node_ref", "node_refs"):
                     spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
+                        (node.block_id != "spectrum_stitch" or self.cached_packets[c['value']].meta.get('source_role') != 'alignment_reference') and
                         (node.block_id != "zlp_energy_align" or
                          (self.cached_packets[c["value"]].meta.get("source_role") == "alignment_reference" and
                           not self.cached_packets[c["value"]].meta.get("zlp_axis_rezeroed"))) and
@@ -710,6 +715,7 @@ class WorkbenchEngine:
                                          supports_preview(defn) and (node.block_id not in OUTPUT_VIEWERS or not result.packet.meta.get('unavailable'))),
                 'linked_figures': linked,
                 'geometry_editor': bool(result and node.block_id=='auto_partition' and values['method']=='manual' and 'partition_guide' in result.packet.meta),
+                "stitch_editor": result.packet.meta.get("stitch_editor") if result and result.figures and node.block_id == "spectrum_stitch" else None,
                 "window_editor": to_jsonable(result.packet.meta.get("window_editor"))
                                  if result and any(p.name == "primary_windows" for p in defn.params) else None,
                 "axes": result.packet.axes if result else [], "shape": list(result.packet.data.shape) if result else [],

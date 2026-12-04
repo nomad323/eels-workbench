@@ -62,8 +62,11 @@ class WorkflowBlockTests(unittest.TestCase):
                 expected = np.mean(self.packet.data, axis=tuple(self.packet.axes.index(a) for a in axes)) if axes else self.packet.data
                 np.testing.assert_allclose(result.data, expected)
                 self.assertEqual(result.axes, [a for a in self.packet.axes if a not in axes])
-                self.assertTrue(_render_spatial_integrate(result, p, {})[0])
-        with self.assertRaisesRegex(ValueError, "降维轴"):
+                figures = _render_spatial_integrate(result, p, {})[0]
+                self.assertTrue(figures)
+                if result.data.ndim == 1:
+                    self.assertEqual(figures[0].title, "积分 (synthetic)")
+        with self.assertRaisesRegex(ValueError, "积分轴"):
             _compute_spatial_integrate(self.packet, {**p, "axes": ["q"]}, {})
 
     def test_legacy_axes_and_cropped_coordinate_companions(self):
@@ -80,6 +83,8 @@ class WorkflowBlockTests(unittest.TestCase):
     def test_named_axes_use_input_not_output(self):
         integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate", {"axes": ["x", "y"]})
         node = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == integral.node_id)
+        self.assertEqual(node["title"], "积分")
+        self.assertEqual(node["params_schema"][0]["label"], "积分轴")
         self.assertEqual(node["axes"], ["E"])
         self.assertEqual([o["value"] for o in node["params_schema"][0]["options"]], ["y", "x", "E"])
         self.assertEqual(node["params_values"]["axes"], ["x", "y"])

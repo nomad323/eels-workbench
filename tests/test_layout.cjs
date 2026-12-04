@@ -14,6 +14,7 @@ const assets = {
   '/static/js/app.js': 'static/js/app.js',
   '/static/js/geometry-editor.js':'static/js/geometry-editor.js',
   '/static/js/recipe-library.js':'static/js/recipe-library.js',
+  '/static/js/stitch-editor.js': 'static/js/stitch-editor.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
   '/static/js/fit-windows.js': 'static/js/fit-windows.js',
   '/static/js/spectrum-view.js': 'static/js/spectrum-view.js',
@@ -191,6 +192,44 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
   if (initialNode) await page.locator(`.workflow-node[data-node-id="${initialNode}"]`).click();
   return { page, requests };
 }
+
+test('manual stitch previews while dragging and commits one signed shift / positive gain on release', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    const n = state.nodes[1];
+    n.block_id = 'spectrum_stitch'; n.figures = [figure('stitch_inputs')];
+    n.stitch_editor = {primary:{x:[0,1,2],y:[1,2,1]},second:{x:[3,4,5],y:[3,1,4]},shift:0,gain:1};
+  });
+  const editor = page.locator('.stitch-editor');
+  const {x,y,width,height} = await editor.boundingBox();
+  const ref = editor.locator('path[stroke="#c2410c"]'), before = await ref.getAttribute('d');
+  const patches = () => requests.filter(([,url]) => url.endsWith('/params'));
+  await page.mouse.move(x+width*.55,y+height*.55); await page.mouse.down();
+  await page.mouse.move(x+width*.48,y+height*.42);
+  assert.notEqual(await ref.getAttribute('d'),before);
+  assert.equal(patches().length,0);
+  await page.keyboard.press('Escape'); await page.mouse.up();
+  assert.equal(await ref.getAttribute('d'),before);
+  assert.equal(patches().length,0);
+  await page.mouse.down(); await page.mouse.move(x+width*.41,y+height*.34);
+  const updated=page.waitForResponse(r=>r.url().endsWith('/params'));
+  await page.mouse.up(); const patch = (await updated).request().postDataJSON().params;
+  assert.equal(patches().length,1);
+  assert.ok(patch.shift_ev < 0);
+  assert.ok(patch.gain > 1);
+});
+
+test('manual stitch seam drag stays inside overlap and does not move the reference spectrum', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    const n=state.nodes[1]; n.block_id='spectrum_stitch'; n.figures=[figure('stitch_inputs')];
+    n.stitch_editor={primary:{x:[0,1,2],y:[1,2,1]},second:{x:[1,2,3],y:[3,1,4]},shift:0,gain:1,join_pct:50};
+  });
+  const handle=await page.locator('.stitch-seam circle').boundingBox();
+  await page.mouse.move(handle.x+handle.width/2,handle.y+handle.height/2); await page.mouse.down();
+  await page.mouse.move(handle.x+handle.width*2,handle.y+handle.height/2);
+  const updated=page.waitForResponse(r=>r.url().endsWith('/params'));
+  await page.mouse.up(); const p=(await updated).request().postDataJSON().params;
+  assert.deepEqual(Object.keys(p),['join_pct']); assert.ok(p.join_pct>50 && p.join_pct<=100);
+});
 
 test('linked geometry plots replace duplicate images and export from the displayed position',async t=>{
   const {page}=await openFixture(t,undefined,state=>{
@@ -521,7 +560,7 @@ test('drawer has merged image/background groups, zero/far sections, ordered oper
   await page.getByRole('button', {name:'在 HAADF 对齐 后追加或分叉',exact:true}).click();
   await page.locator('#drawer-modal.open').waitFor();
   assert.deepEqual(await page.locator('#drawer-cat-tabs button').allTextContents(), ['图像处理','背底扣除','物理量计算']);
-  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','降维','分区']);
+  assert.deepEqual(await page.locator('.drawer-add').allTextContents(), ['ZLP Align','积分','分区']);
   assert.equal(await page.getByRole('button', {name:/全部类别|全部选项|导出篮/}).count(), 0);
   await page.locator('#drawer-cat-tabs').getByRole('button', {name:'背底扣除',exact:true}).click();
   assert.equal(await page.locator('.drawer-add').count(), 9);
@@ -790,11 +829,13 @@ test('Escape closes enlarged preview and restores focus to the image', async t =
 
 test('axes are independent multiple-choice checkboxes, including E', async t => {
   const { page } = await openFixture(t, undefined, state => {
-    state.nodes[2].params_schema = [{ name: 'axes', label: '降维轴', kind: 'axes', tier: 'heavy', options: ['x', 'y', 'q', 'E'].map(value => ({ value, label: value })) }];
+    state.nodes[2].block_id = 'eels_spatial_integrate';
+    state.nodes[2].params_schema = [{ name: 'axes', label: '积分轴', kind: 'axes', tier: 'heavy', options: ['x', 'y', 'q', 'E'].map(value => ({ value, label: value })) }];
     state.nodes[2].params_values = { axes: ['x', 'y'] };
   });
   await page.locator('.workflow-node[data-node-id="integrate"]').click();
-  const group = page.getByRole('group', { name: '降维轴' });
+  assert.equal(await page.locator('.block-title').textContent(), '积分');
+  const group = page.getByRole('group', { name: '积分轴' });
   assert.equal(await group.locator('input:checked').count(), 2);
   await group.getByLabel('q', { exact: true }).check();
   await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'integrate').params_values.axes.includes('q'));
