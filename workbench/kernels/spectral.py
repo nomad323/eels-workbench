@@ -167,13 +167,14 @@ def _shift_tile(a, centers_ch, reference):
     return left.reshape(a.shape)
 
 
-def align_energy(a: np.ndarray, centers_ch: np.ndarray, reference: float) -> np.ndarray:
+def align_energy(a: np.ndarray, centers_ch: np.ndarray, reference: float, *, output_dtype=np.float64) -> np.ndarray:
+    """Interpolate in double; output dtype controls only the final tile write."""
     a = np.asarray(a)
     channels = a.shape[-1]
     if channels < 2 or not np.isfinite(reference):
         raise ValueError("Finite reference and >= 2 channels required")
     b_centers = np.broadcast_to(np.asarray(centers_ch, dtype=np.float64), a.shape[:-1])
-    out = empty_output(a.shape)
+    out = empty_output(a.shape, output_dtype)
     for tile in _spectrum_tiles(a.shape):
         c = b_centers[tile]
         if np.all(c == reference):

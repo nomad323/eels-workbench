@@ -39,16 +39,19 @@ def warp_cube(
     a: np.ndarray,
     boundary: np.ndarray,
     u: np.ndarray | None = None,
+    *,
+    output_dtype=np.float64,
 ) -> np.ndarray:
-    """Strict x-only per-channel resampling; trailing axes are independent."""
+    """Strict x-only resampling; accumulate in double, then store each tile once."""
     a = np.asarray(a)
     if a.ndim < 3 or len(boundary) != len(a):
         raise ValueError("Expected spatial cube (ny, nx, ...) and matching row shift trace")
     if u is None:
         u = np.arange(a.shape[1], dtype=np.float64)
     u = np.asarray(u, dtype=np.float64)
-    out = empty_output((len(a), len(u)) + a.shape[2:])
+    out = empty_output((len(a), len(u)) + a.shape[2:], output_dtype)
     steps = tile_shape(out.shape[1:])
+    compact = out.dtype != np.float64
     extra = (None,) * (a.ndim - 2)
     for y in range(len(a)):
         pos = u + float(boundary[y])
@@ -56,7 +59,8 @@ def warp_cube(
         f = pos - j
         for key in tiles(out.shape[1:], steps):
             x = key[0]
-            target = out[(y, *key)]
+            stored = out[(y, *key)]
+            target = np.empty(stored.shape, dtype=np.float64) if compact else stored
             target.fill(0.)
             target[~np.isfinite(f[x])] = np.nan
             for dj, w in [(0, 1.0 - f[x]), (1, f[x])]:
@@ -71,6 +75,8 @@ def warp_cube(
                 samples[~np.isfinite(samples)] = np.nan
                 samples *= w[use][(...,) + extra]
                 target[use] += samples
+            if compact:
+                stored[...] = target
     return out
 
 
@@ -78,21 +84,20 @@ def align_along_axis(
     cube_or_img: np.ndarray,
     shifts: np.ndarray,
     align_axis: int = 1,
+    *,
+    output_dtype=np.float64,
 ) -> np.ndarray:
-    """Align a 2D image or 3D cube along spatial axis 0 or 1 according to 1D shifts."""
+    """Align a 2D image or higher-dimensional cube along spatial axis 0 or 1."""
     arr = np.asarray(cube_or_img)
-    if arr.ndim == 2:
-        if align_axis == 1:
-            warped, _ = warp_rows(arr, shifts)
-            return warped
-        elif align_axis == 0:
-            warped_t, _ = warp_rows(arr.T, shifts)
-            return warped_t.T
-        raise ValueError("align_axis for 2D array must be 0 or 1")
-    if arr.ndim >= 3:
-        if align_axis == 1:
-            return warp_cube(arr, shifts)
-        elif align_axis == 0:
-            return warp_cube(arr.swapaxes(0, 1), shifts).swapaxes(0, 1)
-        raise ValueError("align_axis for cube must be spatial axis 0 or 1")
-    raise ValueError("Expected at least two spatial axes")
+    if arr.ndim < 2:
+        raise ValueError("Expected at least two spatial axes")
+    if align_axis not in (0, 1):
+        raise ValueError("align_axis must be spatial axis 0 or 1")
+    front = arr if align_axis == 1 else arr.swapaxes(0, 1)
+    if front.ndim == 2 and np.dtype(output_dtype) == np.float64:
+        warped, _ = warp_rows(front, shifts)
+    elif front.ndim == 2:
+        warped = warp_cube(front[..., None], shifts, output_dtype=output_dtype)[..., 0]
+    else:
+        warped = warp_cube(front, shifts, output_dtype=output_dtype)
+    return warped if align_axis == 1 else warped.swapaxes(0, 1)

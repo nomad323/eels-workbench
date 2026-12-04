@@ -7,6 +7,12 @@ WSL 中在工作台目录运行 `TMPDIR=/var/tmp .venv/bin/python run.py`，然�
 - 未指定 `TMPDIR`/`TEMP`/`TMP` 时，Linux 优先用可写的 `/var/tmp`；其他平台沿用系统临时目录。在此次 WSL 上 `/tmp` 是 3.4 GiB 的 tmpfs，`/var/tmp` 是 ext4。可用 `df -hT /tmp /var/tmp` 自查，不应假定所有机器都如此。
 - 单份 `40×100×130×1028` 的 float32 输入约 **1.99 GiB**。默认因子 1 仍产生独立的 **3.98 GiB float64 科学结果**，不是丢弃 q/E 的缩略图；改成 x/y 各 2 后结果约 **1.00 GiB**。事务提交前旧结果不能释放，否则不能回退。仅这个例子源暂存 + 新旧结果就约 7 GiB，建议临时盘至少预留 **10 GiB**；目录中的其他文件、同尺寸重算、背景、多分支和导出另算。上传解析期间还可能同时存在 multipart 暂存和已发布副本。
 
+## 对齐结果的精度和存储
+
+- **HAADF Align → EELS/ZLP Align**：float32 输入的主数组及 float32 背景，使用 float64 寻峰/插值，在每片计算完成后只舍入一次，直接写入 float32 结果。EELS/ZLP Align 的本谱与参考绑定模式一致。float64 输入仍保留原有精度；位移、物理坐标、NaN 支持和掩膜规则不变。
+- 在 `40×100×512×1028` 未裁边的情况下，原始 float32 输入和两次 float32 对齐输出各约 **7.84 GiB**，共约 **23.53 GiB**（此前约 39.22 GiB）。这是三份主数组的存储预算，不是 RAM 峰值；重算、裁剪拷贝、伴随数组和导出另算。降维仍不释放上游缓存；积分、Pooling 和现有拟合等下游保留各自的精度契约，未分块的旧块仍可能需要整卷 float64 输入。
+- float32 保存会带来舍入，不能与 float64 链路保证逐位相同。对小残差或弱信号敏感的分析应另做精度对照。
+
 ## 故障定位与改动
 
 现场内核日志记录过 `Out of memory: Killed process … (python3)`。`Failed to fetch` 本身不是 OOM 的证据；这里另外用同尺寸合成输入定位到了旧 `WorkbenchEngine._evaluate` 对整卷执行 `np.asarray(..., dtype=float64)` 的 **3.98 GiB 单次分配**。之后的旧 Pooling 还需要全卷级结果、掩膜、`where` 和渲染临时量。未读取或改写用户的实验文件。

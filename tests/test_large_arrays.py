@@ -160,6 +160,50 @@ class LargeArrayTests(unittest.TestCase):
                 np.testing.assert_equal(out.data, signal)
         np.testing.assert_equal(la.reduce_array(data, (0, 1)), signal.mean(axis=(0, 1)))
 
+    def test_two_aligns_publish_half_size_mappings_and_keep_float64_math(self):
+        load_builtin_blocks()
+        shape = (3, 4, 2, 48)
+        channels = np.arange(shape[-1])
+        peaks = 11.4 + np.arange(np.prod(shape[:-1])).reshape(shape[:-1]) % 6
+        signal = (1.0 + 2000.0 * np.exp(-.5 * ((channels - peaks[..., None]) / 2.8) ** 2)).astype('f4')
+        signal[2, 1, 0, 40] = np.nan
+        background = signal * np.float32(.137) - np.float32(30.)
+        haadf = np.arange(12., dtype='f4').reshape(3, 4)
+        pkt = DataPacket('align', data=signal, axes=['y', 'x', 'q', 'E'], coords={
+            'E': AxisCoord(.2, -2., 'eV'), 'y': AxisCoord(.5, 2., 'nm')},
+            haadf=haadf, background=background, masks={'roi': haadf > 3})
+        engine = WorkbenchEngine(self.directory)
+
+        def run(block, parent, **overrides):
+            params = {**BLOCK_REGISTRY[block].default_params(), **overrides}
+            return engine._evaluate(GraphNode('child', block, 'parent', params), {'parent': parent}, None).packet
+
+        def promoted(parent):
+            return parent.copy_with(data=parent.data.astype('f8'), background=parent.background.astype('f8'))
+
+        def check_output(compact, double):
+            for actual, ref in ((compact.data, double.data), (compact.background, double.background)):
+                self.assertIsInstance(actual, np.memmap)
+                self.assertEqual(actual.dtype, np.float32)
+                self.assertEqual(ref.dtype, np.float64)
+                self.assertEqual(actual.nbytes, ref.nbytes // 2)
+                np.testing.assert_array_equal(actual, ref.astype('f4'))
+            self.assertEqual(compact.axes, double.axes)
+            self.assertEqual(compact.coords, double.coords)
+            np.testing.assert_array_equal(compact.haadf, double.haadf)
+            np.testing.assert_array_equal(compact.masks['roi'], double.masks['roi'])
+
+        with patch('workbench.blocks.geometry_blocks.estimate_row_shifts_1d', return_value=np.array([0., .31, -.67])):
+            spatial = run('haadf_row_align', pkt, align_dim='x')
+            check_output(spatial, run('haadf_row_align', promoted(pkt), align_dim='x'))
+        aligned = run('zlp_energy_align', spatial)
+        check_output(aligned, run('zlp_energy_align', promoted(spatial)))
+        self.assertTrue(np.isnan(aligned.data).any())
+        integrated = run('eels_spatial_integrate', aligned, axes=['x', 'y'])
+        self.assertEqual(integrated.axes, ['q', 'E'])
+        self.assertEqual(integrated.data.dtype, np.float64)
+        np.testing.assert_allclose(integrated.data, np.nanmean(aligned.data, axis=(0, 1), dtype=np.float64))
+
     def test_real_dm4_retains_singleton_and_read_only_mapping_after_energy_permutation(self):
         data = np.arange(2*1*4*7.).reshape(2, 1, 4, 7)
         path = Path(self.directory) / 'mapped.dm4'

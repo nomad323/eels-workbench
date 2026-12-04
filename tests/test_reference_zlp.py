@@ -122,6 +122,17 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertTrue(np.isnan(out.data[~valid]).all())
         np.testing.assert_array_equal(target.data, science)
 
+        compact = target.copy_with(data=target.data.astype('f4'), background=target.background.astype('f4'))
+        ctx = {"node_packets": {"ref": ref}}
+        fitted = _compute_zlp_align(compact, params, ctx)
+        double = _compute_zlp_align(compact.copy_with(data=compact.data.astype('f8'),
+                                    background=compact.background.astype('f8')), params, ctx)
+        self.assertEqual(fitted.data.dtype, np.float32)
+        self.assertEqual(fitted.background.dtype, np.float32)
+        np.testing.assert_array_equal(fitted.data, double.data.astype('f4'))
+        np.testing.assert_array_equal(fitted.background, double.background.astype('f4'))
+        np.testing.assert_array_equal(fitted.masks["zlp_binding_valid"], valid)
+
     def test_local_binding_rejects_unmapped_grids_and_rezeroed_reference(self):
         ref = reference().copy_with(axes=["x", "E"], data=np.tile(reference().data, (4, 1)), coords={
             "x": AxisCoord(1, 0, "nm"), "E": reference().coords["E"]})

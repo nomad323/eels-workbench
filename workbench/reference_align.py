@@ -8,6 +8,7 @@ the target spatial data, HAADF and masks are not spatially moved.
 import numpy as np
 
 from .fit_windows import energy_mev
+from .kernels.large_arrays import alignment_output_dtype
 from .kernels.spatial import register_2d, sample_spatial
 from .kernels.spectral import align_energy, centers
 
@@ -102,16 +103,18 @@ def bind_reference(pkt, params, ctx):
     reference_zero = float(np.median(zero[valid]))
     drift_native = (zero - reference_zero) * 1000. / factor
     scale_native = pkt.coords["E"].scale
-    target = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
+    e_axis = pkt.axes.index("E")
+    target = np.moveaxis(pkt.data, e_axis, -1)
     shifts = np.where(valid, drift_native / scale_native, np.nan)
-    data = np.moveaxis(align_energy(target, shifts, 0.), -1, pkt.axes.index("E"))
+    data = np.moveaxis(align_energy(target, shifts, 0., output_dtype=alignment_output_dtype(target)), -1, e_axis)
     coords = pkt.copy_with().coords
     coords["E"].offset -= reference_zero * 1000. / factor
     background = pkt.background
     if background is not None:
         if background.shape != pkt.data.shape:
             raise ValueError("背景与测量谱网格不匹配，不能沿用")
-        background = np.moveaxis(align_energy(np.moveaxis(background, pkt.axes.index("E"), -1), shifts, 0.), -1, pkt.axes.index("E"))
+        moved_bg = np.moveaxis(background, e_axis, -1)
+        background = np.moveaxis(align_energy(moved_bg, shifts, 0., output_dtype=alignment_output_dtype(moved_bg)), -1, e_axis)
     warnings = list(pkt.warnings) + ["测量谱未直接测到零峰；能轴使用参考采集的零峰及 JSON 相对标尺，跨采集稳定性仍需复核"]
     if not valid.all():
         warnings.append("零峰绑定：部分参考寻峰/空间支持失效，对应测量谱保持 NaN，不补未测边缘")

@@ -89,8 +89,11 @@ class ZLPAlignTests(unittest.TestCase):
             expected = EnergyShift.prepare(903, np.broadcast_to(c, a.shape[:-1]), 0.).apply(a)
             with patch.object(spectral, '_TILE_VALUES', 2709):
                 actual = align_energy(a, c, 0.)
+                stored = align_energy(a, c, 0., output_dtype=np.float32)
             self.assertEqual(actual.dtype, np.float64)
+            self.assertEqual(stored.dtype, np.float32)
             np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(stored, expected.astype('f4'))
         np.testing.assert_array_equal(a, original)
 
     def test_tiled_peaks_background_and_projections_on_strided_input(self):

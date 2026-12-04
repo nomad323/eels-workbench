@@ -24,9 +24,9 @@ from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
 
 
-def _science_packet(packet):
-    """Retain the float64 data/HAADF contract without anonymous multi-GiB casts."""
-    data = float64_input(packet.data)
+def _science_packet(packet, *, preserve_float32_output=False):
+    """Use double unless a reviewed block opts in to a compact float32 result."""
+    data = packet.data if preserve_float32_output and packet.data.dtype.type is np.float32 else float64_input(packet.data)
     haadf = float64_input(packet.haadf) if packet.haadf is not None else None
     return packet if data is packet.data and haadf is packet.haadf else packet.copy_with(data=data, haadf=haadf)
 
@@ -773,7 +773,7 @@ class WorkbenchEngine:
             return BlockResult(output, [], {}, "needs_review", reason)
         fit_checkpoint()
         if defn.native_input:
-            output = _science_packet(output)  # includes unchanged companions and paused/pass-through results
+            output = _science_packet(output, preserve_float32_output=defn.preserve_float32_output)
         if parent is not None and 'nan_line_indices' in output.meta and output.meta['nan_line_indices'] is parent.meta.get('nan_line_indices'):
             output = output.copy_with(meta={k: v for k, v in output.meta.items() if k != 'nan_line_indices'})
         # Align/stack finalize their own grids before returning from compute.

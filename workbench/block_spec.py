@@ -94,6 +94,8 @@ class BlockDefinition:
     # Opt in only for blocks which cast/accumulate at their numerical boundary.
     # Existing/custom blocks continue to receive float64 data and HAADF.
     native_input: bool = False
+    # Reviewed Align blocks may retain a float32 main result after float64 interpolation.
+    preserve_float32_output: bool = False
 
     def default_params(self) -> dict[str, Any]:
         from copy import deepcopy

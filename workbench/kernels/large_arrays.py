@@ -126,6 +126,11 @@ def float64_input(array):
     return array if array.dtype == np.float64 else copy_output(array, np.float64)
 
 
+def alignment_output_dtype(array):
+    """Keep float32 storage only for float32 input; otherwise use float64 as before."""
+    return np.float32 if array.dtype.type is np.float32 else np.float64
+
+
 def reduction_tiles(shape, axes, steps):
     keep = [i for i in range(len(shape)) if i not in axes]
     for src in tiles(shape, steps):

@@ -5,7 +5,7 @@ from typing import Any
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
-from ..kernels.large_arrays import reduce_array
+from ..kernels.large_arrays import alignment_output_dtype, reduce_array
 from ..kernels.nan_lines import require_contiguous, trim_nan_lines
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
@@ -39,10 +39,10 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     require_contiguous(pkt, plane, "HAADF Align")
     align_axis = plane.index(pkt.axes[align_index])
 
-    def warp(array, names):
+    def warp(array, names, *, output_dtype=np.float64):
         indices = tuple(names.index(a) for a in plane)
         front = np.moveaxis(array, indices, (0, 1))
-        result = align_along_axis(front, shifts, align_axis=align_axis)
+        result = align_along_axis(front, shifts, align_axis=align_axis, output_dtype=output_dtype)
         return np.moveaxis(result, (0, 1), indices)
 
     def guide_mean(array, names):
@@ -70,7 +70,7 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
     shifts = estimate_row_shifts_1d(work_guide, max_shift=radius,
         reference_mode=mode, damping=float(params.get('damping', .85)))
     changed = bool(np.any(shifts))
-    data = warp(pkt.data, pkt.axes) if changed else pkt.data
+    data = warp(pkt.data, pkt.axes, output_dtype=alignment_output_dtype(pkt.data)) if changed else pkt.data
     haadf = warp(pkt.haadf, haadf_names) if changed and haadf_names else pkt.haadf
     aligned_guide = guide_mean(haadf,haadf_names) if changed and haadf_names else (
         guide_mean(data,pkt.axes) if changed else guide)
@@ -87,7 +87,7 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
         if background.shape != pkt.data.shape:
             raise ValueError("背景与 EELS 网格不匹配，不能同步对齐")
         if changed:
-            background = warp(background, pkt.axes)
+            background = warp(background, pkt.axes, output_dtype=alignment_output_dtype(background))
     meta = {**transformed_meta(pkt), "aligned_guide": aligned_guide, "row_shifts_px": shifts,
             "aligned_axis": pkt.axes[align_index], "aligned_axis_index": align_index,
             "aligned_plane_axes": plane, "guide_policy": "valid mean of companion frames; one shared spatial warp"}
@@ -203,7 +203,7 @@ register_block(
                 ],
             ),
         ],
-        native_input=True, compute_fn=_compute_haadf_align,
+        native_input=True, preserve_float32_output=True, compute_fn=_compute_haadf_align,
         render_fn=_render_haadf_align,
     )
 )
@@ -239,12 +239,13 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
 
     ref_ch = float(np.nanmedian(peak_ch[good]))
     fill_ch = np.where(good, peak_ch, ref_ch)
-    aligned = np.moveaxis(align_energy(spectra, fill_ch, ref_ch), -1, e_axis)
+    aligned = np.moveaxis(align_energy(spectra, fill_ch, ref_ch, output_dtype=alignment_output_dtype(spectra)), -1, e_axis)
     background = pkt.background
     if background is not None:
         if background.shape != pkt.data.shape:
             raise ValueError("背景与 EELS 网格不匹配，不能同步校能")
-        background = np.moveaxis(align_energy(np.moveaxis(background, e_axis, -1), fill_ch, ref_ch), -1, e_axis)
+        moved_bg = np.moveaxis(background, e_axis, -1)
+        background = np.moveaxis(align_energy(moved_bg, fill_ch, ref_ch, output_dtype=alignment_output_dtype(moved_bg)), -1, e_axis)
 
     # Never mutate the upstream calibration (other branches still use it).
     new_coords = pkt.copy_with().coords
@@ -355,7 +356,7 @@ register_block(
             ParamSpec("rezero_axis", "零峰归零", kind="checkbox", tier="heavy", default=True),
             ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
         ],
-        native_input=True, compute_fn=_compute_zlp_align,
+        native_input=True, preserve_float32_output=True, compute_fn=_compute_zlp_align,
         render_fn=_render_zlp_align,
     )
 )
