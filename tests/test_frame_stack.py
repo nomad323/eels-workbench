@@ -76,8 +76,10 @@ class FrameStackTests(unittest.TestCase):
         self.assertEqual([f.slot_id for f in figures], ["stacked_image", "frame_shift_trace"])
         self.assertTrue(all(f.png_bytes and f.svg_bytes and f.data_arrays for f in figures))
         self.assertEqual(metrics["叠加帧数"], 3)
-        self.assertEqual(status, "needs_review")
-        self.assertIn("NaN", reason)
+        self.assertEqual(status, "ok")
+        self.assertEqual(reason, "")
+        self.assertEqual(out.warnings, [])
+        self.assertEqual(out.meta["frame_stack"]["support_policy"], "all_frames_per_channel")
 
     def test_default_trims_empty_lines_and_preserves_partial_holes_and_coordinates(self):
         pkt = packet()

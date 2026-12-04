@@ -163,8 +163,6 @@ def _stack_packet(pkt, params, ctx):
     if not stats.finite:
         raise ValueError("叠谱后没有所有帧共同有效的科学信号；不能以零替代缺测")
     ctx["output_value_stats"] = stats
-    if not common.all() or stats.finite < data.size:
-        warnings.append("叠谱：非循环平移的边缘/缺测采用所有帧共同支持域；任一帧缺测的通道保留 NaN，不补零或按较少帧平均。")
     haadf = None if pkt.haadf is None else _stack_array(pkt.haadf, haadf_names, plane, shifts, mode)
     masks = {name: _stack_array(mask, mask_names[name], plane, shifts, mode, mask=True)
              for name, mask in pkt.masks.items()}

@@ -21,12 +21,6 @@
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
     const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
-    const guide = el('p', 'spectrum-guide', outputView ?
-      '处理后网格 · 拖动 HAADF 光标查看该位置的 EELS。' : node.block_id === 'ingest_synchronized' ?
-      node.axes?.includes('q') ? '拖动 HAADF 标志查看局部 E–q 图；保留完整 q 轴，可选择位置和帧，不做积分。' :
-      '拖动 HAADF 标志查看局部 EELS；各非能量轴可直接选索引，不显示积分谱。' :
-      '拖动 HAADF 标志查看局部谱；拖动区间或两侧边界调整拟合支持。');
-    guide.textContent += ` 在曲线图的非拟合区拖动平移。${PlotViewport.zoomHint}。双击任一图放大联动视图（如有 HAADF / 残差会一并显示），可继续拖动；Esc 返回。`;
     const controls = el('div', 'spectrum-position-controls');
     const plots = el('div', 'linked-spectrum-plots');
     const imageBox = el('div', 'haadf-point-view');
@@ -58,7 +52,7 @@
     const status = el('p', 'spectrum-status', '正在读取局部谱…'); status.setAttribute('role', 'status');
     const closeZoom = el('button', 'btn close-plot-zoom', '关闭放大（Esc）');
     closeZoom.type = 'button'; closeZoom.hidden = true;
-    box.append(closeZoom, guide, controls, plots, status);
+    box.append(closeZoom, controls, plots, status);
     let zoomSource = null;
     box.openZoom = type => {
       zoomSource = type === 'image' ? image : type === 'residual' ? residual : spectrum;

@@ -20,14 +20,13 @@ window.GeometryEditor = {create(node, commit) {
       if (!box.isConnected) return;
       const [h,w] = data.shape, k = Number(p.n_regions), vertical = p.direction === 'vertical';
       const bands = p.one_direction;
-      msg.textContent = bands ? '拖动直线移动边界，＋ 在最宽区间新增边界。' : `拖画 ${k-1} 个不重叠的闭合区域，剩余有效像素为最后一区。`;
       const ranges = (data.grid || []).map(c => {
         const last = c.size - 1;
         const end = data.haadf_guide ? PlotViewport.imageAxisDistance(c,last,0) : (c.values?.[last] ?? c.offset + last * c.scale);
         const start = data.haadf_guide ? 0 : (c.values?.[0] ?? c.offset);
         return `${c.axis}: ${Number(start.toPrecision(6))}…${Number(end.toPrecision(6))} ${c.unit}${c.values ? '（缺口已折叠）' : ''}`;
       });
-      msg.textContent += ` 当前网格 ${w} × ${h} px${data.haadf_guide ? '（左下为原点）' : ''}；${ranges.join('；')}`;
+      msg.textContent = `当前网格 ${w} × ${h} px${data.haadf_guide ? '（左下为原点）' : ''}；${ranges.join('；')}`;
       const canvas = svg('svg',{viewBox:`0 0 ${w} ${h}`,'aria-label':'当前网格分区编辑器'});
       canvas.style.aspectRatio = `${w}/${h}`;
       canvas.style.maxWidth = `${Math.min(600, 320*w/h)}px`;

@@ -274,6 +274,26 @@ test('linked geometry plots replace duplicate images and export from the display
   assert.ok(Number.isInteger(JSON.parse(url.searchParams.get('indices')).x));
 });
 
+test('linked image viewers omit operation tutorials in normal and enlarged views', async t => {
+  for (const block of ['ingest_synchronized', 'zlp_energy_align', 'zlp_exppoly2']) {
+    await t.test(block, async t => {
+      const initial = block === 'ingest_synchronized' ? 'root' : 'align';
+      const {page} = await openFixture(t, undefined, state => {
+        if (block === 'zlp_exppoly2') linkedSpectrum(state);
+        else Object.assign(state.nodes[initial === 'root' ? 0 : 1], {block_id:block, spectrum_preview:true});
+      }, initial);
+      const plot = page.locator('.local-spectrum-plot');
+      await plot.locator('.plot-frame').waitFor();
+      assert.equal(await page.locator('.spectrum-guide').count(), 0);
+      assert.doesNotMatch(await page.locator('.spectrum-view').textContent(), /拖动 HAADF|Ctrl \+ 拖动|双击任一图/);
+      await plot.press('Enter');
+      assert.equal(await page.locator('.spectrum-view[data-zoom] .spectrum-guide').count(), 0);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.spectrum-view[data-zoom]').count(), 0);
+    });
+  }
+});
+
 test('freehand region uses cropped raster coordinates even with viewport letterboxing',async t=>{
   const {page}=await openFixture(t,undefined,state=>{
     Object.assign(state.nodes[3],{block_id:'auto_partition',geometry_editor:true,params_values:{method:'manual',n_regions:2}});
@@ -284,7 +304,9 @@ test('freehand region uses cropped raster coordinates even with viewport letterb
   }}));
   await page.locator('.workflow-node[data-node-id="partition"]').click();
   const svg=page.locator('.geometry-editor svg');await svg.waitFor();
-  assert.match(await page.locator('.geometry-editor p').textContent(),/左下为原点.*y: 0…17\.5 nm；x: 0…94 nm/);
+  const gridNote = await page.locator('.geometry-editor p').textContent();
+  assert.match(gridNote,/左下为原点.*y: 0…17\.5 nm；x: 0…94 nm/);
+  assert.doesNotMatch(gridNote,/拖画|拖动|新增边界/);
   await svg.evaluate(el=>{el.style.width='340px';el.style.height='130px';});await svg.scrollIntoViewIfNeeded();
   const points=await svg.locator('g').evaluate(g=>[[.1,.1],[.8,.1],[.8,.7],[.1,.7]].map(([x,y])=>{
     const p=new DOMPoint(x,y).matrixTransform(g.getScreenCTM());return [p.x,p.y];}));
@@ -331,6 +353,7 @@ test('geometry previews stay silent off-card; a band drag and plus each commit o
   assert.equal(await page.locator('.geometry-editor').count(),0);
   await page.locator('[data-node-id="partition"].workflow-node').click();
   const editor=page.locator('.geometry-editor svg');await editor.waitFor();await editor.scrollIntoViewIfNeeded();
+  assert.doesNotMatch(await page.locator('.geometry-editor p').textContent(),/拖画|拖动|新增边界/);
   const r=await editor.boundingBox();await page.mouse.move(r.x+r.width/2,r.y+r.height/2);await page.mouse.down();
   await page.mouse.move(r.x+r.width*.7,r.y+r.height/2,{steps:5});
   assert.equal(requests.filter(([m])=>m==='PATCH').length,0);

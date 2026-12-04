@@ -1,6 +1,7 @@
 """Cached workflow DAG with independent region ports, multi-input blocks and recipe replay."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
@@ -422,7 +423,8 @@ class WorkbenchEngine:
                     # View-only changes cannot repair scientific unavailability.
                     # Keep the paused result; never propagate a display toggle downstream.
                     return {"mode": "light_unavailable", "recomputed_nodes": []}
-                figures, metrics, status, reason = BLOCK_REGISTRY[node.block_id].render_fn(pkt, node.params, self._build_context(node=node))
+                display = self._display_packet(node, pkt, self.cached_packets)
+                figures, metrics, status, reason = BLOCK_REGISTRY[node.block_id].render_fn(display, node.params, self._build_context(node=node))
                 self.cached_results[node_id] = BlockResult(pkt, figures, metrics, status, reason)
                 return {"mode": "light_fast", "recomputed_nodes": [node_id]}
             self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
@@ -580,6 +582,21 @@ class WorkbenchEngine:
         return {"paired_item": dataset_override or self.active_dataset, "node_packets": self.cached_packets,
                 "input_ids": self._dependencies(node) if node is not None else []}
 
+    def _display_packet(self, node, packet, packets):
+        """Show warnings at their origin; keep full history in the scientific packet."""
+        inherited = Counter()
+        for dep in self._dependencies(node):
+            source = packets.get(dep)
+            if source is not None:
+                inherited |= Counter(source.warnings)
+        local = []
+        for warning in packet.warnings:
+            if inherited[warning]:
+                inherited[warning] -= 1
+            else:
+                local.append(warning)
+        return packet if local == packet.warnings else packet.copy_with(warnings=local)
+
     def _evaluate(self, node, packets, dataset, soft_incompatible=False, *, export_slots=None):
         defn = BLOCK_REGISTRY[node.block_id]
         parent = packets.get(node.parent_id) if node.parent_id else None
@@ -632,14 +649,15 @@ class WorkbenchEngine:
         if (not output.meta.get('unavailable') and not defn.is_root and defn.category not in ('advisor', 'output')
                 and node.block_id not in ('spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')):
             output = trim_nan_lines(output, node.block_id, ctx)
+        display = self._display_packet(node, output, packets)
         if output.meta.get('nan_line_all_missing'):
-            return BlockResult(output, [], {}, "needs_review", "; ".join(output.warnings), value_stats=ctx.get('output_value_stats'))
+            return BlockResult(output, [], {}, "needs_review", "; ".join(display.warnings), value_stats=ctx.get('output_value_stats'))
         if export_slots is None or defn.is_temporary:
-            figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
+            figures, metrics, status, reason = defn.render_fn(display, node.params, ctx)
         else:
             from .plotting import export_figure_slots
             with export_figure_slots(export_slots):
-                figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
+                figures, metrics, status, reason = defn.render_fn(display, node.params, ctx)
         return BlockResult(output, figures, metrics, status, reason, value_stats=ctx.get('output_value_stats'))
 
     def _sync_partition_areas(self, nid, packet):

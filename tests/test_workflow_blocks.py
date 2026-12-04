@@ -16,6 +16,7 @@ from workbench.blocks import load_builtin_blocks
 from workbench.blocks.integrate_blocks import _compute_spatial_integrate, _render_spatial_integrate
 from workbench.blocks.partition_blocks import _compute_cross_compare, _compute_auto_partition
 from workbench.engine import WorkbenchEngine
+from workbench.figure_data_export import figure_context
 from workbench.kernels.npy_io import AxisCoord
 from workbench.packet import DataPacket
 from workbench.plotting import make_spectra_figure
@@ -68,6 +69,51 @@ class WorkflowBlockTests(unittest.TestCase):
                     self.assertEqual(figures[0].title, "积分 (synthetic)")
         with self.assertRaisesRegex(ValueError, "积分轴"):
             _compute_spatial_integrate(self.packet, {**p, "axes": ["q"]}, {})
+
+    def test_zlp_warning_stays_at_origin_on_compute_and_light_refresh(self):
+        channels = np.arange(128, dtype=float)
+        peaks = np.array([[24., 28.], [30., 26.]])
+        data = 1. + 2000. * np.exp(-.5 * ((channels - peaks[..., None]) / 2.8) ** 2)
+        data[1, 1] = 1.
+        packet = self.packet.copy_with(data=data, haadf=self.packet.haadf[:2, :2],
+                                       masks={name: mask[:2, :2] for name, mask in self.packet.masks.items()},
+                                       coords={**self.packet.coords, "E": AxisCoord(.2, -9., "eV")})
+        self.engine.set_dataset(self.dataset("zlp_warning", packet))
+        align = self.engine.add_child_block(self.root.node_id, "zlp_energy_align")
+        integral = self.engine.add_child_block(align.node_id, "eels_spatial_integrate", {"axes": ["y"]})
+        leaf = self.engine.add_child_block(integral.node_id, "eels_spatial_integrate", {"axes": []})
+        warning = self.engine.cached_packets[align.node_id].warnings[-1]
+        self.assertIn("1 条谱寻峰失败", warning)
+
+        def check():
+            nodes = {n["node_id"]: n for n in self.engine.serialize_state()["nodes"]}
+            self.assertEqual(nodes[align.node_id]["status"], "needs_review")
+            self.assertIn(warning, nodes[align.node_id]["status_reason"])
+            for node in (integral, leaf):
+                self.assertEqual(nodes[node.node_id]["status"], "ok", nodes[node.node_id]["status_reason"])
+                self.assertEqual(nodes[node.node_id]["status_reason"], "")
+                result = self.engine.cached_results[node.node_id]
+                self.assertIn(warning, result.packet.warnings)
+                self.assertIn(warning, figure_context(self.engine, node.node_id, result)["warnings"])
+            np.testing.assert_array_equal(self.engine.cached_packets[align.node_id].meta["zlp_valid"],
+                                          [[True, True], [True, False]])
+        check()
+        self.assertEqual(self.engine.update_node_params(align.node_id, {"zoom_halfwidth": 12.})["mode"], "light_fast")
+        self.assertEqual(self.engine.update_node_params(integral.node_id, {"log_y": True})["mode"], "light_fast")
+        check()
+        self.engine.update_node_params(integral.node_id, {"axes": ["y", "x"]})
+        check()
+
+    def test_warning_view_handles_reference_inputs_and_preserves_new_occurrences(self):
+        ref = self.engine._create_node("test_source", None)
+        compare = self.engine._create_node("cross_branch_compare", self.root.node_id, {"ref_node_ids": [ref.node_id]})
+        packets = {self.root.node_id: self.packet.copy_with(warnings=["shared", "parent"]),
+                   ref.node_id: self.packet.copy_with(warnings=["shared", "reference"])}
+        output = self.packet.copy_with(warnings=["shared", "parent", "reference", "own", "shared"])
+        display = self.engine._display_packet(compare, output, packets)
+        self.assertEqual(display.warnings, ["own", "shared"])
+        self.assertEqual(output.warnings, ["shared", "parent", "reference", "own", "shared"])
+        self.assertIs(display.data, output.data)
 
     def test_legacy_axes_and_cropped_coordinate_companions(self):
         p = BLOCK_REGISTRY["eels_spatial_integrate"].default_params()

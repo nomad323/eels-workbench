@@ -596,7 +596,7 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .geometry-editor svg { display: block; width: min(100%, 600px); min-height: 76px; max-height: 320px; background: #171923; touch-action: none; }
 .geometry-editor .btn { margin: 3px 6px 3px 0; }
 .linked-view-card > .figures-list { height: 280px; min-height: 220px; }
-.spectrum-guide, .spectrum-status { font-size: 11px; margin: 2px 0; color: var(--text-secondary); }
+.spectrum-status { font-size: 11px; margin: 2px 0; color: var(--text-secondary); }
 .spectrum-position-controls { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; }
 .spectrum-position-controls input { width: 65px; }
 .linked-spectrum-plots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 8px; }
