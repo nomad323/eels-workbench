@@ -13,6 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import zipfile
 
@@ -68,6 +69,35 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_replace_selected_roundtrip_preserves_graph_and_rejects_unsafe_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            graph = WorkbenchEngine(directory, manual_execution=True)
+            source = next(iter(self.engine.datasets.values()))
+            root = graph.add_root_block(item=source, apply_import=True).node_id
+            current = graph.add_child_block(root, 'haadf_row_align').node_id
+            child = graph.add_child_block(current, 'eels_spatial_integrate').node_id
+            graph.execute_subtree(child)
+            with patch.object(self.module, 'engine', graph):
+                with patch.object(graph, '_evaluate', side_effect=AssertionError('HTTP replacement must not compute')):
+                    result = self.request(f'/api/nodes/{current}/replace', {'block_id':'spatial_pooling'})
+                state = {node['node_id']: node for node in result['state']['nodes']}
+                self.assertEqual(result['replaced_node_id'], current)
+                self.assertEqual(set(state), {root, current, child})
+                self.assertEqual(state[current]['block_id'], 'spatial_pooling')
+                self.assertEqual(state[current]['parent_id'], root)
+                self.assertEqual(state[child]['parent_id'], current)
+                self.assertTrue(state[current]['pending'])
+                self.assertEqual(state[current]['figures'], [])
+                before = graph.export_recipe_dict()
+                for nid, block in ((root, 'spatial_pooling'), (current, 'partition_area'), ('missing', 'spatial_pooling')):
+                    with self.assertRaises(HTTPError) as error:
+                        self.request(f'/api/nodes/{nid}/replace', {'block_id':block})
+                    self.assertEqual(error.exception.code, 400)
+                    error.exception.close()
+                    self.assertEqual(graph.export_recipe_dict(), before)
+                update = self.request(f'/api/nodes/{child}/execute', {})['update']
+                self.assertEqual(update['recomputed_nodes'], [current, child])
+
     def test_active_editors_and_recipe_file_management_over_http(self):
         original = self.engine.export_recipe_dict()
         try:
@@ -98,6 +128,46 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertFalse(list(self.engine.recipes_dir.glob('临时*.workflow.json')))
         finally:
             self.request('/api/recipes/load', {'recipe':original})
+
+    def test_saved_recipe_preview_projects_the_graph_without_loading_or_computing(self):
+        def node(nid, block, parent=None, **params):
+            return {'node_id': nid, 'block_id': block, 'parent_id': parent, 'params': params}
+        nodes = [
+            node('source', 'ingest_synchronized', dataset_key='missing-source'),
+            node('reference', 'ingest_zlp_reference', dataset_key='missing-reference'),
+            node('partition', 'auto_partition', 'source'),
+            node('area', 'partition_area', 'partition', area_index=2),
+            node('alignment', 'haadf_row_align', 'source'),
+            node('comparison', 'cross_branch_compare', 'area', ref_node_id='reference'),
+            node('out', 'export_sink', 'source'),
+        ]
+        before = self.engine.export_recipe_dict(), self.engine.recipe_filename, self.engine._graph_revision
+        filename = '待预览流程.workflow.json'
+        url = '/api/recipes/preview?' + urlencode({'filename': filename})
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(self.engine, 'recipes_dir', Path(directory)),
+              patch.object(self.engine, 'load_recipe_dict', side_effect=AssertionError('must not load')),
+              patch.object(self.engine, 'execute_dirty', side_effect=AssertionError('must not execute'))):
+            file = Path(directory, filename)
+            saved = json.dumps({'name': '待预览流程', 'nodes': nodes}, ensure_ascii=False)
+            file.write_text(saved, encoding='utf-8')
+            preview = self.request(url)['nodes']
+            self.assertEqual(file.read_text(encoding='utf-8'), saved)
+            self.assertEqual(len(preview), len(nodes))
+            by_id = {item['node_id']: item for item in preview}
+            self.assertEqual(by_id['area']['title'], 'area 2')
+            self.assertEqual(by_id['comparison']['input_ids'], ['area', 'reference'])
+            self.assertEqual(set(by_id['out']['input_ids']), {'alignment', 'comparison'})
+            self.assertEqual(set(by_id['source']), {'node_id', 'block_id', 'parent_id', 'title', 'color', 'input_ids'})
+
+            nodes[-2]['params']['ref_node_id'] = 'comparison'
+            file.write_text(json.dumps({'nodes': nodes}), encoding='utf-8')
+            with self.assertRaises(HTTPError) as error:
+                self.request(url)
+            self.assertEqual(error.exception.code, 400)
+            with error.exception as response:
+                self.assertIn('循环引用', json.load(response)['detail'])
+        self.assertEqual((self.engine.export_recipe_dict(), self.engine.recipe_filename, self.engine._graph_revision), before)
 
     def test_curve_view_serves_display_series_without_changing_exports(self):
         original = self.engine.export_recipe_dict()

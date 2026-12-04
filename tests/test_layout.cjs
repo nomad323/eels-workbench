@@ -16,6 +16,7 @@ const assets = {
   '/static/js/recipe-library.js':'static/js/recipe-library.js',
   '/static/js/stitch-editor.js': 'static/js/stitch-editor.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
+  '/static/js/workflow-image.js': 'static/js/workflow-image.js',
   '/static/js/fit-windows.js': 'static/js/fit-windows.js',
   '/static/js/plot-viewport.js': 'static/js/plot-viewport.js',
   '/static/js/curve-preview.js': 'static/js/curve-preview.js',
@@ -73,7 +74,7 @@ function fixture(suffix = '') {
   return { nodes, export_cart: [], export_settings: {image_format:'png',data_format:'npy'} };
 }
 
-async function openFixture(t, viewport = { width: 1366, height: 768 }, configure = () => {}, initialNode = 'align') {
+async function openFixture(t, viewport = { width: 1366, height: 768 }, configure = () => {}, initialNode = 'align', recipes = []) {
   const context = await browser.newContext({ viewport });
   t.after(() => context.close());
   const page = await context.newPage();
@@ -92,16 +93,22 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
     let result;
     if (url === '/api/bootstrap') {
       syncCart();
-      result = { state, import_queue: state.import_queue, categories: {}, recipes: [], pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
+      result = { state, import_queue: state.import_queue, categories: {}, recipes, pi_env: {}, datasets: [{ group_key: 'demo', acq_mode: 'Sequence', acq_id: 131, modality: 'EELS', haadf_file: 'haadf.npy' }] };
     } else if (url.startsWith('/api/catalog/')) {
       result = { blocks: [{ block_id: 'zlp_energy_align', title: '零损失峰定位与能量校准', summary: '逐 q 点归零', compatible: true, category: 'geometry', category_label: '几何', produces_desc: '零峰校准' }] };
     } else if (url === '/api/imports/queue') {
       result = {groups:[],total:0,ready_count:0,execution_supported:false};
     } else if (url === '/api/workflow/clear') {
       state.nodes=[];syncCart();result={state};
+    } else if (url === '/api/workflow/state') {
+      result = {state};
     } else if (url === '/api/play') {
-      await route.fulfill({ contentType: 'application/zip', body: 'UI download fixture, not a scientific output' });
-      return;
+      state.nodes.forEach(n => Object.assign(n, {pending:false, status:'ok', status_reason:''}));
+      if (state.nodes.some(n => n.block_id === 'export_sink')) {
+        await route.fulfill({ contentType: 'application/zip', body: 'UI download fixture, not a scientific output' });
+        return;
+      }
+      result = {state, update:{recomputed_nodes:state.nodes.map(n => n.node_id), skipped:{}}};
     } else if (url === '/api/edges/insert') {
       const child = state.nodes.find(n => n.node_id === body.child_id);
       const added = { ...fixture().nodes[2], node_id: 'inserted', parent_id: body.parent_id, block_id: body.block_id };
@@ -154,15 +161,25 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
     } else if (url.endsWith('/params')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
       Object.assign(node.params_values, body.params);
-      if (node.window_editor && Object.hasOwn(body.params, 'primary_windows')) node.window_editor.primary = body.params.primary_windows || [];
+      Object.assign(node, {pending:true, status:'pending', status_reason:'待执行'});
+      result = {state};
+    } else if (url.endsWith('/replace')) {
+      const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
+      Object.assign(node, {block_id:body.block_id, title:'替换后的积木', params_schema:[], params_values:{},
+        figures:[], metrics:{}, pending:true, status:'pending', status_reason:'待执行'});
+      syncCart();
+      result = {state, replaced_node_id:node.node_id};
+    } else if (url.endsWith('/execute')) {
+      const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
+      Object.assign(node, {pending:false, status:'ok', status_reason:''});
+      if (node.window_editor) node.window_editor.primary = node.params_values.primary_windows || [];
       node.metrics['更新版本']++;
       const revision = node.metrics['更新版本'];
       node.figures = node.figures.map(f => ({ ...f, ...figure(f.slot_id, f.slot_id === 'row' ? node.params_values.inspect_row : revision), checked: f.checked, slide_page: f.slide_page }));
-      // A row slider affects just the row preview, not the comparison figure.
-      if (node.figures.length && Object.hasOwn(body.params, 'inspect_row')) node.figures[0] = figure('comparison');
-      if (Object.hasOwn(body.params, 'show_diff')) node.figures = body.params.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
+      if (Object.hasOwn(node.params_values, 'show_diff'))
+        node.figures = node.params_values.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
       syncCart();
-      result = { state };
+      result = {state, update:{recomputed_nodes:[node.node_id], skipped:{}}};
     } else if (url === '/api/export/settings') {
       Object.assign(state.export_settings, body); result = {state};
     } else if (url.endsWith('/check-figure')) {
@@ -172,7 +189,12 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       syncCart();
       result = { state };
     } else if (req.method() === 'DELETE') {
-      const removed = new Set([url.split('/')[3]]);
+      const id = url.split('/')[3];
+      if (new URL(req.url()).searchParams.get('keep_children') === 'true') {
+        const parent = state.nodes.find(n => n.node_id === id).parent_id;
+        state.nodes.filter(n => n.parent_id === id).forEach(n => { n.parent_id = parent; });
+      }
+      const removed = new Set([id]);
       let changed = true;
       while (changed) {
         changed = false;
@@ -324,28 +346,163 @@ test('freehand region uses cropped raster coordinates even with viewport letterb
   assert.ok(Math.abs(poly.at(-1)[0]-.1)<.01 && Math.abs(poly.at(-1)[1]-.7)<.01);
 });
 
-test('saved recipe prompts before overwriting; manage without loading a second workflow', async t=>{
-  const {page}=await openFixture(t,undefined,()=>{},'root');
-  const files=['原线','另一条'].map(name=>({name,filename:name+'.workflow.json',node_count:1}));
-  await page.evaluate(items=>populateRecipes(items),files);
-  const actions=[];
-  await page.route('**/api/recipes/**',async route=>{
-    const action=route.request().url().split('/').pop(), p=route.request().postDataJSON(); actions.push([action,p]);
-    if(action==='load')return route.fulfill({json:{state:await page.evaluate(filename=>({...APP_STATE,recipe_filename:filename}),p.filename)}});
-    if(action==='save')return route.fulfill({json:{saved:p.overwrite||p.name+'.workflow.json',recipes:files}});
-    return route.fulfill({json:{recipe_filename:files[0].filename,recipes:files.slice(0,1)}});
+test('workflow repository selects, imports, renames and deletes files without running the tree', async t => {
+  const makeFile = (name, node_count = 1) => ({name, filename: name + '.workflow.json', node_count});
+  const original = makeFile('原流程', 5), other = makeFile('另一流程', 3);
+  let files = [original, other], active = null;
+  const {page, requests} = await openFixture(t, undefined, () => {}, 'root', files);
+  const actions = [];
+  await page.route('**/api/recipes/**', async route => {
+    const action = route.request().url().split('/').pop(), body = route.request().postDataJSON();
+    actions.push([action, body]);
+    if (action === 'load') {
+      if (body.filename === other.filename) return route.fulfill({status:400, json:{detail:'模拟导入失败'}});
+      active = body.filename;
+      return route.fulfill({json:{state:{...fixture('-imported'), recipe_filename:active,
+        export_settings:{image_format:'svg', data_format:'mat'}}}});
+    }
+    if (action === 'save') {
+      if (!body.overwrite) files = [...files, makeFile(body.name, 5)];
+      active = body.overwrite || files.at(-1).filename;
+      return route.fulfill({json:{saved:active, recipes:files}});
+    }
+    if (action === 'rename') {
+      if (files.some(file => file.name === body.name)) return route.fulfill({status:400, json:{detail:'同名文件已存在'}});
+      files = files.map(file => file.filename === body.filename ? makeFile(body.name, file.node_count) : file);
+    } else if (action === 'delete') files = files.filter(file => file.filename !== body.filename);
+    return route.fulfill({json:{recipe_filename:active, recipes:files}});
   });
-  await page.locator('#recipe-select').selectOption(files[0].filename);
-  await page.waitForFunction(()=>APP_STATE.recipe_filename);
-  await page.locator('#btn-save-recipe').click();await page.locator('#recipe-save-choice button[value="cancel"]').click();
-  assert.deepEqual(actions.map(a=>a[0]),['load']);
-  await page.locator('#btn-save-recipe').click();const saved=page.waitForResponse(r=>r.url().endsWith('/save'));
-  await page.getByText('覆盖原自动线',{exact:true}).click();await saved;
-  assert.equal(actions.at(-1)[1].overwrite,files[0].filename);
-  await page.locator('#btn-manage-recipes').click();await page.locator('#recipe-library select').selectOption(files[1].filename);
-  page.once('dialog',dialog=>dialog.accept());const deleted=page.waitForRequest(r=>r.url().endsWith('/delete'));
-  await page.getByText('删除文件',{exact:true}).click();assert.equal((await deleted).postDataJSON().filename,files[1].filename);
-  assert.equal(actions.filter(a=>a[0]==='load').length,1);
+
+  const open = page.getByRole('button', {name:'流程仓库'}), library = page.getByRole('dialog', {name:'流程仓库'});
+  const importButton = library.getByRole('button', {name:'导入流程'}), fileDialog = page.locator('#recipe-file-dialog');
+  const save = page.getByRole('button', {name:'保存流程'}), saveChoice = page.locator('#recipe-save-choice');
+  await open.click();
+  assert.deepEqual(await library.getByRole('columnheader').allTextContents(), ['名称', '积木数', '文件名']);
+  assert.equal(await importButton.isDisabled(), true);
+  assert.equal(await library.getByRole('cell', {name:'3', exact:true}).count(), 1);
+  await library.getByRole('button', {name:other.name}).click();
+  assert.equal(await library.getByRole('button', {name:other.name, pressed:true}).count(), 1);
+  assert.deepEqual(actions, []);
+  await importButton.click();
+  await library.getByRole('alert').waitFor();
+  assert.match(await library.getByRole('alert').textContent(), /模拟导入失败/);
+  assert.equal(await page.locator('.workflow-node[data-node-id="root"]').count(), 1);
+  await library.getByRole('button', {name:original.name}).dblclick();
+  await library.waitFor({state:'hidden'});
+  assert.equal(await page.locator('.workflow-node[data-node-id="root-imported"]').count(), 1);
+  assert.equal(await page.getByLabel('全局图片导出格式').inputValue(), 'svg');
+  assert.equal(await page.getByLabel('全局数据导出格式').inputValue(), 'mat');
+
+  await save.click(); await saveChoice.getByRole('button', {name:'取消'}).click();
+  assert.deepEqual(actions.map(([action]) => action), ['load', 'load']);
+  await save.click(); await saveChoice.getByRole('button', {name:'覆盖原流程'}).click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.startsWith('已保存流程'));
+  assert.equal(actions.at(-1)[1].overwrite, original.filename);
+
+  await open.click();
+  assert.equal(await library.getByRole('button', {name:original.name, pressed:true}).count(), 1);
+  await library.getByRole('button', {name:other.name}).click();
+  const rename = library.getByRole('button', {name:'重命名'});
+  const deleteFile = library.getByRole('button', {name:'删除', exact:true});
+  await rename.click();
+  const nameInput = fileDialog.getByLabel('流程名称');
+  assert.equal(await nameInput.inputValue(), other.name);
+  await nameInput.fill(original.name);
+  await nameInput.press('Enter');
+  await library.getByRole('alert').waitFor();
+  assert.match(await library.getByRole('alert').textContent(), /同名文件/);
+  await rename.click();
+  await nameInput.fill('改名后');
+  await nameInput.press('Enter');
+  await library.getByRole('button', {name:'改名后', pressed:true}).waitFor();
+  await deleteFile.click();
+  await fileDialog.getByRole('button', {name:'取消'}).click();
+  assert.equal(actions.at(-1)[0], 'rename');
+  await deleteFile.click();
+  await fileDialog.getByRole('button', {name:'确认删除'}).click();
+  await library.getByRole('button', {name:'改名后'}).waitFor({state:'detached'});
+  assert.deepEqual(actions.at(-1), ['delete', {filename:'改名后.workflow.json'}]);
+  assert.equal(await page.evaluate(() => APP_STATE.recipe_filename), original.filename);
+  assert.equal(await page.locator('.workflow-node[data-node-id="root-imported"]').count(), 1);
+  assert.deepEqual(actions.filter(([action]) => action === 'load').map(([,body]) => body.filename), [other.filename, original.filename]);
+
+  await page.keyboard.press('Escape');
+  await library.waitFor({state:'hidden'});
+  assert.equal(await open.evaluate(el => el === document.activeElement), true);
+  await save.click(); await saveChoice.getByRole('button', {name:'另存为'}).click();
+  await nameInput.fill('保留为副本');
+  await nameInput.press('Enter');
+  await page.waitForFunction(() => APP_STATE.recipe_filename === '保留为副本.workflow.json');
+  assert.equal(actions.at(-1)[1].overwrite, null);
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute') || url === '/api/play'));
+});
+
+test('workflow repository fits a narrow screen and disables file actions when empty', async t => {
+  const {page} = await openFixture(t, {width:390,height:700});
+  await page.getByRole('button', {name:'流程仓库'}).click();
+  const library = page.getByRole('dialog', {name:'流程仓库'});
+  const rect = await library.boundingBox();
+  assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= 390 && rect.y + rect.height <= 700);
+  assert.equal(await library.getByText('暂无已保存流程。', {exact:false}).isVisible(), true);
+  for (const label of ['预览流程图', '导入流程', '重命名', '删除']) {
+    assert.equal(await library.getByRole('button', {name:label, exact:true}).isDisabled(), true);
+  }
+});
+
+test('workflow repository previews the selected saved graph without touching the current tree', async t => {
+  const files = ['分支 & 对比', '未找到的流程'].map(name => ({name, filename:name + '.workflow.json', node_count:6}));
+  const {page, requests} = await openFixture(t, {width:390,height:700}, () => {}, 'align', files);
+  const graph = [
+    ['root','ingest_synchronized',null,[]],
+    ['ref','ingest_zlp_reference',null,[]],
+    ['part','auto_partition','root',['root']],
+    ['area','partition_area','part',['part']],
+    ['compare','cross_branch_compare','area',['area','ref']],
+    ['out','export_sink','root',['compare']],
+  ].map(([node_id,block_id,parent_id,input_ids]) => ({
+    node_id, block_id, parent_id, input_ids, title:node_id === 'area' ? 'area 2' : block_id,
+  }));
+  const previews = [];
+  await page.route('**/api/recipes/preview?*', route => {
+    const url = new URL(route.request().url());
+    previews.push([route.request().method(), url.searchParams.get('filename')]);
+    return url.searchParams.get('filename') === files[0].filename ? route.fulfill({json:{nodes:graph}})
+      : route.fulfill({status:400, json:{detail:'流程文件已不存在'}});
+  });
+  const current = await page.evaluate(() => ({state:APP_STATE, node:ACTIVE_NODE_ID}));
+  const activeTree = await page.locator('#tree-canvas-root .tree-content').elementHandle();
+  await page.getByRole('button', {name:'流程仓库'}).click();
+  const library = page.getByRole('dialog', {name:'流程仓库'});
+  const previewButton = library.getByRole('button', {name:'预览流程图'});
+  assert.equal(await previewButton.isDisabled(), true);
+  await library.getByRole('button', {name:files[0].name}).click();
+  assert.deepEqual(previews, []);
+  await previewButton.click();
+  const preview = page.getByRole('dialog', {name:'流程图预览 · 分支 & 对比'});
+  const viewport = preview.getByRole('region', {name:'流程图，可滚动查看'});
+  await viewport.locator('.workflow-endpoint.is-positioned').waitFor();
+  assert.equal(await viewport.locator('.workflow-node').count(), graph.length);
+  assert.equal(await viewport.locator('.comparison-link .edge-line').count(), 2);
+  assert.equal(await viewport.locator('.collector .edge-line').count(), 1);
+  assert.equal(await viewport.getByText('area 2', {exact:true}).count(), 2); // box and comparison input
+  assert.equal(await viewport.locator('button, .edge-hit, [aria-current]').count(), 0);
+  assert.equal(await viewport.evaluate(el => el.scrollWidth > el.clientWidth), true);
+  await page.keyboard.press('Escape');
+  await preview.waitFor({state:'hidden'});
+  assert.equal(await previewButton.evaluate(el => el === document.activeElement), true);
+  assert.equal(await library.getByRole('button', {name:files[0].name, pressed:true}).count(), 1);
+
+  await library.getByRole('button', {name:files[1].name}).click();
+  await previewButton.click();
+  const failed = page.getByRole('dialog', {name:'流程图预览 · 未找到的流程'});
+  await failed.getByRole('alert').waitFor();
+  assert.match(await failed.getByRole('alert').textContent(), /流程文件已不存在/);
+  assert.equal(await failed.locator('.workflow-node').count(), 0);
+  await failed.getByRole('button', {name:'关闭预览'}).click();
+  assert.deepEqual(previews, files.map(file => ['GET', file.filename]));
+  assert.equal(await page.evaluate(el => el === document.querySelector('#tree-canvas-root .tree-content'), activeTree), true);
+  assert.deepEqual(await page.evaluate(() => ({state:APP_STATE, node:ACTIVE_NODE_ID})), current);
+  assert.deepEqual(requests, [['GET', '/api/bootstrap']]);
 });
 
 test('geometry previews stay silent off-card; a band drag and plus each commit once', async t=>{
@@ -410,21 +567,24 @@ for (const [width, height] of [[1920, 1080], [1440, 900], [1366, 768], [1280, 72
     assert.ok(sidebar.x + sidebar.width < stage.x && stage.y + stage.height < workflow.y);
     assert.ok(sidebar.width <= 226);
     if (width >= 1024) {
-      const tree = await page.locator('.tree-root').boundingBox();
+      const tree = await page.locator('#tree-canvas-root').boundingBox();
       assert.ok(tree.height >= height * 0.45, JSON.stringify({tree, workflow}));
     }
     assert.equal(await page.locator('.topbar, .workspace-toolbar, #btn-toggle-export').count(), 0);
     await assertFits(page);
   });
 }
-test('live slider keeps focus, reveals changed output, and opens the current image', async t => {
+test('staging a slider keeps focus; executing reveals changed output, and opens the current image', async t => {
   const { page } = await openFixture(t);
   const slider = page.getByLabel('检视行', { exact: true });
   const originalInput = await slider.elementHandle();
   await slider.focus();
   await slider.press('ArrowRight');
-  await page.waitForFunction(() => document.querySelector('.fig-item[data-slot-id="row"] img').alt === 'row · revision 13');
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
+  assert.match(await page.locator('.metrics-bar').textContent(), /更新版本: 0/);
+  await page.locator('.btn-execute').click();
+  await page.waitForFunction(() => document.querySelector('.fig-item[data-slot-id="row"] img').alt === 'row · revision 13');
   assert.equal(await page.getByLabel('检视行 数值', { exact: true }).inputValue(), '13');
   assert.match(await page.locator('.metrics-bar').textContent(), /更新版本: 1/);
   const source = await page.locator('.fig-item[data-slot-id="row"] img').getAttribute('src');
@@ -434,17 +594,19 @@ test('live slider keeps focus, reveals changed output, and opens the current ima
   assert.equal(await page.locator('#lightbox-modal').getByText('row · revision 13').count(), 0);
 });
 
-test('light output-slot changes update only figures and keep the existing slider DOM', async t => {
+test('output slots stay published until the user executes', async t => {
   const { page } = await openFixture(t);
   const slider = await page.getByLabel('检视行', { exact: true }).elementHandle();
   await slider.focus();
   await page.evaluate(() => patchNodeParam('align', { show_diff: false }, true));
-  assert.equal(await page.locator('.fig-item').count(), 1);
-  assert.equal(await page.evaluate(el => el === document.activeElement, slider), true);
-  await page.evaluate(() => patchNodeParam('align', { show_diff: true }, true));
   assert.equal(await page.locator('.fig-item').count(), 2);
-  assert.equal(await page.evaluate(el => el.isConnected, slider), true);
-  assert.equal(await page.locator('.fig-item:visible').count(), 2);
+  assert.equal(await page.evaluate(el => el === document.activeElement, slider), true);
+  await page.locator('.btn-execute').click();
+  await page.waitForFunction(() => document.querySelectorAll('.fig-item').length === 1);
+  await page.evaluate(() => patchNodeParam('align', {show_diff:true}));
+  assert.equal(await page.locator('.fig-item').count(), 1);
+  await page.locator('.btn-execute').click();
+  await page.waitForFunction(() => document.querySelectorAll('.fig-item').length === 2);
 });
 
 test('mouse dragging continues across live preview responses without replacing the slider', async t => {
@@ -459,10 +621,7 @@ test('mouse dragging continues across live preview responses without replacing t
   try {
     for (const ratio of [0.6, 0.8]) {
       await page.mouse.move(bounds.x + bounds.width * ratio, y, { steps: 5 });
-      await page.waitForFunction(() => {
-        const value = document.querySelector('input[id$="-inspect_row"]').value;
-        return document.querySelector('.fig-item[data-slot-id="row"] img').alt === `row · revision ${value}`;
-      });
+      assert.equal(await page.locator('.fig-item[data-slot-id="row"] img').getAttribute('alt'), 'row · revision 12');
       assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
       await assertFits(page);
     }
@@ -476,6 +635,8 @@ test('recompute preserves selected node/figure; navigation does not call the API
   const slider = page.getByLabel('最大位移 (px)', { exact: true });
   await slider.focus();
   await slider.press('ArrowRight');
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => document.querySelector('.metrics-bar').textContent.includes('更新版本: 1'));
   assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'), 'align');
   assert.equal(await page.getByLabel('最大位移 (px)', { exact: true }).inputValue(), '11');
@@ -497,7 +658,7 @@ test('long parameter lists scroll independently of the preview', async t => {
   await page.locator('.params-panel').evaluate(el => { el.scrollTop = el.scrollHeight; });
   assert.ok(await page.locator('.params-panel').evaluate(el => el.scrollTop > 0));
   assert.deepEqual(await page.locator('.fig-item img').first().boundingBox(), before);
-  const del = await page.locator('.btn-icon-del').boundingBox();
+  const del = await page.locator('.btn-execute').boundingBox();
   const heading = await page.locator('.inspector-heading').boundingBox();
   const status = await page.locator('#project-status').boundingBox();
   assert.ok(heading.y >= status.y + status.height - 1);
@@ -527,16 +688,197 @@ test('each figure owns image data and PPT checks and page numbers outside the in
 test('deleting nodes selects the surviving parent; a replaced workflow chooses a valid node', async t => {
   const { page } = await openFixture(t);
   await page.locator('.workflow-node[data-node-id="compare"]').click();
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   await page.locator('#btn-confirm-delete').click();
   await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'partition');
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   await page.locator('#btn-confirm-delete').click();
   await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'align');
   assert.equal(await page.locator('.workflow-node').count(), 3);
   await page.evaluate(state=>applyState(state),fixture('-new'));
   await page.waitForFunction(() => document.querySelector('.workflow-node.active').dataset.nodeId === 'root-new');
   await assertFits(page);
+});
+
+test('tree deletion can bypass one incompatible step without dropping its children', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[1], {can_bypass:true, execution_blocker:'需要 t 轴', status:'blocked'});
+  });
+  assert.equal(await page.locator('.btn-execute').isDisabled(), true);
+  await page.locator('#btn-delete-selected').click();
+  assert.equal(await page.locator('#bypass-choice').isVisible(), true);
+  assert.match(await page.locator('#bypass-choice legend').textContent(), /是否同时删除后续块/);
+  assert.equal(await page.locator('#keep-children').isChecked(), true);
+  assert.equal(await page.locator('#delete-affected li').count(), 1);
+  await page.locator('#delete-children').check();
+  assert.equal(await page.locator('#delete-affected li').count(), 4);
+  await page.locator('#keep-children').check();
+  assert.equal(await page.locator('#delete-affected li').count(), 1);
+  await page.locator('#btn-confirm-delete').click();
+  await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'align'));
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes.filter(n => n.parent_id === 'root').map(n => n.node_id)), ['integrate','partition']);
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute')));
+});
+
+test('delete selected stays red and explicitly supports deleting the subsequent blocks', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => { state.nodes[1].can_bypass = true; });
+  const button = page.locator('#btn-delete-selected');
+  assert.equal(await button.evaluate(el => getComputedStyle(el).color), 'rgb(185, 28, 28)');
+  await button.hover();
+  assert.equal(await button.evaluate(el => getComputedStyle(el).color), 'rgb(185, 28, 28)');
+  await button.click();
+  await page.getByRole('radio', {name:'同时删除当前块及后续块', exact:true}).check();
+  assert.equal(await page.locator('#delete-affected li').count(), 4);
+  assert.match(await page.locator('#delete-message').textContent(), /共 4 个块/);
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
+  const deletion = page.waitForRequest(req => req.method() === 'DELETE');
+  await page.locator('#btn-confirm-delete').click();
+  assert.equal(new URL((await deletion).url()).searchParams.has('keep_children'), false);
+  await page.waitForFunction(() => APP_STATE.nodes.length === 1);
+  assert.equal(await page.locator('.workflow-node').getAttribute('data-node-id'), 'root');
+});
+
+test('leaf deletion omits the subsequent-block choice; cancelling a branch deletion resets it', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => { state.nodes[1].can_bypass = true; });
+  await page.locator('#btn-delete-selected').click();
+  await page.locator('#delete-children').check();
+  await page.locator('#btn-cancel-delete').click();
+  await page.locator('#btn-delete-selected').click();
+  assert.equal(await page.locator('#keep-children').isChecked(), true);
+  await page.keyboard.press('Escape');
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  await page.locator('#btn-delete-selected').click();
+  assert.equal(await page.locator('#bypass-choice').isVisible(), false);
+  assert.match(await page.locator('#delete-message').textContent(), /仅删除/);
+  assert.equal(await page.locator('#delete-affected li').count(), 1);
+  await page.locator('#btn-cancel-delete').click();
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
+});
+
+test('unsafe deletion explains why subsequent blocks cannot be kept, without silently changing a confirmed scope', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => { state.nodes[1].can_bypass = true; });
+  await page.locator('#btn-delete-selected').click();
+  assert.equal(await page.locator('#keep-children').isChecked(), true);
+  await page.evaluate(() => {
+    const state = structuredClone(APP_STATE);
+    state.nodes[1].can_bypass = false;
+    applyState(state);
+  });
+  await page.locator('#btn-confirm-delete').click();
+  await page.locator('#delete-error:not([hidden])').waitFor();
+  assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
+  assert.equal(await page.locator('#keep-children').isDisabled(), true);
+  assert.equal(await page.locator('#delete-children').isChecked(), true);
+  assert.match(await page.locator('#bypass-note').textContent(), /无法安全保留/);
+  assert.equal(await page.locator('#delete-affected li').count(), 4);
+  await page.locator('#btn-cancel-delete').click();
+  await page.locator('#btn-clear-tree').click();
+  assert.equal(await page.locator('#bypass-choice').isVisible(), false);
+  await page.locator('#btn-cancel-delete').click();
+});
+
+test('replace selected uses the upstream catalog and preserves the selected ID, downstream settings and references', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    state.nodes[1].block_id = 'haadf_row_align';
+    state.nodes[4].params_values.ref_node_ids = ['align'];
+    state.nodes[2].figures[0].checked = true;
+    state.nodes[2].figures[0].slide_page = 3;
+  });
+  const before = await page.evaluate(() => structuredClone(APP_STATE));
+  await page.route('**/api/catalog/root', route => route.fulfill({json:{upstream_axes:['y','x','E'], blocks:[
+    {block_id:'haadf_row_align', category:'geometry'},
+    {block_id:'ingest_synchronized', category:'ingest', is_root:true},
+    {block_id:'partition_area', category:'partition'},
+    {block_id:'spatial_crop', category:'geometry'},
+    {block_id:'export_sink', category:'output'},
+    {block_id:'zlp_energy_align', title:'ZLP Align', category:'geometry', compatible:true},
+  ]}}));
+  await page.locator('#btn-replace-selected').click();
+  await page.locator('#drawer-modal.open').waitFor();
+  assert.equal(await page.locator('#drawer-modal-title').textContent(), '替换选中积木');
+  assert.match(await page.locator('#drawer-upstream-info').textContent(), /保留位置、后续连接和下游设置/);
+  assert.match(await page.locator('#drawer-upstream-info').textContent(), /参数重置.*不自动执行/);
+  assert.equal(await page.locator('.drawer-add').count(), 1);
+  await page.locator('.drawer-description summary').click();
+  assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
+  await page.locator('#btn-close-drawer').click();
+  assert.deepEqual(await page.evaluate(() => APP_STATE), before);
+  await page.locator('#btn-replace-selected').click();
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'align').block_id === 'zlp_energy_align');
+  assert.equal(await page.locator('#drawer-modal.open').count(), 0);
+  assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'), 'align');
+  const after = await page.evaluate(() => APP_STATE);
+  assert.equal(after.nodes.length, before.nodes.length);
+  assert.deepEqual(after.nodes.filter(n => n.node_id !== 'align'), before.nodes.filter(n => n.node_id !== 'align'));
+  assert.equal(after.nodes[1].parent_id, 'root');
+  assert.deepEqual(after.nodes[1].params_values, {});
+  assert.deepEqual(after.nodes[1].figures, []);
+  assert.equal(after.nodes[1].pending, true);
+  assert.equal(requests.filter(([method, url]) => method === 'POST' && url === '/api/nodes/align/replace').length, 1);
+  assert.equal(requests.some(([,url]) => url.endsWith('/execute') || url === '/api/nodes' || url === '/api/edges/insert'), false);
+});
+
+test('replace errors retain the chooser for retry and a stale target cannot be replaced', async t => {
+  const {page, requests} = await openFixture(t);
+  let fail = true;
+  await page.route('**/api/nodes/align/replace', async route => {
+    if (fail) { fail = false; await route.fulfill({status:400, json:{detail:'测试替换失败'}}); }
+    else await route.fallback();
+  });
+  await page.locator('#btn-replace-selected').click();
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => document.getElementById('toast').textContent.includes('测试替换失败'));
+  assert.equal(await page.locator('#drawer-modal.open').count(), 1);
+  assert.equal(await page.locator('.drawer-add').isEnabled(), true);
+  assert.equal(await page.locator('.workflow-node').count(), 5);
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes[1].block_id === 'zlp_energy_align');
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  await page.locator('#btn-replace-selected').click();
+  await page.evaluate(() => {
+    const state = structuredClone(APP_STATE);
+    state.nodes.find(n => n.node_id === 'integrate').parent_id = 'root';
+    applyState(state);
+  });
+  const writes = requests.filter(([method]) => method !== 'GET').length;
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => document.getElementById('toast').textContent.includes('所选块或数据集已改变'));
+  assert.equal(requests.filter(([method]) => method !== 'GET').length, writes);
+});
+
+test('a late replacement catalog cannot overwrite a newer append chooser', async t => {
+  const {page, requests} = await openFixture(t);
+  let receiveCatalog;
+  const catalog = new Promise(resolve => { receiveCatalog = resolve; });
+  await page.route('**/api/catalog/root', receiveCatalog);
+  await page.locator('#btn-replace-selected').click();
+  const pending = await catalog;
+  await page.locator('.btn-snap-plus').click();
+  await page.locator('#drawer-modal.open').waitFor();
+  const response = page.waitForResponse('**/api/catalog/root');
+  await pending.fulfill({json:{blocks:[{block_id:'spatial_pooling', category:'geometry', compatible:true}]}});
+  await response;
+  await page.waitForFunction(() => document.getElementById('project-status').getAttribute('aria-busy') === 'false');
+  assert.equal(await page.locator('#drawer-modal-title').textContent(), '选择要拼接的积木块');
+  assert.equal(await page.locator('.drawer-add').textContent(), 'ZLP Align');
+  await page.locator('.drawer-add').click();
+  await page.waitForFunction(() => APP_STATE.nodes.some(n => n.node_id === 'new_step'));
+  assert.equal(requests.some(([,url]) => url.endsWith('/replace')), false);
+});
+
+test('replace selected protects roots, partition blocks, area ports and endpoints', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    state.nodes[3].block_id = 'auto_partition';
+    state.nodes.push({...state.nodes[2], node_id:'area', block_id:'partition_area', parent_id:'partition'});
+    state.nodes.push({...state.nodes[2], node_id:'out', block_id:'export_sink', parent_id:'root'});
+  });
+  assert.equal(await page.locator('#btn-replace-selected').isEnabled(), true);
+  for (const id of ['root', 'partition', 'area', 'out']) {
+    await page.locator(`.workflow-node[data-node-id="${id}"]`).click();
+    assert.equal(await page.locator('#btn-replace-selected').isDisabled(), true);
+  }
+  assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
 });
 
 test('sidebar omits introductions; double-clicking a tree block opens its description without resizing images', async t => {
@@ -631,13 +973,113 @@ test('import labels are EELS and HAADF without a single-mode prefix; workflow co
   assert.deepEqual(await page.locator('#import-combination option').allTextContents(), ['EELS', 'HAADF', 'EELS+HAADF']);
   assert.deepEqual(await page.locator('#import-combination option').evaluateAll(options => options.map(o => o.value)), ['eels', 'haadf', 'paired']);
   assert.equal(await page.getByText('— 请选择已导入数据 —',{exact:true}).count(),0);
-  assert.equal(await page.locator('.workflow-head #recipe-select').isVisible(), true);
-  assert.equal(await page.locator('.workflow-head #btn-save-recipe').isVisible(), true);
-  assert.equal(await page.locator('.workflow-node[data-node-id="@workflow"], #btn-reset-seed').count(), 0);
+  const toolbar = page.locator('.workflow-head');
+  assert.equal(await toolbar.getByRole('button', {name:'保存流程'}).isVisible(), true);
+  assert.equal(await toolbar.getByRole('button', {name:'流程仓库'}).isVisible(), true);
+  assert.equal(await page.locator('.workflow-node[data-node-id="@workflow"], #btn-reset-seed, .workflow-tip, #recipe-select, .figure-stage-head').count(), 0);
+  const plots = page.locator('#active-node-root');
+  const figureBounds = await plots.boundingBox();
+  assert.deepEqual(figureBounds, await page.locator('.figure-stage').boundingBox());
+  await toolbar.getByText('导出设置', {exact:true}).click();
+  assert.equal(await toolbar.getByLabel('全局数据导出格式').isVisible(), true);
+  assert.deepEqual(await plots.boundingBox(), figureBounds);
+  await page.keyboard.press('Escape');
+  assert.equal(await toolbar.getByLabel('全局数据导出格式').isVisible(), false);
   await page.locator('.workflow-node[data-node-id="align"]').click();
   assert.equal(await page.locator('#dataset-controls').isVisible(), false);
-  assert.equal(await page.locator('#recipe-select').isVisible(), true);
-  assert.equal(await page.locator('#recipe-select').count(), 1);
+  assert.equal(await toolbar.getByRole('button', {name:'流程仓库'}).isVisible(), true);
+});
+
+test('dragging the workflow background pans both axes without moving the toolbar or selecting a block', async t => {
+  const { page, requests } = await openFixture(t, {width:900,height:700}, state => {
+    const [root, , step] = state.nodes;
+    let parent = step.node_id;
+    for (let i = 0; i < 8; i++) {
+      const id = `step-${i}`;
+      state.nodes.push({...step, node_id:id, parent_id:parent}, {...root, node_id:`root-${i}`});
+      parent = id;
+    }
+  }, null);
+  const tree = page.locator('#tree-canvas-root');
+  await tree.locator('.input-links').waitFor({state:'attached'});
+  assert.ok(await tree.evaluate(el => el.scrollWidth - el.clientWidth > 120 && el.scrollHeight - el.clientHeight > 55));
+  const toolbar = page.locator('.workflow-head');
+  const toolbarBox = await toolbar.boundingBox();
+  const {x, y, width} = await tree.boundingBox();
+  const start = {x:x + width - 40, y:y + 8};
+  const scroll = () => tree.evaluate(el => [el.scrollLeft, el.scrollTop]);
+  const calls = requests.length;
+
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(start.x - 120, start.y - 55, {steps:4}); // leaves the canvas
+  assert.deepEqual(await scroll(), [120, 55]);
+  await page.mouse.move(start.x + 12, start.y + 12, {steps:4});
+  assert.deepEqual(await scroll(), [0, 0]);
+  await page.mouse.move(start.x - 120, start.y - 55, {steps:4});
+  await page.mouse.up(); // release outside the canvas
+  await page.mouse.move(start.x, start.y);
+  assert.deepEqual(await scroll(), [120, 55]);
+  assert.deepEqual(await toolbar.boundingBox(), toolbarBox);
+  assert.equal(await tree.locator('[aria-current="step"]').getAttribute('data-node-id'), 'root');
+  assert.equal(requests.length, calls);
+});
+
+test('workflow image downloads the full tree as PNG or SVG, independently of Play', async t => {
+  const {page, requests} = await openFixture(t, {width:900,height:700}, state => {
+    state.nodes[2].title = '积分 <α> & β';
+    state.nodes[4].block_id = 'cross_branch_compare';
+    state.nodes[4].params_values.ref_node_ids = ['integrate'];
+    state.nodes[4].status = 'pending';
+    state.nodes.push({...state.nodes[2], node_id:'out', block_id:'export_sink',
+      title:'终点', is_endpoint:true, input_ids:['compare'], figures:[]});
+  });
+  const button = page.getByRole('button', {name:'导出流程图'});
+  await page.locator('.workflow-endpoint.is-positioned').waitFor();
+  const tree = page.locator('#tree-canvas-root');
+  const {width, scroll, cards, edges} = await tree.evaluate(el => {
+    el.scrollLeft = el.scrollWidth;
+    return {width:el.clientWidth, scroll:el.scrollLeft, cards:el.querySelectorAll('.workflow-node-card').length,
+      edges:el.querySelectorAll('.edge-line').length};
+  });
+  assert.ok(scroll > 0, 'fixture must exercise output outside the visible tree');
+  async function downloadWith(button, filename) {
+    const event = page.waitForEvent('download');
+    await button.click();
+    const download = await event;
+    assert.equal(download.suggestedFilename(), filename);
+    return fs.readFile(await download.path());
+  }
+  const png = await downloadWith(button, 'EELS_Workflow.png');
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  const pngWidth = png.readUInt32BE(16), pngHeight = png.readUInt32BE(20);
+  await page.locator('.workflow-head #export-options > summary').click();
+  await page.getByLabel('全局图片导出格式').selectOption('svg');
+  await page.waitForFunction(() => APP_STATE.export_settings.image_format === 'svg');
+  await page.keyboard.press('Escape');
+  const svg = await downloadWith(button, 'EELS_Workflow.svg');
+  const snapshot = await page.evaluate(source => {
+    const doc = new DOMParser().parseFromString(source, 'image/svg+xml');
+    const svg = doc.documentElement;
+    return {
+      error: !!doc.querySelector('parsererror, foreignObject'),
+      width: Number(svg.getAttribute('width')), height: Number(svg.getAttribute('height')),
+      cards: svg.querySelectorAll(':scope > g > rect:first-child').length,
+      edges: svg.querySelectorAll(':scope > path').length,
+      dashedEdges: svg.querySelectorAll(':scope > path:not([stroke-dasharray="none"])').length,
+      labels: Array.from(svg.querySelectorAll('text'), el => el.textContent),
+    };
+  }, svg.toString());
+  assert.equal(snapshot.error, false);
+  assert.ok(snapshot.width > width && snapshot.width * 2 === pngWidth && snapshot.height * 2 === pngHeight);
+  assert.equal(snapshot.cards, cards);
+  assert.equal(snapshot.edges, edges);
+  assert.equal(snapshot.dashedEdges, 2);
+  for (const label of ['导入', '积分 <α> & β', '待执行', '终点']) assert.ok(snapshot.labels.includes(label), label);
+  assert.match(svg.toString(), /&lt;α&gt; &amp; β/);
+  assert.equal(await tree.evaluate(el => el.scrollLeft), scroll);
+  assert.deepEqual(requests.filter(([method]) => method !== 'GET'), [['PATCH', '/api/export/settings']]);
+  await downloadWith(page.getByRole('button', {name:'▶ Play'}), 'EELS_Outputs.zip');
 });
 
 test('drawer descriptions start collapsed and expanding one never adds a block', async t => {
@@ -733,7 +1175,7 @@ test('deleting a processing branch excludes the global endpoint from confirmatio
     state.nodes.push({...structuredClone(state.nodes[2]), node_id:'end',parent_id:'align',block_id:'export_sink',
                       title:'终点',figures:[],params_schema:[],params_values:{report_name:'keep',figure_keys:[]}});
   });
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   const scope = await page.locator('#delete-affected').allTextContents();
   assert.ok(!scope.join(' ').includes('end'));
   await page.locator('#btn-confirm-delete').click();
@@ -771,7 +1213,7 @@ test('new import start uploads its own file without a history selector and resto
   assert.equal(await page.locator('#drawer-modal-title').textContent(), '新增独立起点');
   await page.locator('.drawer-add').click();
   await page.waitForFunction(() => document.querySelector('.workflow-node[aria-current="step"]').dataset.nodeId === 'source_two');
-  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+  assert.equal(await page.locator('#btn-delete-selected').isVisible(), true);
   assert.equal(await page.evaluate(() => APP_STATE.nodes.find(n => n.node_id === 'source_two').parent_id), null);
   await page.getByLabel('上传EELS 数据',{exact:true}).setInputFiles({name:second,mimeType:'application/octet-stream',buffer:Buffer.from('UI bytes')});
   await page.waitForFunction(()=>!document.querySelector('#btn-apply-import').disabled);
@@ -801,7 +1243,7 @@ test('toolbox fit windows are explicit and advanced solver controls stay folded 
   assert.equal(await page.getByLabel('显示窗口敏感性', { exact: true }).count(), 0);
   assert.equal(await page.locator('.advanced-params[open]').count(), 0);
   assert.equal(await page.getByLabel('最大函数评估次数', { exact: true }).isVisible(), false);
-  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+  assert.equal(await page.locator('#btn-delete-selected').isVisible(), true);
   const windows = page.getByRole('group', { name: '主拟合窗 (meV)', exact: true });
   assert.equal(await windows.locator('input').count(), 0);
   await windows.getByRole('button', { name: '＋ 区间' }).click();
@@ -821,7 +1263,7 @@ test('toolbox fit windows are explicit and advanced solver controls stay folded 
   await max.fill('1200'); await max.press('Enter');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.max_nfev === 1200);
   assert.equal(await page.locator('.advanced-params[open]').count(), 1);
-  assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
+  assert.equal(await page.locator('#btn-delete-selected').isVisible(), true);
 });
 
 test('fit exports sit directly under the live plots and are visible without scrolling', async t => {
@@ -1040,35 +1482,16 @@ test('each figure downloads MAT TXT NPY plus JSON without a terminal or PPT sele
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 });
 
-test('figure data export flushes pending light and fit updates before requesting numeric files', async t => {
-  const {page,requests} = await openFixture(t, undefined, state => {
-    const slider = structuredClone(state.nodes[1].params_schema.find(p => p.name === 'inspect_row'));
-    linkedSpectrum(state);
-    state.nodes[1].params_schema.push(slider);
-    state.nodes[1].params_values.inspect_row = 12;
-  });
-  let committed;
-  await page.route('**/api/nodes/align/figures/*/export?format=*', async route => {
-    requests.push(['GET',new URL(route.request().url()).pathname]);
-    committed = await page.evaluate(() => structuredClone(APP_STATE.nodes[1].params_values));
-    await route.fulfill({contentType:'application/zip',body:'Synthetic download'});
-  });
+test('dirty figures cannot export until explicitly executed', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
   await dragFitWindow(page);
-  const download = page.waitForEvent('download');
-  await page.evaluate(() => {
-    const slider = document.querySelector('#param-align-inspect_row');
-    slider.value = '20'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    document.querySelector('.fig-toolbar[data-slot-id="linked_residual"] .figure-data-download').click();
-  });
-  await download;
-  assert.equal(committed.inspect_row, 20);
-  assert.ok(Math.abs(committed.primary_windows[0][0] + 50) < .1);
-  const exportIndex = requests.findIndex(([method,url]) => method === 'GET' && url.includes('/figures/'));
-  assert.ok(requests.slice(0,exportIndex).filter(([method]) => method === 'PATCH').length >= 2);
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  await page.locator('.fig-toolbar[data-slot-id="linked_residual"] .figure-data-download').click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请先点击'));
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute') || url.includes('/export?')));
 });
 
-test('figure download errors restore buttons and a failed pending update prevents export', async t => {
+test('figure download errors restore buttons', async t => {
   const {page} = await openFixture(t);
   let exports = 0, downloads = 0;
   page.on('download', () => downloads++);
@@ -1081,15 +1504,20 @@ test('figure download errors restore buttons and a failed pending update prevent
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('synthetic export disk failure'));
   assert.equal(await button.isEnabled(), true);
   assert.equal(exports, 1);
-  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic update failure'}}));
-  await page.evaluate(() => {
-    const slider = document.querySelector('#param-align-inspect_row');
-    slider.value = '21'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
-  });
-  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('参数未成功应用'));
-  assert.equal(exports, 1);
   assert.equal(downloads, 0);
+});
+
+test('global Play publishes pending nodes without a terminal or download', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    state.nodes.forEach(n => Object.assign(n, {pending:true,status:'pending',status_reason:'待执行'}));
+  });
+  let downloads = 0;
+  page.on('download', () => downloads++);
+  await page.locator('#btn-play').click();
+  await page.waitForFunction(() => APP_STATE.nodes.every(n => !n.pending));
+  assert.equal(downloads, 0);
+  assert.match(await page.locator('#toast').textContent(), /无终点，不导出/);
+  assert.equal(requests.filter(([,url]) => url === '/api/play').length, 1);
 });
 
 test('export is a terminal node, and Play downloads the outputs without toolbar export buttons', async t => {
@@ -1151,14 +1579,14 @@ test('extra area can be explicitly deleted with confirmation; current areas have
     state.nodes.push({ ...state.nodes[2], node_id: 'area3', parent_id: 'partition', title: 'area 3', block_id: 'partition_area', can_delete: true, delete_count: 1, unavailable: true });
   });
   await page.locator('.workflow-node[data-node-id="area1"]').click();
-  assert.equal(await page.locator('.btn-icon-del').count(), 0);
+  assert.equal(await page.locator('#btn-delete-selected').isDisabled(), true);
   await page.locator('.workflow-node[data-node-id="area3"]').click();
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   assert.equal(await page.locator('#delete-dialog').isVisible(), true);
   assert.match(await page.locator('#delete-message').textContent(), /area 3/);
   await page.locator('#btn-cancel-delete').click();
   assert.equal(requests.filter(([method]) => method === 'DELETE').length, 0);
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   await page.locator('#btn-confirm-delete').click();
   await page.waitForFunction(() => !APP_STATE.nodes.some(n => n.node_id === 'area3'));
   assert.equal(await page.locator('.workflow-node[data-node-id="area1"]').count(), 1);
@@ -1174,7 +1602,7 @@ test('reviewed deletion asks inline and confirms immediately, including cross-br
   let nativeDialogs = 0;
   page.on('dialog', async dialog => { nativeDialogs++; await dialog.dismiss(); });
   const before = await page.evaluate(() => structuredClone(APP_STATE));
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   assert.equal(await page.locator('#delete-affected li').count(), 2);
   assert.match(await page.locator('#delete-affected').textContent(), /integrate/);
   assert.match(await page.locator('#delete-affected').textContent(), /compare/);
@@ -1182,9 +1610,9 @@ test('reviewed deletion asks inline and confirms immediately, including cross-br
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#delete-dialog').isVisible(), false);
   assert.deepEqual(await page.evaluate(() => APP_STATE), before);
-  assert.equal(await page.locator('.btn-icon-del').evaluate(el => el === document.activeElement), true);
+  assert.equal(await page.locator('#btn-delete-selected').evaluate(el => el === document.activeElement), true);
   assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   const dialog = await page.locator('#delete-dialog').boundingBox();
   assert.ok(dialog.x >= 0 && dialog.x + dialog.width <= 390 && dialog.y + dialog.height <= 844);
   await page.locator('#btn-confirm-delete').click();
@@ -1205,7 +1633,7 @@ test('delete errors stay in the same confirmation dialog and can be retried with
       await route.fulfill({ status: 400, json: { detail: '测试删除失败' } });
     } else await route.fallback();
   });
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   await page.locator('#btn-confirm-delete').click();
   await page.locator('#delete-error:not([hidden])').waitFor();
   assert.equal(await page.locator('#delete-error').textContent(), '测试删除失败');
@@ -1220,7 +1648,7 @@ test('delete errors stay in the same confirmation dialog and can be retried with
 
 test('a scope changed by an earlier write is shown before deletion instead of silently deleting extra work', async t => {
   const { page, requests } = await openFixture(t, undefined, () => {}, 'integrate');
-  await page.locator('.btn-icon-del').click();
+  await page.locator('#btn-delete-selected').click();
   await page.evaluate(() => {
     const state = structuredClone(APP_STATE);
     state.nodes.find(n => n.node_id === 'compare').params_values.ref_node_ids = ['integrate'];
@@ -1275,13 +1703,14 @@ test('partition count is numeric and commit-only; invalid and fractional counts 
 
 test('numeric slider editing stays synchronized; unchanged topology retains the existing tree DOM', async t => {
   const { page, requests } = await openFixture(t);
-  const tree = await page.locator('.tree-content').elementHandle();
+
   const number = page.getByLabel('检视行 数值', { exact: true });
   const slider = page.getByLabel('检视行', { exact: true });
   await slider.focus(); await slider.press('ArrowRight');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.inspect_row === 13);
   await number.fill('12'); await number.press('Enter');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.inspect_row === 12);
+  const tree = await page.locator('.tree-content').elementHandle();
   assert.equal(await slider.inputValue(), '12');
   await page.getByLabel('最大位移 (px) 数值', { exact: true }).fill('15');
   await page.getByLabel('最大位移 (px) 数值', { exact: true }).press('Enter');
@@ -1525,6 +1954,10 @@ test('independent residual crop, narrow Shift handle and fit refresh preserve ab
   const start = await pointer();
   await page.keyboard.down('Shift'); await dragFrom(page,start,25,0); await page.keyboard.up('Shift');
   const [[a,b]] = (await applied).postDataJSON().params.primary_windows;
+  await page.keyboard.press('Escape');
+  await page.locator('.btn-execute').click();
+  await page.waitForFunction(() => !APP_STATE.nodes[1].pending);
+  await raw.press('Enter');
   assert.ok(a>-40 && Math.abs(b-a-.1)<1e-5,'Shift on the boundary moves both edges by the same energy');
   await page.waitForFunction(()=>document.querySelector('.spectrum-status').textContent.includes('new fit') && !document.querySelector('.plot-title').textContent.includes('预拟合'));
   assert.deepEqual(await xTicks(raw),x); assert.deepEqual(await yTicks(residual),y);
@@ -1569,12 +2002,11 @@ test('fit windows show channel-scale digits; focus and editing other bounds pres
   await page.locator('.fit-window-label').first().waitFor();
   assert.equal(await page.locator('.fit-window-label').first().textContent(), '-60.1–-20.8 meV');
   await lo.press('Enter'); await lo.press('Tab');
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), false);
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), raw);
   await lo.fill('-61.06'); await lo.press('Enter'); await lo.press('ArrowUp');
   assert.equal(await lo.inputValue(), '-60.8');
-  const pending = page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
-  await page.evaluate(()=>flushFitWindows('align'));
-  assert.deepEqual((await pending).postDataJSON().params.primary_windows, [[-60.82, raw[0][1]], raw[1]]);
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0] === -60.82);
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), [[-60.82, raw[0][1]], raw[1]]);
 });
 
 test('wide-spectrum windows and energy parameters round trip displayed eV to recipe meV', async t => {
@@ -1590,8 +2022,8 @@ test('wide-spectrum windows and energy parameters round trip displayed eV to rec
   await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.energy_scale_mev===250);
   const start = page.getByLabel('主拟合窗 (eV) 第1段起点'); assert.equal(await start.inputValue(),'-0.06');
   await start.fill('-.064'); await start.press('Enter'); await start.press('ArrowUp');
-  request = param(); await page.evaluate(()=>flushFitWindows('align'));
-  assert.deepEqual((await request).postDataJSON().params.primary_windows,[[-63,-20],[20,60]]);
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.primary_windows[0][0] === -63);
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows),[[-63,-20],[20,60]]);
 });
 
 async function assertScientificYTicksClear(plot) {
@@ -1697,7 +2129,7 @@ test('a captured fit-window drag stops editing below the fit frame, including on
   await page.mouse.move(outside.x,outside.y);
   assert.equal(Number(await handle.getAttribute('aria-valuenow')), lastInside, 'Moving over residual must not edit the fit');
   await page.mouse.up();
-  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), lastInside);
   assert.equal(requests.filter(([m,url]) => m === 'PATCH' && url.endsWith('/params')).length, 1);
 });
@@ -2077,7 +2509,7 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   assert.equal(await page.locator('.fit-window-band').count(),2);
 });
 
-test('dragging only requests local previews; the full fit starts once on pointer release without an idle delay', async t => {
+test('window dragging only edits the overlay; release stages once without fitting', async t => {
   const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
   const previews=[];page.on('request',req=>{if(req.url().endsWith('/spectrum'))previews.push(req.postDataJSON());});
   await page.locator('[data-curve="原始谱"]').waitFor();
@@ -2086,7 +2518,7 @@ test('dragging only requests local previews; the full fit starts once on pointer
   await page.mouse.move(from.x,from.y);await page.mouse.down();await page.mouse.move(to.x,to.y,{steps:8});
   await page.waitForTimeout(2200);
   assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
-  assert.ok(previews.some(body=>Array.isArray(body.primary_windows)));
+  assert.ok(!previews.some(body=>Array.isArray(body.primary_windows)));
   assert.equal(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0]),-60);
   const patch = page.waitForRequest(req => req.method() === 'PATCH', {timeout:1200});
   await page.mouse.up(); await patch;
@@ -2094,49 +2526,15 @@ test('dragging only requests local previews; the full fit starts once on pointer
   assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
 });
 
-test('continuous fit-window movement renders slow single-flight previews before release', async t => {
+test('a staged fit does not schedule work while moving the HAADF cursor', async t => {
   const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
-  const svg = page.locator('.local-spectrum-plot'); await svg.locator('.fit-window-band').first().waitFor();
-  let active=0, peak=0, responses=0;
-  await page.route('**/align/spectrum', async route => {
-    peak=Math.max(peak,++active);
-    await new Promise(resolve => setTimeout(resolve,100));
-    await route.fallback(); --active; ++responses;
-  });
-  const from=await svgPoint(svg,219,140), to=await svgPoint(svg,262,140);
-  await page.mouse.move(from.x,from.y); await page.mouse.down();
-  await page.mouse.move(to.x,to.y,{steps:60});
-  assert.ok(responses >= 2); assert.equal(peak,1);
-  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
-  await page.mouse.up();
-  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
-});
-
-test('HAADF drag pauses and resumes the same full fit, while changing EELS windows cancels it', async t => {
-  const {page} = await openFixture(t,undefined,linkedSpectrum);
-  let first, patches=0; const actions=[];
-  await page.route('**/align/params', route => ++patches===1 ? (first=route, undefined) : route.fallback());
-  await page.route('**/align/fit-jobs/*', async route => {
-    const {action,sequence} = route.request().postDataJSON(); actions.push([action,sequence,route.request().url()]);
-    await route.fulfill({json:{ok:true}});
-    if (action==='cancel') await first.fulfill({json:{cancelled:true}});
-  });
-  const arrival = page.waitForRequest(req=>req.method()==='PATCH');
-  await dragFitWindow(page); await arrival;
-  const im=page.locator('.haadf-point-view svg'), at=await svgPoint(im,7.5,5.5);
-  await page.mouse.move(at.x,at.y); await page.mouse.down();
-  await waitForPreviewPoint(page, 5, 7);
-  assert.equal(actions[0][0],'pause');
-  assert.ok(await page.evaluate(()=>FIT_WINDOW_UPDATES.get('align').running!==null));
-  const resume = page.waitForRequest(req=>req.url().includes('/fit-jobs/') && req.postDataJSON().action==='resume');
-  await page.mouse.up(); await resume;
-  assert.equal(patches,1);
-  await dragFitWindow(page,-30,-25);
-  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
-  assert.deepEqual(actions.map(a=>a[0]),['pause','resume','cancel']);
-  assert.equal(new Set(actions.map(a=>a[2])).size,1);
-  assert.equal(patches,2);
-  assert.ok(Math.abs(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0])+45)<.1);
+  await dragFitWindow(page);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  await page.locator('.spectrum-view').evaluate(view => view.refresh());
+  assert.ok(!requests.some(([,url]) => url.includes('/fit-jobs') || url.endsWith('/execute')));
+  await page.locator('.btn-execute').click();
+  await page.waitForFunction(() => !APP_STATE.nodes[1].pending);
+  assert.equal(requests.filter(([,url]) => url.endsWith('/execute')).length, 1);
 });
 
 async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
@@ -2149,84 +2547,22 @@ async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
 async function assertFitDraft(page, start) {
   assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) - start) < .1);
   assert.ok(Math.abs(Number(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue()) - start) < .1);
-  assert.match(await page.locator('.local-spectrum-plot .plot-title').textContent(), /预拟合/);
+  assert.doesNotMatch(await page.locator('.local-spectrum-plot .plot-title').textContent(), /预拟合/);
 }
 
-test('fit draft survives an older response while its commit is queued and a newer drag during the commit', {timeout:20000}, async t => {
-  const {page} = await openFixture(t, undefined, state => {
-    linkedSpectrum(state);
-    state.nodes[1].params_values.primary_windows = '';
-    state.nodes[1].params_values.window_mode = 'split';
-    state.nodes[1].window_editor.mode = 'split';
-  });
-  const original = await page.evaluate(() => structuredClone(APP_STATE));
-  const patches = [];
-  let thirdRouteArrived;
-  const thirdRoute = new Promise(resolve => { thirdRouteArrived = resolve; });
-  await page.route('**/api/nodes/align/params', route => {
-    patches.push(route);
-    if (patches.length === 3) thirdRouteArrived();
-  });
-  // Hold an earlier display update, so the fit commit waits in API_WRITE_QUEUE.
-  const displayRequest = page.waitForRequest(req => req.method() === 'PATCH');
-  await page.evaluate(() => { void patchNodeParam('align', {spectrum_scale:'asinh'}, true); });
-  await displayRequest;
+test('switching blocks during a slow parameter write keeps the new selection and staged windows', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  let release;
+  const gate = new Promise(resolve => {release = resolve;});
+  await page.route('**/align/params', async route => {await gate; await route.fallback();});
   await dragFitWindow(page);
-  await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
-  assert.equal(patches.length, 1);
-  const fitRequest = page.waitForRequest(req => req.method() === 'PATCH' && req.postDataJSON().params.window_mode === 'manual');
-  await patches[0].fulfill({json:{state:original}});
-  await fitRequest;
-  await assertFitDraft(page, -50);
-
-  // Newer input must not disappear when the older fit acknowledgement arrives.
-  await dragFitWindow(page, -30, -25);
-  const first = structuredClone(original), firstPatch = patches[1].request().postDataJSON().params;
-  Object.assign(first.nodes[1].params_values, firstPatch);
-  first.nodes[1].window_editor.primary = firstPatch.primary_windows;
-  await patches[1].fulfill({json:{state:first}});
-  await assertFitDraft(page, -45);
-  await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
-  // running marks queued work before Playwright has necessarily routed HTTP.
-  await thirdRoute;
-  assert.equal(patches.length, 3);
-  const latest = patches[2].request().postDataJSON().params;
-  assert.ok(Math.abs(latest.primary_windows[0][0] + 45) < .1);
-  Object.assign(first.nodes[1].params_values, latest);
-  first.nodes[1].window_editor.primary = latest.primary_windows;
-  await patches[2].fulfill({json:{state:first}});
-  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
-  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'manual');
-  assert.ok(Math.abs(Number(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue()) + 45) < .1);
-  await page.waitForFunction(() => !document.querySelector('.plot-title').textContent.includes('预拟合'));
-  assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) + 45) < .1);
-});
-
-test('fit draft survives a full node redraw during the immediate commit', async t => {
-  const {page} = await openFixture(t, undefined, linkedSpectrum);
-  let unblock;
-  const gate = new Promise(resolve => { unblock = resolve; });
-  await page.route('**/align/params', async route => { await gate; await route.fallback(); });
-  await dragFitWindow(page);
-  await page.evaluate(() => applyState(structuredClone(APP_STATE)));
-  await page.locator('[data-curve="原始谱"]').waitFor();
-  await assertFitDraft(page, -50);
-  unblock();
-  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
-  assert.ok(Math.abs(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]) + 50) < .1);
-});
-
-test('failed fit commit retains the plotted and numeric draft for retry instead of restoring defaults', async t => {
-  const {page} = await openFixture(t, undefined, linkedSpectrum);
-  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic fit failure'}}), {times:1});
-  await dragFitWindow(page);
-  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed);
-  await assertFitDraft(page, -50);
-  assert.match(await page.locator('#toast').textContent(), /synthetic fit failure/);
-  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), -60);
   await page.locator('.workflow-node[data-node-id="integrate"]').click();
-  await page.waitForFunction(() => ACTIVE_NODE_ID === 'integrate');
-  assert.ok(Math.abs(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]) + 50) < .1);
+  release();
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'),'integrate');
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  await assertFitDraft(page,-50);
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute') || url.includes('/fit-jobs')));
 });
 
 test('fit handle keyboard changes commit after idle instead of staying in pointer-drag mode', async t => {
@@ -2239,11 +2575,11 @@ test('fit handle keyboard changes commit after idle instead of staying in pointe
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), -59);
 });
 
-test('switching nodes flushes the latest pending fit window without waiting for the idle timer or committing twice', async t => {
+test('switching nodes preserves staged fit windows without computing or writing twice', async t => {
   const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
   await page.locator('[data-curve="原始谱"]').waitFor();
   const input=page.getByLabel('主拟合窗 (meV) 第1段起点');await input.fill('-65');await input.press('Enter');
-  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   await page.locator('.workflow-node[data-node-id="integrate"]').click();
   await page.waitForFunction(()=>document.querySelector('.workflow-node[aria-current="step"]').dataset.nodeId==='integrate');
   assert.equal(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0]),-65);
@@ -2262,7 +2598,7 @@ test('clicking a fit window without dragging creates no draft and keeps the sele
   await page.mouse.move(band.x, band.y); await page.mouse.down(); await page.mouse.up();
   // One screen pixel of jitter while pressing is still a click.
   await page.mouse.down(); await page.mouse.move(band.x + 1, band.y); await page.mouse.up();
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
+
   await page.waitForTimeout(2300);
   assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'split');
@@ -2283,71 +2619,24 @@ test('choosing default windows discards a queued manual draft instead of being o
   const patches = []; page.on('request', req => { if (req.method() === 'PATCH') patches.push(req.postDataJSON().params); });
   const group = page.getByRole('group', { name: '主拟合窗 (meV)' });
   await group.locator('input').nth(0).fill('-20'); await group.locator('input').nth(0).press('Enter');
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), true);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   await page.getByLabel('选窗方式', { exact: true }).selectOption('default');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
   await page.waitForTimeout(2300);
-  assert.deepEqual(patches.map(p => p.window_mode), ['default']);
+  assert.deepEqual(patches.map(p => p.window_mode), ['manual','default']);
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.window_mode), 'default');
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
+
 });
 
-test('Play is not blocked by a draft of a replaced block or by an earlier failed write', async t => {
-  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
-  await page.route('**/api/nodes/align/params', route => route.fulfill({status: 404, json: {detail: 'synthetic: block no longer exists'}}));
+test('loading another graph does not execute its nodes or replay old parameter writes', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
   await dragFitWindow(page);
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.has('align')), true);
-  // A loaded recipe or composed workflow replaces every block.
-  await page.evaluate(() => { const next = structuredClone(APP_STATE); next.nodes = next.nodes.filter(n => n.node_id === 'root'); applyState(next); });
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
-  await page.route('**/api/nodes/root/params', route => route.fulfill({status: 400, json: {detail: 'synthetic write failure'}}), {times: 1});
-  assert.equal(await page.evaluate(() => patchNodeParam('root', {cmap: 'magma'}, true)), false);
-  const download = page.waitForEvent('download');
-  await page.locator('#btn-play').click();
-  await download;
-  assert.equal(requests.filter(([, url]) => url === '/api/play').length, 1);
-  await page.waitForTimeout(2300);
-  assert.equal(requests.filter(([m, url]) => m === 'PATCH' && url.includes('/align/')).length, 0);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  const count = requests.length;
+  await page.evaluate(() => { const next = structuredClone(APP_STATE); next.nodes = next.nodes.slice(0,1); applyState(next); });
+  await page.waitForTimeout(150);
+  assert.equal(requests.length, count);
 });
-
-for (const action of ['switching window mode', 'replacing the workflow']) {
-  test(`cancelling an in-flight fit while ${action} never revives its failed draft`, {timeout:15000}, async t => {
-    const {page, requests} = await openFixture(t, undefined, state => {
-      linkedSpectrum(state);
-      state.nodes[1].params_schema.unshift({name:'window_mode',label:'选窗方式',kind:'select',tier:'heavy',
-        options:['manual','default','auto'].map(value => ({value,label:value}))});
-    });
-    let held;
-    const arrived = new Promise(resolve => { held = resolve; });
-    await page.route('**/api/nodes/align/params', route => {
-      if (route.request().postDataJSON().params.window_mode === 'manual') held(route);
-      else return route.fallback();
-    });
-    await dragFitWindow(page);
-    await page.evaluate(() => {
-      window.cancelledFitResult = 'pending';
-      void flushFitWindows('align').then(() => { window.cancelledFitResult = 'ok'; },
-        error => { window.cancelledFitResult = error.message; });
-    });
-    const route = await arrived;
-    if (action === 'switching window mode') {
-      await page.getByLabel('选窗方式', {exact:true}).selectOption('default');
-    } else {
-      await page.evaluate(() => {
-        const next = structuredClone(APP_STATE); next.nodes = next.nodes.filter(n => n.node_id === 'root'); applyState(next);
-      });
-    }
-    assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size), 0);
-    await route.fulfill({status:400,json:{detail:'synthetic cancelled fit failure'}});
-    await page.waitForFunction(() => window.cancelledFitResult !== 'pending');
-    if (action === 'switching window mode')
-      await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
-    assert.deepEqual(await page.evaluate(() => [FIT_WINDOW_UPDATES.size, PENDING_LIGHT_UPDATES.size]), [0,0]);
-    assert.equal(await page.evaluate(() => window.cancelledFitResult), 'ok');
-    const download = page.waitForEvent('download'); await page.locator('#btn-play').click(); await download;
-    assert.equal(requests.filter(([,url]) => url === '/api/play').length, 1);
-  });
-}
 
 test('single-figure export recovers after an earlier reported write failure', async t => {
   const {page} = await openFixture(t);
@@ -2362,19 +2651,22 @@ test('single-figure export recovers after an earlier reported write failure', as
   assert.equal(exports, 1);
 });
 
-test('a failed current fit blocks Play until its draft is successfully retried', async t => {
-  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
-  // Release now commits immediately. Keep failing through the first explicit Play retry.
-  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic current fit failure'}}), {times:2});
-  await dragFitWindow(page);
-  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed);
-  await page.locator('#btn-play').click();
-  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed && !document.getElementById('btn-play').disabled);
-  assert.equal(requests.filter(([,url]) => url === '/api/play').length, 0);
-  await assertFitDraft(page, -50);
-  const download = page.waitForEvent('download'); await page.locator('#btn-play').click(); await download;
-  assert.equal(requests.filter(([,url]) => url === '/api/play').length, 1);
-  assert.equal(await page.evaluate(() => FIT_WINDOW_UPDATES.size + PENDING_LIGHT_UPDATES.size), 0);
+test('an incompatible drawer entry can be added and edited but not executed', async t => {
+  const {page,requests} = await openFixture(t);
+  await page.route('**/api/catalog/align', route => route.fulfill({json:{blocks:[
+    {block_id:'frame_stack', title:'叠谱', category:'geometry', compatible:false, compatibility_reason:'需要 t 轴'}]}}));
+  await page.route('**/api/nodes', async route => {
+    const state = await page.evaluate(() => structuredClone(APP_STATE));
+    state.nodes.push({...state.nodes[2], node_id:'bad', block_id:'frame_stack', parent_id:'align',
+      execution_blocker:'需要 t 轴', status:'blocked', status_reason:'需要 t 轴', pending:true, figures:[]});
+    await route.fulfill({json:{state, added_node_id:'bad'}});
+  });
+  await page.locator('.btn-snap-plus').click();
+  await page.locator('.drawer-item.incompatible .drawer-add').click();
+  await page.waitForFunction(() => ACTIVE_NODE_ID === 'bad');
+  assert.equal(await page.locator('.btn-execute').isDisabled(), true);
+  assert.match(await page.locator('.status-strip').textContent(), /需要 t 轴/);
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute')));
 });
 
 test('tree clear is confirmed, preserves upload controls, and does not reset a demo tree', async t => {
@@ -2386,6 +2678,7 @@ test('tree clear is confirmed, preserves upload controls, and does not reset a d
   await page.waitForFunction(()=>APP_STATE.nodes.length===0);
   assert.equal(await page.locator('#dataset-controls').isVisible(),true);
   assert.equal(await page.locator('#btn-clear-tree').isDisabled(),true);
+  assert.equal(await page.locator('#btn-replace-selected').isDisabled(),true);
   assert.equal(await page.locator('#btn-delete-selected').isDisabled(),true);
   assert.equal(requests.filter(([m,url])=>m==='POST'&&url==='/api/workflow/clear').length,1);
   assert.equal(requests.some(([,url])=>url.includes('reset')),false);
@@ -2604,10 +2897,8 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   assert.equal(await page.evaluate(el=>el===document.querySelector('.local-spectrum-plot'),original),true);
   const enlarged = await svg.evaluate(el=>el.getScreenCTM().a);
   assert.ok(enlarged > smallScale * 1.35, `Enlargement must still make the plotted content meaningfully larger: ${smallScale} → ${enlarged}`);
-  let unblock;
-  const gate = new Promise(resolve => { unblock = resolve; });
-  await page.route('**/align/params', async route => { await gate; await route.fallback(); });
   await dragFitWindow(page);
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   await assertFitDraft(page,-50);
   await page.evaluate(()=>applyState(structuredClone(APP_STATE)));
   await page.locator('[data-curve="原始谱"]').waitFor();
@@ -2616,8 +2907,7 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),null);
   assert.equal(await svg.evaluate(el=>el===document.activeElement),true);
-  unblock();
-  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
+
 });
 
 test('HAADF double-click enlargement keeps local position controls live without scientific writes', async t => {

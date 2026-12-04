@@ -99,7 +99,8 @@
       }
     });
     const positionKey = JSON.stringify([node.node_id, node.dataset?.group_key, node.shape]);
-    let data, indices = positions.get(positionKey) || {}, windows = clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
+    let data, indices = positions.get(positionKey) || {}, windows = node.pending && node.params_values?.window_mode === 'manual'
+      ? FitWindowUI.parse(node.params_values.primary_windows) : clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
     let drag = null, pointDrag = false, pointPending = false, sequence = 0, timer = null, controller, axisSignature = '';
     function point(event, target) {
       const p = target.createSVGPoint(); p.x = event.clientX; p.y = event.clientY;
@@ -199,7 +200,7 @@
       }
       syncIndices();
     }
-    let measured, fromFitStart = !!node.params_values?.display_from_fit_start;
+    let measured, fromFitStart = !!(node.published_from_fit_start ?? node.params_values?.display_from_fit_start);
     function prepareAxes() {
       if (data.eq_map) { rawCrop.hidden = true; return; }
       measured = extent(data.x);

@@ -24,7 +24,7 @@ def safe_name(value):
     return "".join(c if c.isalnum() or c in "_-" else "_" for c in str(value)).strip("_") or "figure"
 
 
-def figure_context(engine, node_id, result, *, dataset=None):
+def figure_context(engine, node_id, result, *, dataset=None, root_datasets=None):
     """Small provenance only: packet.meta may contain entire cubes and is excluded."""
     node, packet = engine.nodes[node_id], result.packet
     item = dataset if dataset is not None else engine.active_dataset
@@ -34,7 +34,7 @@ def figure_context(engine, node_id, result, *, dataset=None):
         "status": result.status, "status_reason": result.status_reason,
         "warnings": packet.warnings, "provenance": packet.provenance,
         "packet_axes": packet.axes, "packet_shape": list(packet.data.shape),
-        "root_datasets": {nid: engine._dataset_for(n, item).to_summary()
+        "root_datasets": root_datasets if root_datasets is not None else {nid: engine._dataset_for(n, item).to_summary()
                           for nid, n in engine.nodes.items() if BLOCK_REGISTRY[n.block_id].is_root},
         "workflow": engine.export_recipe_dict(),
     }
@@ -128,6 +128,8 @@ def write_figure_data(archive, stem, figure, formats, context):
 
 def _get_figure(engine, node_id, slot, fmt, indices=None):
     node = engine.nodes[node_id]
+    if engine.manual_execution and node_id in engine.dirty_nodes:
+        raise ValueError('当前图件尚未按最新设置执行，请先点击 ▶')
     result = engine.cached_results[node_id]
     if slot in linked_output.slots(node.block_id, result.packet):
         return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices,

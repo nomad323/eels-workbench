@@ -18,13 +18,12 @@ let ACTIVE_DRAWER_BLOCKS = [];
 let ACTIVE_DRAWER_CAT = "image";
 let ACTIVE_SMITH_PARENT = null;
 let ACTIVE_NODE_ID = null;
-const lightDebounceTimers = {};
 let ACTIVE_DRAWER_EDGE = null;
+let ACTIVE_DRAWER_REPLACEMENT = null;
+let DRAWER_REQUEST_ID = 0;
 let LIGHTBOX_SOURCE = null;
 let PENDING_DELETE = null;
 let API_WRITE_QUEUE = Promise.resolve();
-const PENDING_LIGHT_UPDATES = new Map();
-const FIT_WINDOW_UPDATES = new Map();
 let TREE_SIGNATURE = "";
 let TREE_LAYOUT_FRAME = 0;
 
@@ -90,23 +89,12 @@ const ProjectStatus = (() => {
 })();
 
 async function apiFetch(url, options = {}) {
-  const { statusText, onUploadProgress, fitAttempt, ...fetchOptions } = options;
+  const { statusText, onUploadProgress, allowZip, ...fetchOptions } = options;
   const request = async () => {
     const text = statusText || (url.includes("/params") ? "正在更新参数…" : "正在处理…");
     const task = ProjectStatus.begin(text);
     try {
-      if (fitAttempt) {
-        fitAttempt.status = task;
-        if (!fitAttempt.obsolete) {
-          const res = await fetch(fitAttempt.url, {method:'POST'});
-          if (!res.ok) throw new Error(`拟合任务未启动 (${res.status})`);
-          fitAttempt.token = (await res.json()).token;
-          if (!fitAttempt.token) throw new Error('拟合任务未返回标识，请重试');
-        }
-        if (fitAttempt.obsolete) { task.end('已切换到新的拟合窗口'); return {cancelled:true}; }
-        if (fitAttempt.paused) signalFit(fitAttempt, 'pause');
-        fetchOptions.body = JSON.stringify({...JSON.parse(fetchOptions.body), fit_job:fitAttempt.token});
-      }
+
       let result;
       if (onUploadProgress && options.body instanceof FormData) {
         result = await new Promise((resolve, reject) => {
@@ -132,7 +120,7 @@ async function apiFetch(url, options = {}) {
           try { detail = (await res.json()).detail || detail; } catch (_) {}
           throw new Error(detail);
         }
-        result = await res.json();
+        result = allowZip && res.headers.get('content-type')?.includes('application/zip') ? await res.blob() : await res.json();
       }
       task.end(); return result;
     } catch (error) { task.end("处理失败：" + error.message, true); throw error; }
@@ -145,29 +133,18 @@ async function apiFetch(url, options = {}) {
   return request();
 }
 
-async function bootstrap() {
+async function bootstrap(setRecipes) {
   try {
     const data = await apiFetch("/api/bootstrap");
     CATEGORIES = data.categories || {};
     const badge = document.getElementById("pi-status-badge");
     badge.textContent = data.pi_env?.pi_cli_found ? "Pi CLI 已连接" : "受限沙盒模具模式";
-    populateRecipes(data.recipes);
     ImportUI.restoreQueue(data.import_queue);
     applyState(data.state);
+    setRecipes(data.recipes);
   } catch (err) {
     showToast("初始化失败: " + err.message, 4000);
   }
-}
-
-function populateRecipes(recipes) {
-  const sel = document.getElementById("recipe-select");
-  sel.innerHTML = '<option value="">— 选择已存自动线加载 —</option>';
-  (recipes || []).forEach((r) => {
-    const opt = document.createElement("option");
-    opt.value = r.filename;
-    opt.textContent = `${r.name} (${r.node_count}步)`;
-    sel.appendChild(opt);
-  });
 }
 
 function applyState(state, preferredNode = null) {
@@ -183,11 +160,8 @@ function applyState(state, preferredNode = null) {
   if (!ACTIVE_NODE_ID) {
     ACTIVE_NODE_ID = nodes[0]?.node_id || null;
   }
-  // Drafts of blocks that no longer exist can never be committed; left queued they block Play.
-  const kept = new Set(nodes.map(n => n.node_id));
-  cancelNodeUpdates((APP_STATE?.nodes || []).filter(n => !kept.has(n.node_id)));
+
   APP_STATE = state;
-  document.getElementById('recipe-select').value = state.recipe_filename || '';
   renderExportSettings();
   renderScratchTree(nodes);
   renderActiveNode();
@@ -195,12 +169,9 @@ function applyState(state, preferredNode = null) {
 }
 
 function selectActiveNode(nodeId) {
-  if (nodeId !== ACTIVE_NODE_ID && FIT_WINDOW_UPDATES.has(ACTIVE_NODE_ID)) {
-    return flushFitWindows(ACTIVE_NODE_ID).then(() => selectActiveNode(nodeId))
-      .catch(error => showToast("拟合参数未提交，暂未切换积木：" + error.message, 4000));
-  }
+
   ACTIVE_NODE_ID = nodeId;
-  document.querySelectorAll(".workflow-node").forEach((button) => {
+  document.querySelectorAll("#tree-canvas-root .workflow-node").forEach((button) => {
     const active = button.dataset.nodeId === nodeId;
     button.classList.toggle("active", active);
     button.closest(".workflow-node-card").classList.toggle("is-active", active);
@@ -240,8 +211,7 @@ function renderActiveNode() {
   root.appendChild(preview);
   inspector.appendChild(controls);
   if (sameNode && zoomedPlot) preview.querySelector(".spectrum-view")?.openZoom(zoomedPlot);
-  const draft = FIT_WINDOW_UPDATES.get(node.node_id)?.windows;
-  if (draft) showFitWindowDraft(node.node_id, draft);
+
   if (node.is_root) ImportUI.sync(node.node_id, node.dataset, node.params_values);
   inspector.querySelectorAll("details").forEach(el => {
     el.open = openSections.includes(el.className);
@@ -250,6 +220,33 @@ function renderActiveNode() {
 }
 
 /* --- Compact Branching Workflow Navigator --- */
+function bindTreePan(root) {
+  let drag = null;
+  root.addEventListener("pointerdown", event => {
+    if (event.pointerType !== "mouse" || event.button !== 0 || drag ||
+        event.target.closest(".workflow-node-card, .edge-hit")) return;
+    // Leave native scrollbars and clicks on the blocks and links alone.
+    const bounds = root.getBoundingClientRect();
+    if (event.clientX >= bounds.left + root.clientWidth || event.clientY >= bounds.top + root.clientHeight ||
+        (root.scrollWidth <= root.clientWidth && root.scrollHeight <= root.clientHeight)) return;
+
+    event.preventDefault();
+    root.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: root.scrollLeft, top: root.scrollTop };
+    root.classList.add("is-panning");
+  });
+  root.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    root.scrollTo(drag.left - (event.clientX - drag.x), drag.top - (event.clientY - drag.y));
+  });
+  // Pointer capture is released on pointerup or pointercancel, even outside the tree.
+  root.addEventListener("lostpointercapture", event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    root.classList.remove("is-panning");
+  });
+}
+
 function comparisonInputs(node) {
   if (node.block_id === "export_sink") {
     if (node.input_ids) return node.input_ids;
@@ -264,9 +261,11 @@ function renderScratchTree(nodes) {
   const root = document.getElementById("tree-canvas-root");
   // Parameters/figures do not change the tree. Keep DOM, focus, scroll and animations.
   const signature = JSON.stringify(nodes.map(n => [n.node_id, n.parent_id, n.block_id, n.title, n.color,
-    n.status, n.status_reason, n.is_temporary, n.unavailable, n.dataset?.group_key, comparisonInputs(n)]));
+    n.dataset?.group_key, comparisonInputs(n)]));
   if (signature === TREE_SIGNATURE && root.firstChild) {
+    const byId = new Map(nodes.map(n => [n.node_id, n]));
     root.querySelectorAll(".workflow-node").forEach(button => {
+      syncTreeStatus(button, byId.get(button.dataset.nodeId));
       const active = button.dataset.nodeId === ACTIVE_NODE_ID;
       button.classList.toggle("active", active);
       button.closest(".workflow-node-card").classList.toggle("is-active", active);
@@ -277,31 +276,47 @@ function renderScratchTree(nodes) {
   }
   TREE_SIGNATURE = signature;
   const scroll = [root.scrollLeft, root.scrollTop];
-  root.replaceChildren();
   document.getElementById("workflow-node-count").textContent = `${nodes.length} 步`;
+  root.replaceChildren(buildWorkflowCanvas(nodes));
+  root.scrollLeft = scroll[0]; root.scrollTop = scroll[1];
+  scheduleTreeLayout();
+}
+
+function buildWorkflowCanvas(nodes, readOnly = false) {
   const canvas = element("div", "tree-content"), main = element("div", "tree-main");
   const byId = new Map(nodes.map(n => [n.node_id, n]));
   const children = Object.fromEntries(nodes.map(n => [n.node_id, []]));
+  const context = {children, byId, readOnly};
+  const build = node => buildBranchDOM(node, context);
   nodes.forEach(n => {
     if (byId.has(n.parent_id) && !["cross_branch_compare", "export_sink"].includes(n.block_id)) children[n.parent_id].push(n);
   });
   nodes.filter(n => !byId.has(n.parent_id) && !["cross_branch_compare", "export_sink"].includes(n.block_id))
-    .forEach(n => main.appendChild(buildBranchDOM(n, children)));
+    .forEach(n => main.appendChild(build(n)));
   canvas.appendChild(main);
   nodes.filter(n => n.block_id === "cross_branch_compare").forEach(n => {
-    const group = buildBranchDOM(n, children);
+    const group = build(n);
     group.classList.add("floating-comparison");
     group.dataset.comparisonId = n.node_id;
     canvas.appendChild(group);
   });
   nodes.filter(n => n.block_id === "export_sink").forEach(n => {
-    const group = buildBranchDOM(n, children);
+    const group = build(n);
     group.classList.add("workflow-endpoint"); group.dataset.endpointId = n.node_id;
     canvas.appendChild(group);
   });
-  root.appendChild(canvas);
-  root.scrollLeft = scroll[0]; root.scrollTop = scroll[1];
-  scheduleTreeLayout();
+  return canvas;
+}
+
+function renderReadOnlyWorkflow(viewport, nodes) {
+  const canvas = buildWorkflowCanvas(nodes, true);
+  viewport.replaceChildren(canvas);
+  const layout = () => layoutWorkflow(canvas, nodes, true);
+  layout();
+  viewport.scrollTo(0, 0);
+  const observer = new ResizeObserver(layout);
+  observer.observe(viewport);
+  return () => observer.disconnect();
 }
 
 function scheduleTreeLayout() {
@@ -311,9 +326,10 @@ function scheduleTreeLayout() {
   });
 }
 
-function layoutWorkflow() {
-  const canvas = document.querySelector(".tree-content");
+function layoutWorkflow(canvas = document.querySelector("#tree-canvas-root .tree-content"),
+  workflowNodes = APP_STATE?.nodes || [], readOnly = false) {
   if (!canvas) return;
+  const inputsFor = node => readOnly ? node.input_ids : comparisonInputs(node);
   const base = canvas.getBoundingClientRect();
   const localBox = el => {
     const r = el.getBoundingClientRect();
@@ -325,7 +341,7 @@ function layoutWorkflow() {
     const box = localBox(button.closest(".workflow-node-card"));
     rects.set(button.dataset.nodeId, box); occupied.push(box);
   });
-  const nodes = new Map((APP_STATE?.nodes || []).map(n => [n.node_id, n]));
+  const nodes = new Map(workflowNodes.map(n => [n.node_id, n]));
   const groups = Array.from(canvas.querySelectorAll(".floating-comparison")).map(group => {
     const box = localBox(group);
     const cards = Array.from(group.querySelectorAll(".workflow-node")).map(button => {
@@ -339,10 +355,10 @@ function layoutWorkflow() {
   const pending = [...groups];
   while (pending.length) {
     // Comparisons may consume another floating component. Position producers first.
-    let index = pending.findIndex(g => comparisonInputs(g.node).every(id => rects.has(id) || !nodes.has(id)));
+    let index = pending.findIndex(g => inputsFor(g.node).every(id => rects.has(id) || !nodes.has(id)));
     if (index < 0) index = 0; // tolerate a temporarily incomplete UI fixture
     const { group, box, cards, node } = pending.splice(index, 1)[0];
-    const inputs = comparisonInputs(node).map(id => rects.get(id)).filter(Boolean);
+    const inputs = inputsFor(node).map(id => rects.get(id)).filter(Boolean);
     const head = cards.find(c => c.id === node.node_id);
     const center = inputs.length ? {
       x: inputs.reduce((sum, r) => sum + r.x + r.width / 2, 0) / inputs.length,
@@ -371,10 +387,10 @@ function layoutWorkflow() {
     });
   }
   canvas.style.width = `${width + 20}px`; canvas.style.height = `${height + 20}px`;
-  drawInputLinks(canvas, rects, nodes, width + 20, height + 20);
+  drawInputLinks(canvas, rects, nodes, width + 20, height + 20, inputsFor, readOnly);
 }
 
-function drawInputLinks(canvas, rects, nodes, width, height) {
+function drawInputLinks(canvas, rects, nodes, width, height, inputsFor, readOnly) {
   canvas.querySelector(".input-links")?.remove();
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.classList.add("input-links");
@@ -382,7 +398,7 @@ function drawInputLinks(canvas, rects, nodes, width, height) {
   nodes.forEach(node => {
     const dest = rects.get(node.node_id);
     if (!dest) return;
-    const edges = comparisonInputs(node).map(id => ({ id, kind: id === node.parent_id ? "parent" : "reference" }));
+    const edges = inputsFor(node).map(id => ({ id, kind: id === node.parent_id ? "parent" : "reference" }));
     edges.forEach(edge => {
       const from = rects.get(edge.id);
       if (!from) return;
@@ -396,20 +412,25 @@ function drawInputLinks(canvas, rects, nodes, width, height) {
       if (floating) group.classList.add("comparison-link");
       const line = document.createElementNS(svg.namespaceURI, "path");
       line.setAttribute("d", d); line.classList.add("edge-line");
-      if (collector) {
-        const title = document.createElementNS(svg.namespaceURI, "title");
-        title.textContent = "终点图件收集线：不合并科学数据；处理步骤请在源块后追加";
-        group.append(title, line); svg.appendChild(group); return;
+      if (floating) [a, b].forEach(port => {
+        const dot = document.createElementNS(svg.namespaceURI, "circle");
+        dot.setAttribute("cx", port.x); dot.setAttribute("cy", port.y); dot.setAttribute("r", "2.5");
+        dot.classList.add("connection-port"); group.appendChild(dot);
+      });
+      const source = nodes.get(edge.id);
+      const connection = `${source ? blockLabel(source) : edge.id} → ${blockLabel(node)}`;
+      const title = document.createElementNS(svg.namespaceURI, "title");
+      if (collector || readOnly) {
+        title.textContent = readOnly ? connection : "终点图件收集线：不合并科学数据；处理步骤请在源块后追加";
+        group.prepend(title, line); svg.appendChild(group); return;
       }
       const hit = document.createElementNS(svg.namespaceURI, "path");
       hit.setAttribute("d", d); hit.classList.add("edge-hit");
       hit.dataset.from = edge.id; hit.dataset.to = node.node_id; hit.dataset.kind = edge.kind;
       hit.dataset.fromPort = a.side; hit.dataset.toPort = b.side;
-      const source = nodes.get(edge.id);
-      const label = `在 ${source ? blockLabel(source) : edge.id} → ${blockLabel(node)} 连线中插入步骤`;
+      const label = `在 ${connection} 连线中插入步骤`;
       hit.setAttribute("role", "button"); hit.setAttribute("tabindex", "0");
       hit.setAttribute("aria-label", label);
-      const title = document.createElementNS(svg.namespaceURI, "title");
       title.textContent = node.block_id === "partition_area" ? "分区输出端口：请在 area 下游插入步骤" : label;
       const insert = () => {
         if (node.block_id === "partition_area") showToast("这是分区的区域输出端口，请在 area 后追加或在其下游连线插入。");
@@ -419,30 +440,36 @@ function drawInputLinks(canvas, rects, nodes, width, height) {
       hit.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); insert(); }
       });
-      group.append(title, line);
-      if (floating) [a, b].forEach(port => {
-        const dot = document.createElementNS(svg.namespaceURI, "circle");
-        dot.setAttribute("cx", port.x); dot.setAttribute("cy", port.y); dot.setAttribute("r", "2.5");
-        dot.classList.add("connection-port"); group.appendChild(dot);
-      });
+      group.prepend(title, line);
       group.appendChild(hit); svg.appendChild(group);
     });
   });
   canvas.prepend(svg);
 }
 
-function buildBranchDOM(node, childrenMap) {
-  const wrap = document.createElement("div");
-  wrap.className = "tree-branch";
-  const nodeCard = document.createElement("div");
-  nodeCard.className = "workflow-node-card" + (node.node_id === ACTIVE_NODE_ID ? " is-active" : "");
-  nodeCard.style.setProperty("--node-color", node.color || "#1D4ED8");
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "workflow-node" + (node.node_id === ACTIVE_NODE_ID ? " active" : "");
-  button.dataset.nodeId = node.node_id;
+function syncTreeStatus(button, node) {
+  // Staging a field on blur must not replace the tree button being clicked.
   button.title = `${node.title} · ${node.node_id}${node.status_reason ? " · " + node.status_reason : ""}`;
-  if (node.node_id === ACTIVE_NODE_ID) button.setAttribute("aria-current", "step");
+  const label = ({pending:"待执行", blocked:"暂不可执行", needs_review:"⚠ 需复核"})[node.status] || (node.is_temporary ? "临时块" : "");
+  let badge = button.querySelector(".node-status");
+  if (button.isConnected && label !== (badge?.textContent || "")) scheduleTreeLayout();
+  if (label) {
+    if (!badge) { badge = element("span", "workflow-node-detail node-status"); button.appendChild(badge); }
+    badge.textContent = label;
+  } else badge?.remove();
+  button.parentElement.classList.toggle("is-unavailable", !!node.unavailable);
+}
+
+function buildBranchDOM(node, context) {
+  const {children: childrenMap, byId, readOnly} = context;
+  const active = !readOnly && node.node_id === ACTIVE_NODE_ID;
+  const inputs = () => readOnly ? node.input_ids : comparisonInputs(node);
+  const wrap = element("div", "tree-branch");
+  const nodeCard = element("div", "workflow-node-card" + (active ? " is-active" : ""));
+  nodeCard.style.setProperty("--node-color", node.color || "#1D4ED8");
+  const button = element(readOnly ? "div" : "button", "workflow-node" + (active ? " active" : ""));
+  button.dataset.nodeId = node.node_id;
+  if (active) button.setAttribute("aria-current", "step");
 
   const title = document.createElement("strong");
   title.textContent = blockLabel(node);
@@ -453,46 +480,43 @@ function buildBranchDOM(node, childrenMap) {
     button.appendChild(source);
   }
   if (node.block_id === "export_sink") {
-    button.appendChild(element("span", "workflow-node-detail endpoint-detail", `接收 ${comparisonInputs(node).length} 个块`));
+    button.appendChild(element("span", "workflow-node-detail endpoint-detail", `接收 ${inputs().length} 个块`));
   }
-  if (node.status === "needs_review" || node.is_temporary) {
-    const status = document.createElement("span");
-    status.className = "workflow-node-detail";
-    status.textContent = node.status === "needs_review" ? "⚠ 需复核" : "临时块";
-    button.appendChild(status);
-  }
-  button.addEventListener("click", () => selectActiveNode(node.node_id));
-  button.addEventListener("dblclick", () => showBlockInfo(node.node_id));
-  button.addEventListener("keydown", event => {
-    if (event.key === "F1") { event.preventDefault(); showBlockInfo(node.node_id); }
-  });
-  const plus = document.createElement("button");
-  plus.type = "button";
-  plus.className = "node-add";
-  plus.textContent = "+";
-  plus.setAttribute("aria-label", `在 ${blockLabel(node)} 后追加或分叉`);
-  plus.addEventListener("click", () => openBlockDrawer(node.node_id));
   nodeCard.appendChild(button);
-  if (node.block_id !== "export_sink") nodeCard.appendChild(plus);
-  if (node.block_id === "cross_branch_compare") {
-    const inputs = element("div", "node-inputs");
-    comparisonInputs(node).forEach(id => {
-      const source = APP_STATE.nodes.find(n => n.node_id === id);
-      const pin = element("button", "input-port", source ? blockLabel(source) : id);
-      pin.title = `输入: ${id}`;
-      pin.onclick = () => selectActiveNode(id);
-      inputs.appendChild(pin);
+  if (!readOnly) {
+    button.type = "button";
+    button.addEventListener("click", () => selectActiveNode(node.node_id));
+    button.addEventListener("dblclick", () => showBlockInfo(node.node_id));
+    button.addEventListener("keydown", event => {
+      if (event.key === "F1") { event.preventDefault(); showBlockInfo(node.node_id); }
     });
-    nodeCard.appendChild(inputs);
+    if (node.block_id !== "export_sink") {
+      const plus = element("button", "node-add", "+");
+      plus.type = "button";
+      plus.setAttribute("aria-label", `在 ${blockLabel(node)} 后追加或分叉`);
+      plus.addEventListener("click", () => openBlockDrawer(node.node_id));
+      nodeCard.appendChild(plus);
+    }
+    syncTreeStatus(button, node);
   }
-  nodeCard.classList.toggle("is-unavailable", !!node.unavailable);
+  if (node.block_id === "cross_branch_compare") {
+    const pins = element("div", "node-inputs");
+    inputs().forEach(id => {
+      const source = byId.get(id);
+      const pin = element(readOnly ? "span" : "button", "input-port", source ? blockLabel(source) : id);
+      pin.title = `输入: ${id}`;
+      if (!readOnly) pin.onclick = () => selectActiveNode(id);
+      pins.appendChild(pin);
+    });
+    nodeCard.appendChild(pins);
+  }
   wrap.appendChild(nodeCard);
 
   const kids = childrenMap[node.node_id] || [];
   if (kids.length) {
     const children = document.createElement("div");
     children.className = "tree-children-list";
-    kids.forEach((child) => children.appendChild(buildBranchDOM(child, childrenMap)));
+    kids.forEach((child) => children.appendChild(buildBranchDOM(child, context)));
     wrap.appendChild(children);
   }
   return wrap;
@@ -535,7 +559,7 @@ function figureToolbar(node, fig) {
       button.type = "button";
       button.disabled = check.disabled;
       button.setAttribute("aria-label", `${fig.title} 即时导出${caption}`);
-      button.title = "立即下载此节点图件；不改变流程勾选。格式在图区右上角统一设置";
+      button.title = "立即下载此节点图件；不改变流程勾选。格式在积木树工具栏统一设置";
       button.onclick = () => downloadFigure(node.node_id, fig.slot_id, target, button);
       group.appendChild(button);
     } else {
@@ -585,7 +609,7 @@ function appendFigureControls(node, card, gallery) {
     item.dataset.kind = previewKind(node, fig);
     const viewState = card.views[fig.slot_id] ??= {};
     if (item.dataset.kind === 'stitch') {
-      item.append(StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false), viewState));
+      item.append(StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch), viewState));
     } else if (item.dataset.kind === 'curve') {
       item.append(CurvePreview.create(node.node_id, fig, viewState));
     } else {
@@ -633,7 +657,7 @@ function buildBlockCardDOM(node, views = {}) {
   shell.append(head, panel);
   head.querySelector("h3").title = `双击树中的积木查看说明（键盘 F1） · [${(node.axes || []).join(",")}] · ${(node.shape || []).join(" × ")}`;
   const warn = element("div", "status-strip", node.status_reason || "");
-  warn.hidden = node.status !== "needs_review" || !node.status_reason;
+  warn.hidden = node.status === "ok" || !node.status_reason;
   panel.appendChild(warn);
 
   if (node.is_root) {
@@ -641,16 +665,16 @@ function buildBlockCardDOM(node, views = {}) {
     panel.appendChild(datasetControls);
   }
   if (node.spectrum_preview) gallery.appendChild(SpectrumView.create(node,
-    (windows, dragging, released) => queueFitWindows(node.node_id, windows, dragging, released), fig => figureToolbar(node,fig),
-    active => pointFitPriority(node.node_id, active), views.spectrum ??= {}, () => layoutGallery(gallery)));
-  if (node.geometry_editor) gallery.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
+    (windows, dragging) => stageWindows(node.node_id, windows, dragging), fig => figureToolbar(node,fig),
+    undefined, views.spectrum ??= {}, () => layoutGallery(gallery)));
+  if (node.geometry_editor) gallery.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch)));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
   const advancedBox = element("div", "params-box");
   (node.params_schema || []).filter(spec => spec.kind !== "hidden").forEach(spec => {
     let value = node.params_values?.[spec.name] ?? spec.default;
-    if (!value && node.window_editor && spec.name === "primary_windows")
+    if (!value && node.window_editor && spec.name === "primary_windows" && !node.pending)
       value = node.window_editor.primary;
     (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node, spec, value));
   });
@@ -680,11 +704,25 @@ function buildBlockCardDOM(node, views = {}) {
     smith.onclick = () => openSmithModal(node);
     actions.append(plus, smith);
   }
-  if (node.can_delete ?? (node.block_id !== "partition_area")) {
-    const del = element("button", "btn btn-icon-del", "删除");
-    del.onclick = () => deleteNode(node.node_id);
-    actions.appendChild(del);
-  }
+  const run = element("button", "btn btn-execute", "▶");
+  run.type = "button";
+  run.setAttribute("aria-label", "补算所需上游，执行当前积木并刷新已执行过的下游");
+  run.disabled = !!node.execution_blocker;
+  run.title = node.execution_blocker || run.getAttribute("aria-label");
+  run.onclick = async () => {
+    run.disabled = true;
+    try {
+      const res = await apiFetch(`/api/nodes/${encodeURIComponent(node.node_id)}/execute`,
+        {method:"POST", statusText:"正在执行积木并更新下游…"});
+      applyState(res.state, ACTIVE_NODE_ID);
+      const skipped = Object.keys(res.update.skipped).length;
+      showToast(`已执行 ${res.update.recomputed_nodes.length} 个积木` + (skipped ? `；${skipped} 个未执行，原因见积木状态` : ""));
+    } catch (err) {
+      showToast("执行失败：" + err.message, 4000);
+      if (run.isConnected) run.disabled = !!APP_STATE.nodes.find(n => n.node_id === node.node_id)?.execution_blocker;
+    }
+  };
+  actions.appendChild(run);
   head.appendChild(actions);
   return { preview: card, controls: shell };
 }
@@ -734,7 +772,7 @@ function buildParamControlDOM(node, spec, value) {
   const tBadge = document.createElement("span");
   tBadge.className = "tier-tag" + (spec.tier === "light" ? "" : " tier-heavy");
   tBadge.textContent = "●";
-  tBadge.title = spec.tier === "light" ? "仅刷新显示" : "提交后重算下游";
+  tBadge.title = spec.tier === "light" ? "显示参数；点击 ▶ 后生效" : "计算参数；点击 ▶ 后更新当前块与下游";
   valWrap.appendChild(tBadge);
 
   const valDisplay = document.createElement("span");
@@ -748,8 +786,8 @@ function buildParamControlDOM(node, spec, value) {
     row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId,
       factor:units.factor, step:FitWindowUI.channelStep(node.energy_axis, units.unit || 'meV', node.window_editor?.x, units.factor),
       onCommit: windows => {
-        if (spec.name === "primary_windows") queueFitWindows(nodeId, windows || [], false);
-        else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" }, true);
+        if (spec.name === "primary_windows") stageWindows(nodeId, windows || [], false);
+        else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" });
       } }));
     return row;
   }
@@ -766,7 +804,7 @@ function buildParamControlDOM(node, spec, value) {
       label.title = `${option.label} · ${option.value}`;
       label.append(input, element("span", "", option.label));
       input.addEventListener("change", () => patchNodeParam(nodeId,
-        { [spec.name]: Array.from(choices.querySelectorAll("input:checked")).map(i => i.value) }, spec.tier === "light"));
+        { [spec.name]: Array.from(choices.querySelectorAll("input:checked")).map(i => i.value) }));
       choices.appendChild(label);
     });
     row.appendChild(choices);
@@ -787,24 +825,9 @@ function buildParamControlDOM(node, spec, value) {
     inp.addEventListener("input", () => {
       number.value = inp.value;
       number.setCommitted(inp.value);
-      if (spec.tier === "light") {
-        // Debounced real-time slice/display refresh!
-        const key = `${nodeId}_${spec.name}`;
-        clearTimeout(lightDebounceTimers[key]);
-        const send = () => {
-          PENDING_LIGHT_UPDATES.delete(key);
-          return patchNodeParam(nodeId, { [spec.name]: units.store(Number(inp.value)) }, true);
-        };
-        PENDING_LIGHT_UPDATES.set(key, send);
-        lightDebounceTimers[key] = setTimeout(send, 110);
-      }
     });
 
-    inp.addEventListener("change", () => {
-      if (spec.tier !== "light") {
-        patchNodeParam(nodeId, { [spec.name]: units.store(Number(inp.value)) }, false);
-      }
-    });
+    inp.addEventListener("change", () => patchNodeParam(nodeId, { [spec.name]: units.store(Number(inp.value)) }));
     number.addEventListener("input", () => { if (number.value !== "" && number.validity.valid) inp.value = number.value; });
     row.appendChild(inp);
   } else if (spec.kind === "select" || spec.kind === "node_ref" || spec.kind === "dataset") {
@@ -820,10 +843,8 @@ function buildParamControlDOM(node, spec, value) {
       const patch = { [spec.name]: sel.value };
       if (spec.name === "window_mode" && ["split", "default", "auto"].includes(sel.value)) {
         patch.primary_windows = "";
-        // A queued manual draft would otherwise switch the mode back two seconds later.
-        cancelFitWindows(nodeId);
       }
-      patchNodeParam(nodeId, patch, spec.tier === "light");
+      patchNodeParam(nodeId, patch);
     });
     row.appendChild(sel);
     if (spec.kind === "dataset") {
@@ -841,7 +862,7 @@ function buildParamControlDOM(node, spec, value) {
           const result = await apiFetch("/api/upload-files", { method: "POST", body: data });
           applyState(result.state, nodeId);
           const matches = result.datasets.filter(item => result.saved.includes(item.eels_file));
-          if (matches.length === 1) await patchNodeParam(nodeId, { [spec.name]: matches[0].group_key, ref_node_id: "" }, false);
+          if (matches.length === 1) await patchNodeParam(nodeId, { [spec.name]: matches[0].group_key, ref_node_id: "" });
           else showToast("已上传；请选择对应真空文件。文件须遵循同步采集命名规则。", 4000);
         } catch (error) { showToast("真空导入失败: " + error.message, 4000); }
         finally { button.disabled = false; }
@@ -855,7 +876,7 @@ function buildParamControlDOM(node, spec, value) {
     chk.style.width = "16px";
     chk.style.height = "16px";
     chk.addEventListener("change", () => {
-      patchNodeParam(nodeId, { [spec.name]: chk.checked }, spec.tier === "light");
+      patchNodeParam(nodeId, { [spec.name]: chk.checked });
     });
     row.appendChild(chk);
   } else {
@@ -882,7 +903,7 @@ function buildParamControlDOM(node, spec, value) {
     txt.addEventListener("change", () => {
       const stored = convertText(txt.value, units.store);
       if (stored === null) { txt.setCustomValidity(units.mixed ? '请按参数顺序输入四个有限数值的 JSON 数组' : '请输入递增的有效能量区间'); txt.reportValidity(); return; }
-      patchNodeParam(nodeId, { [spec.name]: stored }, false);
+      patchNodeParam(nodeId, { [spec.name]: stored });
     });
     row.appendChild(txt);
   }
@@ -907,9 +928,7 @@ function numericControl(nodeId, spec, value, label, store) {
     const next = Number(input.value);
     if (next === committed) return;
     committed = next;
-    const key = `${nodeId}_${spec.name}`;
-    clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
-    patchNodeParam(nodeId, { [spec.name]: store(next) }, spec.tier === "light");
+    patchNodeParam(nodeId, { [spec.name]: store(next) });
   };
   input.addEventListener("change", commit);
   input.addEventListener("keydown", event => {
@@ -919,166 +938,45 @@ function numericControl(nodeId, spec, value, label, store) {
   return input;
 }
 
-function showFitWindowDraft(nodeId, windows) {
-  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.previewWindows(windows);
+function stageWindows(nodeId, windows, dragging) {
+  // Move the band overlay only; neither release nor navigation fits a spectrum.
+  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.setWindows(windows);
   document.getElementById(`param-${nodeId}-primary_windows`)?.setValues(windows);
-}
-
-function syncFitWindowState(nodeId, updated) {
-  // A cleared work queue is not an acknowledgement: the draft still owns the
-  // controls while its request is queued/in flight, or after a failed commit.
-  const keepWindows = FIT_WINDOW_UPDATES.has(nodeId);
-  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.updateNode(updated, keepWindows);
-  if (updated.window_editor && !keepWindows) {
+  if (!dragging) {
     const mode = document.getElementById(`param-${nodeId}-window_mode`);
-    if (mode?.tagName === "SELECT") mode.value = updated.params_values.window_mode;
-    document.getElementById(`param-${nodeId}-primary_windows`)?.setValues(updated.window_editor.primary || []);
+    if (mode) mode.value = "manual";
+    return patchNodeParam(nodeId, {primary_windows: windows.length ? windows : "", window_mode: "manual"});
   }
 }
 
-// Control messages bypass the ordered graph-write queue (the PATCH may itself be paused).
-function signalFit(attempt, action) {
-  if (!attempt || attempt.obsolete) return;
-  attempt.obsolete = action === 'cancel';
-  attempt.paused = action === 'pause';
-  attempt.status?.update(action === 'cancel' ? '已改窗，优先预览当前谱…' :
-    attempt.paused ? '优先预览 HAADF 当前位置，保留整份拟合进度…' : '正在拟合整份 EELS…');
-  if (!attempt.token) return;
-  const sequence = ++attempt.sequence;
-  const send = async () => {
-    if (attempt.finished || sequence !== attempt.sequence) return;
-    try {
-      const res = await fetch(`${attempt.url}/${attempt.token}`, {method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({action, sequence})});
-      if (!res.ok) throw new Error(String(res.status));
-    } catch (_) { setTimeout(send, 300); } // Only retry the current intent, never a stale pause.
-  };
-  void send();
-}
-
-function pointFitPriority(nodeId, active) {
-  const job = FIT_WINDOW_UPDATES.get(nodeId);
-  if (!job) return;
-  job.pointDrag = active;
-  signalFit(job.attempt, active ? 'pause' : 'resume');
-}
-
-function queueFitWindows(nodeId, windows, dragging, released = false) {
-  const key = `${nodeId}_fit_windows`;
-  let job = FIT_WINDOW_UPDATES.get(nodeId);
-  if (!job) { job = { running: null, pending: null }; FIT_WINDOW_UPDATES.set(nodeId, job); }
-  signalFit(job.attempt, 'cancel');
-  job.windows = windows.map(pair => pair.slice());
-  job.pending = job.windows; job.dragging = dragging;
-  job.due = dragging ? Infinity : Date.now() + (released ? 0 : 2000); job.failed = false;
-  showFitWindowDraft(nodeId, job.windows);
-  clearTimeout(lightDebounceTimers[key]);
-  PENDING_LIGHT_UPDATES.set(key, () => flushFitWindows(nodeId));
-  if (!dragging) lightDebounceTimers[key] = setTimeout(() => commitFitJob(nodeId, job).catch(() => {}), released ? 0 : 2000);
-}
-
-async function commitFitJob(nodeId, job, force = false) {
-  const key = `${nodeId}_fit_windows`;
-  while (job.running) await job.running;
-  if (job.cancelled || job.pending === null) return;
-  if (!force && (job.dragging || job.failed || Date.now() < job.due)) {
-    if (!job.dragging && !job.failed) lightDebounceTimers[key] = setTimeout(() => commitFitJob(nodeId, job).catch(() => {}), Math.max(0, job.due - Date.now()));
-    return;
-  }
-  clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
-  const values = job.pending; job.pending = null;
-  const attempt = job.attempt = {url:`/api/nodes/${encodeURIComponent(nodeId)}/fit-jobs`, sequence:0, paused:!!job.pointDrag};
-  const work = (async () => {
-    const ok = await patchNodeParam(nodeId, { primary_windows: values.length ? values : "", window_mode: "manual" }, true, attempt);
-    // Cancellation may happen while this write is queued or in flight; never revive its draft.
-    if (job.cancelled || attempt.obsolete) return;
-    if (!ok) {
-      if (job.pending === null) job.pending = values;
-      job.failed = true; PENDING_LIGHT_UPDATES.set(key, () => flushFitWindows(nodeId));
-      document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.previewWindows(job.pending);
-      throw new Error("请检查窗口/后端错误后重试；下游保持上一次正式参数");
-    }
-  })();
-  job.running = work;
-  try { await work; }
-  finally {
-    attempt.finished = true; job.attempt = null; job.running = null;
-    if (job.pending === null && FIT_WINDOW_UPDATES.get(nodeId) === job) {
-      FIT_WINDOW_UPDATES.delete(nodeId); PENDING_LIGHT_UPDATES.delete(key);
-      const updated = APP_STATE?.nodes?.find(n => n.node_id === nodeId);
-      if (updated) syncFitWindowState(nodeId, updated);
-      document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
-    }
-  }
-}
-
-function cancelFitWindows(nodeId) {
-  const job = FIT_WINDOW_UPDATES.get(nodeId), key = `${nodeId}_fit_windows`;
-  if (!job) return;
-  clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
-  signalFit(job.attempt, 'cancel');
-  job.cancelled = true; job.pending = null; FIT_WINDOW_UPDATES.delete(nodeId);
-  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
-}
-
-async function flushFitWindows(nodeId) {
-  const job = FIT_WINDOW_UPDATES.get(nodeId);
-  while (job && !job.cancelled && (job.running || job.pending !== null)) await commitFitJob(nodeId, job, true);
-}
-
-async function patchNodeParam(nodeId, patch, isLight, fitAttempt = null) {
+async function patchNodeParam(nodeId, patch) {
+  const mounted = document.getElementById(`card-${nodeId}`);
   try {
-    const res = await apiFetch(`/api/nodes/${nodeId}/params`, {
-      method: "PATCH", body: JSON.stringify({ params: patch }), fitAttempt,
-      statusText:fitAttempt ? '正在拟合整份 EELS…' : undefined,
+    const res = await apiFetch(`/api/nodes/${encodeURIComponent(nodeId)}/params`, {
+      method: "PATCH", body: JSON.stringify({params:patch}), statusText:"正在暂存参数…",
     });
-    if (res.cancelled || fitAttempt?.obsolete) return true;
-    if (isLight) {
-      const updated = (res.state.nodes || []).find(n => n.node_id === nodeId);
-      const card = document.getElementById(`card-${nodeId}`);
-      const panel = document.querySelector("#node-inspector .params-panel");
-      if (updated && card) {
-        const oldSlots = Array.from(card.querySelectorAll(".fig-item"), item => [item.dataset.slotId, item.dataset.kind]);
-        const nextSlots = updated.figures.filter(f => !hiddenByLinkedPlot(updated,f)).map(f => [f.slot_id, previewKind(updated,f)]);
-        if (JSON.stringify(oldSlots) !== JSON.stringify(nextSlots)) {
-          // Replace only the changed output widgets; leave the live viewers and parameters mounted.
-          const gallery = card.querySelector(".plot-gallery");
-          gallery.querySelectorAll(".curve-preview").forEach(view => view.dispose());
-          gallery.querySelectorAll(".fig-item, .empty-hint").forEach(item => item.remove());
-          card.querySelector(".legacy-figure-controls")?.remove();
-          if (updated.figures.length) appendFigureControls(updated, card, gallery);
-          else if (!gallery.childElementCount) gallery.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
-          layoutGallery(gallery);
-        }
-        card.querySelectorAll(".fig-item").forEach(item => {
-          const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);
-          if (!figure) return;
-          const img = item.querySelector(".fig-img");
-          const curve = item.querySelector('.curve-preview');
-          if (curve) curve.update(figure);
-          else if (img) { img.src = figure.data_url; img.alt = figure.title; }
-          syncFigureToolbar(item, figure);
-        });
-        syncFitWindowState(nodeId, updated);
-        const metrics = panel.querySelector(".metrics-bar");
-        metrics?.replaceChildren(...Object.entries(updated.metrics || {}).map(([k, v]) => element("span", "metric-tag", `${k}: ${v}`)));
-        const warn = panel.querySelector(".status-strip");
-        warn.hidden = updated.status !== "needs_review" || !updated.status_reason;
-        warn.textContent = updated.status_reason || "";
-      }
-      APP_STATE = res.state;
-      if (!card) renderActiveNode();
-      renderScratchTree(res.state.nodes || []);
-      renderExportSlides(res.state.export_cart || []);
+    const previous = APP_STATE.nodes.find(n => n.node_id === nodeId);
+    APP_STATE = res.state;
+    const active = APP_STATE.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+    renderScratchTree(APP_STATE.nodes);
+    if (!active) return true;
+    // Keep focus, sliders, and published plots mounted while staging ordinary edits.
+    if (active.node_id === nodeId && (!mounted?.isConnected ||
+        previous.geometry_editor !== active.geometry_editor || JSON.stringify(previous.params_schema) !== JSON.stringify(active.params_schema) ||
+        active.geometry_editor || active.stitch_editor || 'vacuum_dataset_key' in patch ||
+        ('window_mode' in patch && patch.window_mode !== "manual"))) {
+      renderActiveNode();
     } else {
-      applyState(res.state);
-      showToast("已更新节点与下游分支", 1400);
+      const reason = document.querySelector("#node-inspector .status-strip");
+      if (reason) { reason.textContent = active.status_reason; reason.hidden = active.status === "ok" || !active.status_reason; }
+      const run = document.querySelector(".btn-execute");
+      if (run) { run.disabled = !!active.execution_blocker; run.title = active.execution_blocker || run.getAttribute("aria-label"); }
+      syncTreeActions();
     }
     return true;
   } catch (err) {
-    if (fitAttempt?.obsolete) return true;
     renderActiveNode();
-    showToast("参数更新失败： " + err.message, 3500);
+    showToast("参数未暂存：" + err.message, 3500);
     return false;
   }
 }
@@ -1112,10 +1010,27 @@ function deletionScope(nodeId) {
   return nodes.filter(node => removed.has(node.node_id));
 }
 
+function canReplaceNode(node) {
+  return !!node && (node.can_replace ?? (!!node.parent_id && !node.is_root &&
+    !["auto_partition", "partition_area", "export_sink"].includes(node.block_id)));
+}
+
+function replaceSelectedNode() {
+  const node = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+  if (!canReplaceNode(node)) return;
+  openBlockDrawer(node.parent_id, null, { ...node, datasetSignature: rootDatasetSignature() });
+}
+
 function syncTreeActions() {
   const node = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+  const replace = document.getElementById("btn-replace-selected");
+  replace.disabled = !canReplaceNode(node);
+  replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；参数重置，不自动执行";
   document.getElementById("btn-delete-selected").disabled = !node || !(node.can_delete ?? node.block_id !== "partition_area");
-  document.getElementById("btn-clear-tree").disabled = !APP_STATE?.nodes.length;
+  const empty = !APP_STATE?.nodes.length;
+  document.getElementById("btn-clear-tree").disabled = empty;
+  const exportImage = document.getElementById("btn-export-workflow-image");
+  exportImage.disabled = empty || exportImage.dataset.exporting === "true";
 }
 
 function clearTree() {
@@ -1126,25 +1041,33 @@ function clearTree() {
   document.getElementById("delete-dialog").showModal();
 }
 
-function cancelNodeUpdates(nodes) {
-  for (const node of nodes) {
-    for (const key of [...PENDING_LIGHT_UPDATES.keys()]) if (key.startsWith(node.node_id + "_")) {
-      clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
-    }
-    const job = FIT_WINDOW_UPDATES.get(node.node_id);
-    if (job) cancelFitWindows(node.node_id);
-  }
-}
+
 
 function showDeleteScope(nodes) {
   const clearing = PENDING_DELETE.kind === "clear";
+  const target = nodes.find(n => n.node_id === PENDING_DELETE.nodeId);
+  const choice = document.getElementById("bypass-choice"), check = document.getElementById("keep-children");
+  const hasChildren = !clearing && nodes.length > 1;
+  choice.hidden = !hasChildren;
+  check.disabled = !target?.can_bypass;
+  if (choice.hidden || check.disabled) {
+    check.checked = false;
+    document.getElementById("delete-children").checked = true;
+  }
+  choice.onchange = () => showDeleteScope(nodes);
+  const bypass = hasChildren && check.checked;
+  document.getElementById("bypass-note").textContent = target?.can_bypass ?
+    "保留的后续块将改接到当前块的上游，需重新执行。" :
+    "此块是起点、分区端口或含引用关系，无法安全保留后续块。可取消，或确认同时删除后续块。";
   document.getElementById("delete-title").textContent = clearing ? "确认清空积木树" : "确认删除";
   document.getElementById("delete-message").textContent = clearing ?
     `清空全部 ${nodes.length} 个积木及终点？不删除数据和已保存的配方；确认后立即执行。` :
-    `删除「${blockLabel(nodes.find(n => n.node_id === PENDING_DELETE.nodeId))}」？包括下游及依赖它的对比，共 ${nodes.length} 个块；确认即执行。`;
+    bypass ? `仅删除「${blockLabel(target)}」，保留全部后续块？` : hasChildren ?
+      `删除「${blockLabel(target)}」及其后续和依赖块，共 ${nodes.length} 个块？` : `仅删除「${blockLabel(target)}」？`;
   document.getElementById("delete-affected").replaceChildren(
-    ...nodes.map(node => element("li", "", `${blockLabel(node)} · ${node.node_id}`)));
+    ...(bypass ? [target] : nodes).map(node => element("li", "", `${blockLabel(node)} · ${node.node_id}`)));
   PENDING_DELETE.scope = JSON.stringify(nodes.map(n => n.node_id).sort());
+  PENDING_DELETE.canBypass = !!target?.can_bypass;
 }
 
 function deleteNode(nodeId) {
@@ -1154,6 +1077,8 @@ function deleteNode(nodeId) {
   PENDING_DELETE = { nodeId, source: document.activeElement, busy: false,
     dataset: rootDatasetSignature() };
   document.getElementById("delete-error").hidden = true;
+  document.getElementById("keep-children").checked = !!node.can_bypass;
+  document.getElementById("delete-children").checked = !node.can_bypass;
   showDeleteScope(deletionScope(nodeId));
   document.getElementById("delete-dialog").showModal();
 }
@@ -1171,6 +1096,7 @@ async function confirmNodeDeletion() {
   if (!pending || pending.busy) return;
   pending.busy = true;
   const confirm = document.getElementById("btn-confirm-delete"), cancel = document.getElementById("btn-cancel-delete");
+  document.getElementById("bypass-choice").disabled = true;
   confirm.disabled = cancel.disabled = true;
   confirm.textContent = "正在删除…";
   const error = document.getElementById("delete-error");
@@ -1184,20 +1110,23 @@ async function confirmNodeDeletion() {
     if (!clearing && (!node || !(node.can_delete ?? (node.block_id !== "partition_area"))))
       throw new Error("此块已不存在或当前不可删除。");
     const affected = clearing ? APP_STATE.nodes : deletionScope(pending.nodeId);
-    if (JSON.stringify(affected.map(n => n.node_id).sort()) !== pending.scope) {
+    if (JSON.stringify(affected.map(n => n.node_id).sort()) !== pending.scope ||
+        (!clearing && !!node.can_bypass !== pending.canBypass)) {
       showDeleteScope(affected);
       throw new Error("等待中的参数更新改变了删除范围，已刷新列表，请确认当前范围。");
     }
-    cancelNodeUpdates(affected);
-    const res = await apiFetch(clearing ? "/api/workflow/clear" : `/api/nodes/${pending.nodeId}`,
+    const bypass = !clearing && document.getElementById('keep-children').checked;
+    const res = await apiFetch(clearing ? "/api/workflow/clear" : `/api/nodes/${pending.nodeId}${bypass ? "?keep_children=true" : ""}`,
       clearing ? { method: "POST", body: JSON.stringify({ confirm: true }) } : { method: "DELETE" });
     applyState(res.state);
     closeDeleteDialog();
-    showToast("已删除所选块及其依赖分支");
+    showToast(clearing ? "已清空积木树" : bypass ? "已删除所选块，后续块已保留并改接" :
+      affected.length > 1 ? "已删除所选块及其后续和依赖块" : "已删除所选块");
   } catch (err) {
     error.textContent = err.message; error.hidden = false;
   } finally {
     pending.busy = false;
+    document.getElementById("bypass-choice").disabled = false;
     confirm.disabled = cancel.disabled = false;
     confirm.textContent = "确认删除";
   }
@@ -1251,24 +1180,35 @@ function renderExportSlides(cartItems) {
 }
 
 /* --- Scratch '+' Block Drawer --- */
-async function openBlockDrawer(parentId, edge = null) {
+function closeBlockDrawer() {
+  DRAWER_REQUEST_ID++;
+  document.getElementById("drawer-modal").classList.remove("open");
+}
+
+async function openBlockDrawer(parentId, edge = null, replacement = null) {
+  const requestId = ++DRAWER_REQUEST_ID;
   ACTIVE_DRAWER_PARENT = parentId;
   ACTIVE_DRAWER_EDGE = edge;
+  ACTIVE_DRAWER_REPLACEMENT = replacement;
   try {
     const data = await apiFetch(parentId === null ? "/api/root-catalog" : `/api/catalog/${parentId}`);
+    if (requestId !== DRAWER_REQUEST_ID) return;
     ACTIVE_DRAWER_BLOCKS = (data.blocks || []).filter(block => block.block_id !== "export_sink" &&
-      (!edge || (!block.is_root && block.block_id !== "partition_area")));
+      (!(edge || replacement) || (!block.is_root && !["partition_area", "spatial_crop"].includes(block.block_id))) &&
+      (!replacement || block.block_id !== replacement.block_id));
+    if (replacement) ACTIVE_DRAWER_CAT = drawerGroup(replacement);
     const groups = drawerGroups();
     if (!groups.some(([key]) => key === ACTIVE_DRAWER_CAT)) ACTIVE_DRAWER_CAT = groups[0]?.[0] || null;
-    document.getElementById("drawer-modal-title").textContent = parentId === null ? "新增独立起点" : edge ? "在连线中插入步骤" : "选择要拼接的积木块";
-    document.getElementById("drawer-upstream-info").textContent =
+    document.getElementById("drawer-modal-title").textContent = replacement ? "替换选中积木" : parentId === null ? "新增独立起点" : edge ? "在连线中插入步骤" : "选择要拼接的积木块";
+    document.getElementById("drawer-upstream-info").textContent = replacement ?
+      `替换「${blockLabel(replacement)}」 · 保留位置、后续连接和下游设置；当前块参数重置，旧图件勾选清除，不自动执行。输入轴 [${(data.upstream_axes || []).join(", ")}]` :
       parentId === null ? "新起点独立选择数据；不替换已有起点或分支。可先使用相同文件，再在导入中切换。" :
       `${edge ? `插入 ${parentId} → ${edge.child_id} · 只改这一条连线` : `追加 / 分叉于 ${parentId}`} · 输入轴 [${(data.upstream_axes || []).join(", ")}]`;
     renderDrawerTabs();
     renderDrawerGrid();
     document.getElementById("drawer-modal").classList.add("open");
   } catch (err) {
-    showToast("加载积木抽屉失败: " + err.message);
+    if (requestId === DRAWER_REQUEST_ID) showToast("加载积木抽屉失败: " + err.message);
   }
 }
 
@@ -1302,6 +1242,7 @@ function renderDrawerTabs() {
 
 function renderDrawerGrid() {
   const grid = document.getElementById("drawer-blocks-grid");
+  const replacement = ACTIVE_DRAWER_REPLACEMENT, edge = ACTIVE_DRAWER_EDGE, parentId = ACTIVE_DRAWER_PARENT;
   grid.replaceChildren();
   const definition = DRAWER_GROUPS[ACTIVE_DRAWER_CAT];
   if (!definition) { grid.appendChild(element("p", "empty-hint", "此位置暂无可追加的处理块。")); return; }
@@ -1310,15 +1251,15 @@ function renderDrawerGrid() {
     const rank = block => { const i = definition.categories.indexOf(block.category); return i < 0 ? 99 : i; };
     return rank(a) - rank(b);
   });
-  let section = "";
+  let section = "", submitting = false;
   blocks.forEach(blk => {
     const subsection = blk.category_section || (blk.category === "zlp" ? "零峰" : "远端");
     if (ACTIVE_DRAWER_CAT === "background" && subsection !== section) {
       grid.appendChild(element("h4", "drawer-section-title", subsection)); section = subsection;
     }
-    const item = element("div", "drawer-item" + (blk.compatible ? "" : " disabled"));
+    const item = element("div", "drawer-item" + (blk.compatible ? "" : " incompatible"));
     const add = element("button", "drawer-add", blockLabel(blk));
-    add.disabled = !blk.compatible;
+    if (!blk.compatible) add.title = blk.compatibility_reason || "待上游执行后检查条件";
     const badge = element("span", "cat-badge", ACTIVE_DRAWER_CAT === "background" ? subsection : definition.label);
     badge.style.color = blk.color || "#475569"; badge.style.background = blk.tint || "#F1F5F9";
     const details = element("details", "drawer-description");
@@ -1326,16 +1267,27 @@ function renderDrawerGrid() {
       element("small", "", blk.compatible ? blk.produces_desc || "" : blk.compatibility_reason || ""));
     details.addEventListener("click", event => event.stopPropagation());
     item.append(badge, add, details);
-    if (blk.compatible) item.addEventListener("click", async () => {
-      document.getElementById("drawer-modal").classList.remove("open");
+    if (!blk.compatible) item.appendChild(element("small", "", replacement ? "可替换 · 当前不可执行" : "可添加 · 当前不可执行"));
+    item.addEventListener("click", async () => {
+      if (submitting) return;
+      submitting = true; add.disabled = true;
+      if (!replacement) closeBlockDrawer();
       try {
-        const edge = ACTIVE_DRAWER_EDGE;
-        await flushFitWindows(ACTIVE_NODE_ID);
-        const res = await apiFetch(ACTIVE_DRAWER_PARENT === null ? "/api/roots" : edge ? "/api/edges/insert" : "/api/nodes", { method: "POST",
-          body: JSON.stringify({ parent_id: ACTIVE_DRAWER_PARENT, block_id: blk.block_id, ...(edge || {}) }) });
-        applyState(res.state, res.added_node_id);
-        showToast(`已拼接积木：${blockLabel(blk)}`);
-      } catch (err) { showToast("拼接失败: " + err.message, 3500); }
+        if (replacement) {
+          await API_WRITE_QUEUE.catch(() => {});
+          const target = APP_STATE.nodes.find(n => n.node_id === replacement.node_id);
+          if (!canReplaceNode(target) || target.block_id !== replacement.block_id || target.parent_id !== replacement.parent_id ||
+              rootDatasetSignature() !== replacement.datasetSignature)
+            throw new Error("所选块或数据集已改变，请关闭抽屉后重新选择替换");
+        }
+        const url = replacement ? `/api/nodes/${replacement.node_id}/replace` : parentId === null ? "/api/roots" : edge ? "/api/edges/insert" : "/api/nodes";
+        const res = await apiFetch(url, { method: "POST",
+          body: JSON.stringify(replacement ? { block_id: blk.block_id } : { parent_id: parentId, block_id: blk.block_id, ...(edge || {}) }) });
+        closeBlockDrawer();
+        applyState(res.state, res.replaced_node_id || res.added_node_id);
+        showToast(replacement ? `已替换为：${blockLabel(blk)}；点击 ▶ 执行` : `已拼接积木：${blockLabel(blk)}`);
+      } catch (err) { showToast((replacement ? "替换失败: " : "拼接失败: ") + err.message, 3500); }
+      finally { submitting = false; add.disabled = false; }
     });
     grid.appendChild(item);
   });
@@ -1455,12 +1407,7 @@ function rootDatasetSignature() {
 }
 
 async function flushExportUpdates() {
-  for (const [key, send] of Array.from(PENDING_LIGHT_UPDATES)) {
-    clearTimeout(lightDebounceTimers[key]);
-    if (await send() === false) throw new Error("参数未成功应用，请修正后重试导出");
-  }
-  await Promise.all([...FIT_WINDOW_UPDATES.keys()].map(nodeId => flushFitWindows(nodeId)));
-  // Current draft failures above still block export; already reported writes must not poison later downloads.
+  // Wait for staged configuration writes, never start computations here.
   await API_WRITE_QUEUE.catch(() => {});
 }
 
@@ -1503,6 +1450,7 @@ async function downloadFigure(nodeId, slotId, target, button) {
   try {
     await flushExportUpdates();
     if (rootDatasetSignature() !== dataset) throw new Error("数据来源已切换，请重新选择图件");
+    if (APP_STATE.nodes.find(n => n.node_id === nodeId)?.pending) throw new Error("图件待更新，请先点击 ▶ 执行当前积木或其上游");
     const format = APP_STATE?.export_settings?.[`${target}_format`] || (target === "image" ? "png" : "npy");
     const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}${query}`);
     if (!response.ok) throw new Error((await response.json()).detail || "图件数据导出失败");
@@ -1511,6 +1459,31 @@ async function downloadFigure(nodeId, slotId, target, button) {
     showToast(target === "image" ? "已导出图片，不改变流程勾选。" : "已导出数据与说明，不改变流程勾选。", 3500);
   } catch (error) { task.end(error.message, true); showToast("导出失败: " + error.message, 4500); }
   finally { delete button.dataset.exporting; button.disabled = false; }
+}
+
+async function downloadWorkflowImage(event) {
+  const button = event.currentTarget;
+  button.dataset.exporting = "true";
+  button.disabled = true;
+  try {
+    await flushExportUpdates();
+    await document.fonts.ready;
+    if (TREE_LAYOUT_FRAME) {
+      cancelAnimationFrame(TREE_LAYOUT_FRAME);
+      TREE_LAYOUT_FRAME = 0;
+      layoutWorkflow();
+    }
+    const format = APP_STATE?.export_settings?.image_format === "svg" ? "svg" : "png";
+    const image = await WorkflowImage.create(document.querySelector("#tree-canvas-root .tree-content"), format);
+    downloadBlob(image, `EELS_Workflow.${format}`);
+    showToast("已导出流程图。");
+  } catch (err) {
+    showToast("流程图导出失败：" + err.message, 4500);
+  } finally {
+    delete button.dataset.exporting;
+    syncTreeActions();
+    if (!button.disabled && document.activeElement === document.body) button.focus();
+  }
 }
 
 function downloadBlob(blob, filename) {
@@ -1523,15 +1496,17 @@ function downloadBlob(blob, filename) {
 
 /* --- Event Bindings --- */
 document.addEventListener("DOMContentLoaded", () => {
-  bootstrap();
+  bootstrap(bindRecipeLibrary());
   ["export-image-format", "export-data-format"].forEach(id => document.getElementById(id).addEventListener("change", updateExportSettings));
-  new ResizeObserver(scheduleTreeLayout).observe(document.getElementById("tree-canvas-root"));
+  const tree = document.getElementById("tree-canvas-root");
+  bindTreePan(tree);
+  new ResizeObserver(scheduleTreeLayout).observe(tree);
   document.fonts.ready.then(scheduleTreeLayout);
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     if (document.querySelector('dialog[open]')) return; // native dialog handles Escape/focus
     if (document.getElementById("lightbox-modal").classList.contains("open")) closeLightbox();
-    else ["drawer-modal", "smith-modal"].forEach(id => document.getElementById(id).classList.remove("open"));
+    else { closeBlockDrawer(); document.getElementById("smith-modal").classList.remove("open"); }
     document.querySelector(".agent-composer").open = false;
     document.getElementById("export-options").open = false;
   });
@@ -1540,7 +1515,6 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-add-endpoint").addEventListener("click", async event => {
     const button = event.currentTarget; button.disabled = true;
     try {
-      await flushFitWindows(ACTIVE_NODE_ID);
       const result = await apiFetch("/api/endpoints", { method: "POST", body: "{}" });
       applyState(result.state, result.added_node_id); showToast("已添加右侧终点，仅连接各分支最右端块；Play 才导出");
     } catch (error) { showToast("添加终点失败: " + error.message, 4000); }
@@ -1548,10 +1522,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   ImportUI.init({ api: apiFetch, state: applyState, status: ProjectStatus.set });
   document.getElementById("btn-close-block-info").onclick = () => document.getElementById("block-info-dialog").close();
+  document.getElementById("btn-replace-selected").onclick = replaceSelectedNode;
   document.getElementById("btn-delete-selected").onclick = () => deleteNode(ACTIVE_NODE_ID);
   document.getElementById("btn-clear-tree").onclick = clearTree;
-
-  bindRecipeLibrary();
+  document.getElementById("btn-export-workflow-image").onclick = downloadWorkflowImage;
 
   document.getElementById("btn-agent-compose").addEventListener("click", async () => {
     const goal = document.getElementById("agent-goal-input").value.trim() || "标准对齐、AI选窗扣背景与自动分区对比";
@@ -1575,8 +1549,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Modals close
-  document.getElementById("btn-close-drawer").onclick = () =>
-    document.getElementById("drawer-modal").classList.remove("open");
+  document.getElementById("btn-close-drawer").onclick = closeBlockDrawer;
   document.getElementById("btn-close-smith").onclick = () =>
     document.getElementById("smith-modal").classList.remove("open");
   document.getElementById("btn-close-lightbox").onclick = closeLightbox;
@@ -1589,16 +1562,25 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-play").onclick = async () => {
     const button = document.getElementById("btn-play");
     button.disabled = true;
-    const task = ProjectStatus.begin("正在执行各终点导出…");
+    const task = ProjectStatus.begin("正在执行整棵积木树…");
     try {
-      showToast("正在执行各终点导出…");
       await flushExportUpdates();
-      const response = await fetch("/api/play", { method: "POST" });
-      if (!response.ok) throw new Error((await response.json()).detail || "导出失败");
-      downloadBlob(await response.blob(), "EELS_Outputs.zip");
-      task.end("已生成导出包，警告见 outputs.json。");
-      showToast("已生成导出包；各终点分目录保存，警告见 outputs.json。", 4500);
-    } catch (err) { task.end("导出失败：" + err.message, true); showToast(err.message, 4500); }
+      const result = await apiFetch("/api/play", {method:"POST", allowZip:true, statusText:"正在执行整棵积木树…"});
+      let message;
+      if (result instanceof Blob) {
+        downloadBlob(result, "EELS_Outputs.zip");
+        applyState((await apiFetch("/api/workflow/state")).state, ACTIVE_NODE_ID);
+        message = "整树执行完成，已生成导出包；跳过项和警告见 outputs.json。";
+      } else {
+        applyState(result.state, ACTIVE_NODE_ID);
+        message = `全局 Play：已执行 ${result.update.recomputed_nodes.length} 个，跳过 ${Object.keys(result.update.skipped).length} 个；无终点，不导出。`;
+      }
+      task.end(message); showToast(message, 4500);
+    } catch (err) {
+      // Export validation can fail after the new results have already been published.
+      try { applyState((await apiFetch("/api/workflow/state")).state, ACTIVE_NODE_ID); } catch (_) {}
+      task.end("Play 失败：" + err.message, true); showToast(err.message, 4500);
+    }
     finally { button.disabled = false; }
   };
 });

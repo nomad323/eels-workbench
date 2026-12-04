@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="类 Scratch 分叉积木树 STEM-EELS 与同谱 HAADF 可扩展数据处理工作台，支持受限 Pi Agent 造块转正与固定网格累加 PPT 批量导出。" />
   <title>STEM-EELS 积木工作台 · Scratch Tree &amp; Pi Agent Workbench</title>
-  <link rel="stylesheet" href="/static/styles/index.css?v=full-sidebar-1" />
+  <link rel="stylesheet" href="/static/styles/index.css?v=recipe-preview-1" />
 </head>
 <body>
   <main class="workspace">
@@ -16,29 +16,27 @@
       </section>
     </aside>
     <section class="figure-stage" aria-label="当前积木图件">
-      <div class="figure-stage-head">
-        <details id="export-options" class="global-export-options">
-          <summary>导出设置</summary>
-          <div class="export-options-panel">
-            <label>图片格式<select id="export-image-format" aria-label="全局图片导出格式"><option value="png">PNG</option><option value="svg">SVG</option></select></label>
-            <label>数据格式<select id="export-data-format" aria-label="全局数据导出格式"><option value="npy">NPY</option><option value="mat">MAT</option><option value="txt">TXT</option></select></label>
-            <p>即时导出与流程导出共用；数据附说明 JSON。</p>
-          </div>
-        </details>
-      </div>
       <div id="active-node-root" class="active-node-root"></div>
     </section>
     <section class="workflow-pane" aria-label="积木树">
       <div class="workflow-head">
         <h2>积木树 <span id="workflow-node-count" class="brand-tag">0 步</span></h2>
-        <span class="workflow-tip">点积木调参 · 双击看说明 · 点线插入</span>
         <button id="btn-add-root" class="btn" type="button" title="新增独立导入起点，选择另一文件进行对比">＋ 起点</button>
         <button id="btn-add-endpoint" class="btn" type="button" title="新增右侧终点，仅连接各分支最右端块；Play 时导出">＋ 终点</button>
-        <button id="btn-delete-selected" class="btn" type="button">删除选中</button>
+        <button id="btn-replace-selected" class="btn" type="button" disabled>替换选中</button>
+        <button id="btn-delete-selected" class="btn btn-danger" type="button">删除选中</button>
         <button id="btn-clear-tree" class="btn" type="button">清空</button>
-        <select id="recipe-select" aria-label="选择已保存的自动线"></select>
-        <button id="btn-save-recipe" class="btn" type="button">保存自动线</button>
-        <button id="btn-manage-recipes" class="btn" type="button">管理自动线</button>
+        <details id="export-options" class="global-export-options">
+          <summary class="btn">导出设置</summary>
+          <div class="export-options-panel">
+            <label>图片格式<select id="export-image-format" aria-label="全局图片导出格式"><option value="png">PNG</option><option value="svg">SVG</option></select></label>
+            <label>数据格式<select id="export-data-format" aria-label="全局数据导出格式"><option value="npy">NPY</option><option value="mat">MAT</option><option value="txt">TXT</option></select></label>
+            <p>即时图件和 Play 共用格式。流程图也使用这里的图片格式；数据附说明 JSON。</p>
+          </div>
+        </details>
+        <button id="btn-export-workflow-image" class="btn" type="button" title="立即按当前图片格式导出整棵积木树；不参与 Play" disabled>导出流程图</button>
+        <button id="btn-save-recipe" class="btn" type="button" aria-haspopup="dialog">保存流程</button>
+        <button id="btn-open-recipe-library" class="btn" type="button" aria-haspopup="dialog">流程仓库</button>
         <details class="agent-composer">
           <summary class="btn">Agent 编排</summary>
           <div class="agent-composer-bar">
@@ -46,7 +44,7 @@
             <button id="btn-agent-compose" class="btn btn-primary" type="button">生成</button>
           </div>
         </details>
-        <button id="btn-play" class="btn btn-teal" type="button" title="执行所有终点，下载图旁勾选的图片、数据与 PPT">▶ Play</button>
+        <button id="btn-play" class="btn btn-teal" type="button" title="执行整棵积木树；有终点时下载勾选的图片、数据与 PPT">▶ Play</button>
       </div>
       <nav id="tree-canvas-root" class="tree-root" aria-label="积木流程节点"></nav>
     </section>
@@ -72,15 +70,66 @@
     <span id="pi-status-badge" class="brand-tag">Pi Bridge Ready</span>
   </div>
 
-  <dialog id="recipe-library" aria-label="管理自动线">
-    <h3>管理已保存的自动线</h3>
-    <select aria-label="要管理的自动线"></select>
-    <button class="btn" data-action="rename">重命名</button> <button class="btn" data-action="delete">删除文件</button>
-    <button class="btn" onclick="this.closest('dialog').close()">关闭</button>
+  <dialog id="recipe-library" class="recipe-library" aria-labelledby="recipe-library-title">
+    <header class="modal-header">
+      <h3 id="recipe-library-title"><svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg> 流程仓库</h3>
+      <form method="dialog"><button class="btn" type="submit" autofocus>关闭</button></form>
+    </header>
+    <div class="recipe-library-toolbar">
+      <span class="recipe-library-path">积木工作台 <span aria-hidden="true">›</span> <strong>已保存流程</strong></span>
+      <button class="btn" type="button" data-action="rename" disabled>重命名</button>
+      <button class="btn btn-danger" type="button" data-action="delete" disabled>删除</button>
+    </div>
+    <div class="recipe-library-files">
+      <table aria-label="已保存流程">
+        <thead><tr><th scope="col">名称</th><th scope="col">积木数</th><th scope="col">文件名</th></tr></thead>
+        <tbody id="recipe-library-list"></tbody>
+      </table>
+      <p id="recipe-library-empty" hidden>暂无已保存流程。可用工具栏的「保存流程」将当前积木树存入仓库。</p>
+    </div>
+    <footer class="recipe-library-footer">
+      <div class="recipe-library-feedback">
+        <p id="recipe-library-status" role="status"></p>
+        <p id="recipe-library-error" role="alert" hidden></p>
+        <p class="recipe-library-note" id="recipe-import-note">导入会替换当前积木树，不会自动执行。</p>
+      </div>
+      <button class="btn" type="button" data-action="preview" aria-haspopup="dialog" disabled>预览流程图</button>
+      <button class="btn btn-primary" type="button" data-action="load" aria-describedby="recipe-import-note" disabled>导入流程</button>
+    </footer>
   </dialog>
-  <dialog id="recipe-save-choice" aria-label="保存已有自动线">
-    <form method="dialog"><p></p><button class="btn" value="overwrite">覆盖原自动线</button>
-      <button class="btn" value="copy">另存为</button> <button class="btn" value="cancel" autofocus>取消</button></form>
+  <dialog id="recipe-preview" class="recipe-preview" aria-labelledby="recipe-preview-title">
+    <header class="modal-header">
+      <h3 id="recipe-preview-title">流程图预览</h3>
+      <form method="dialog"><button class="btn" type="submit" autofocus>关闭预览</button></form>
+    </header>
+    <div id="recipe-preview-viewport" class="tree-root" role="region" aria-label="流程图，可滚动查看" tabindex="0" hidden></div>
+    <p id="recipe-preview-error" role="alert" hidden></p>
+    <footer class="recipe-library-footer">
+      <span id="recipe-preview-status" role="status"></span>
+      <span class="recipe-library-note">仅预览流程结构，不导入或执行积木。</span>
+    </footer>
+  </dialog>
+  <dialog id="recipe-file-dialog" class="delete-dialog" aria-labelledby="recipe-file-title" aria-describedby="recipe-file-message">
+    <form method="dialog">
+      <h3 id="recipe-file-title"></h3>
+      <p id="recipe-file-message"></p>
+      <label>流程名称<input type="text" required /></label>
+      <div class="delete-actions">
+        <button class="btn" type="button" autofocus>取消</button>
+        <button class="btn" type="submit" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="recipe-save-choice" class="delete-dialog" aria-labelledby="recipe-save-title">
+    <form method="dialog">
+      <h3 id="recipe-save-title">保存流程</h3>
+      <p></p>
+      <div class="delete-actions">
+        <button class="btn" value="cancel" autofocus>取消</button>
+        <button class="btn" value="copy">另存为</button>
+        <button class="btn btn-primary" value="overwrite">覆盖原流程</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- Modal 1: Scratch '+' Block Drawer -->
@@ -165,8 +214,14 @@
   <dialog id="delete-dialog" class="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-message">
     <h3 id="delete-title">确认删除</h3>
     <p id="delete-message"></p>
+    <fieldset id="bypass-choice" class="delete-scope-choice" aria-describedby="bypass-note" hidden>
+      <legend>是否同时删除后续块？</legend>
+      <label><input type="radio" name="delete-scope" id="keep-children"> 不删除后续，仅删除当前块</label>
+      <label><input type="radio" name="delete-scope" id="delete-children"> 同时删除当前块及后续块</label>
+      <p id="bypass-note" class="delete-note"></p>
+    </fieldset>
     <ul id="delete-affected" aria-label="将删除的积木"></ul>
-    <p class="delete-note">不会删除原始数据或已保存的自动线文件。取消则保持当前工作流不变。</p>
+    <p class="delete-note">不会删除原始数据或已保存的流程文件。取消则保持当前工作流不变。</p>
     <p id="delete-error" role="alert" hidden></p>
     <div class="delete-actions">
       <button id="btn-cancel-delete" class="btn" type="button" autofocus>取消</button>
@@ -176,14 +231,15 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/js/workflow-layout.js"></script>
+  <script src="/static/js/workflow-image.js"></script>
   <script src="/static/js/fit-windows.js?v=full-sidebar-1"></script>
   <script src="/static/js/plot-viewport.js?v=absolute-crop-1"></script>
   <script src="/static/js/curve-preview.js?v=absolute-crop-1"></script>
   <script src="/static/js/spectrum-view.js?v=full-sidebar-1"></script>
   <script src="/static/js/geometry-editor.js?v=local-notices-1"></script>
-  <script src="/static/js/recipe-library.js"></script>
+  <script src="/static/js/recipe-library.js?v=recipe-preview-1"></script>
   <script src="/static/js/stitch-editor.js?v=absolute-crop-1"></script>
   <script src="/static/js/import-ui.js"></script>
-  <script src="/static/js/app.js?v=full-sidebar-1"></script>
+  <script src="/static/js/app.js?v=recipe-preview-1"></script>
 </body>
 </html>

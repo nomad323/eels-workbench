@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -49,7 +49,7 @@ STATIC_DIR = ROOT_DIR / "static"
 load_builtin_blocks()
 load_persisted_custom_blocks(ROOT_DIR)
 
-engine = WorkbenchEngine(ROOT_DIR)
+engine = WorkbenchEngine(ROOT_DIR, manual_execution=True)
 fit_jobs = FitJobs()
 
 
@@ -126,6 +126,10 @@ class AddNodeReq(BaseModel):
     parent_id: str
     block_id: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReplaceNodeReq(BaseModel):
+    block_id: str
 
 
 class InsertNodeReq(AddNodeReq):
@@ -228,6 +232,11 @@ def import_selection(req):
 @app.get("/", response_class=HTMLResponse)
 def index_page() -> str:
     return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/workflow/state")
+def api_workflow_state():
+    return {"state": engine.serialize_state()}
 
 
 @app.get("/api/bootstrap")
@@ -371,7 +380,7 @@ def api_apply_import(req: ImportSelectionReq) -> dict[str, Any]:
         with engine._transaction():
             engine.register_datasets([item])
             if req.new_root or not engine.nodes:
-                node = engine.add_root_block("ingest_synchronized", item, indices)
+                node = engine.add_root_block("ingest_synchronized", item, indices, apply_import=True)
             else:
                 node_id = req.node_id or next((n.node_id for n in engine.nodes.values()
                                               if BLOCK_REGISTRY[n.block_id].is_root), None)
@@ -406,7 +415,7 @@ def api_add_root(req: AddRootReq) -> dict[str, Any]:
     try:
         items = dataset_catalog(req.directory)
         item = next((d for d in items if d.group_key == req.group_key), None) if req.group_key else engine.active_dataset
-        if item is None:
+        if item is None and (req.group_key or not engine.manual_execution):
             raise ValueError("请先上传或选择待导入的数据集")
         node = engine.add_root_block(req.block_id, item, req.params)
         return {"added_node_id": node.node_id, "state": engine.serialize_state()}
@@ -433,6 +442,9 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
         for defn in BLOCK_REGISTRY.values()
         if not defn.is_root and defn.block_id not in ("spatial_crop", "partition_area", "export_sink") and engine.nodes[parent_id].block_id != "export_sink"
     ]
+    if engine.manual_execution and (parent_id in engine.dirty_nodes or pkt is None or pkt.meta.get("unavailable")):
+        for item in items:
+            item.update(compatible=False, compatibility_reason="上游待执行或不可用；可先添加，执行时校验输入")
     return {
         "parent_id": parent_id,
         "upstream_axes": pkt.axes if pkt else [],
@@ -456,6 +468,24 @@ def api_insert_node(req: InsertNodeReq) -> dict[str, Any]:
         node = engine.insert_on_edge(req.parent_id, req.child_id, req.block_id, req.params or None, req.edge_kind)
         return {"added_node_id": node.node_id, "state": engine.serialize_state()}
     except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/nodes/{node_id}/replace")
+def api_replace_node(node_id: str, req: ReplaceNodeReq) -> dict[str, Any]:
+    try:
+        node = engine.replace_block(node_id, req.block_id)
+        return {"replaced_node_id": node.node_id, "state": engine.serialize_state()}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/nodes/{node_id}/execute")
+def api_execute_node(node_id: str):
+    try:
+        update = engine.execute_subtree(node_id)
+        return {"update": update, "state": engine.serialize_state()}
+    except (ValueError, KeyError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -516,9 +546,9 @@ def api_check_figure(node_id: str, req: ToggleCheckReq) -> dict[str, Any]:
 
 
 @app.delete("/api/nodes/{node_id}")
-def api_delete_node(node_id: str) -> dict[str, Any]:
+def api_delete_node(node_id: str, keep_children: bool = False) -> dict[str, Any]:
     try:
-        engine.delete_subtree(node_id)
+        engine.delete_subtree(node_id, keep_children=keep_children)
         return {"state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -557,6 +587,14 @@ def api_rename_recipe(req: RenameRecipeReq):
 @app.post('/api/recipes/delete')
 def api_delete_recipe(req: RecipeFileReq):
     return _manage_recipe(req.filename)
+
+
+@app.get("/api/recipes/preview")
+def api_preview_recipe(filename: str) -> dict[str, Any]:
+    try:
+        return {"nodes": engine.preview_recipe(filename)}
+    except (ValueError, OSError, RecursionError) as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/recipes/load")
@@ -698,12 +736,19 @@ def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indi
 def api_play() -> Response:
     path = None
     try:
+        current, update = engine, None
+        if engine.manual_execution:
+            with engine._lock:
+                update = engine.execute_all()
+                if not any(n.block_id == 'export_sink' for n in engine.nodes.values()):
+                    return JSONResponse({'update': update, 'state': engine.serialize_state()})
+                current = engine.snapshot()  # Bind the ZIP to the exact live run even if editing resumes.
         directory = session_directory()
         # Build the complete, validated archive before sending any headers. No
         # partial-success ZIP, whole-ZIP heap buffer, or project output file.
         with tempfile.NamedTemporaryFile(dir=directory, prefix='.play-', suffix='.tmp', delete=False) as fp:
             path = Path(fp.name)
-            build_workflow_exports(engine, scan_synchronized_directory(directory), destination=fp)
+            build_workflow_exports(current, scan_synchronized_directory(directory), destination=fp, published_run=update)
         return _SessionDownload(path, media_type='application/zip', filename='EELS_Outputs.zip')
     except Exception as exc:
         if path is not None:

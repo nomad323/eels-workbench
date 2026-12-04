@@ -40,7 +40,7 @@ def _format_runs(runs, fmt):
             for run in runs]
 
 
-def build_workflow_exports(engine, datasets, *, destination=None):
+def build_workflow_exports(engine, datasets, *, destination=None, published_run=None):
     """Freeze settings/checks; legacy explicit terminal configurations remain readable."""
     engine = engine.snapshot()
     if engine.active_dataset is None:
@@ -48,6 +48,10 @@ def build_workflow_exports(engine, datasets, *, destination=None):
     terminals = [node for node in engine.nodes.values() if node.block_id == "export_sink"]
     if not terminals:
         raise ValueError("请先通过“＋ 终点”添加统一出口")
+    if published_run is not None:
+        for terminal in terminals:
+            if terminal.node_id in published_run['skipped']:
+                raise ValueError(f"终点未执行: {published_run['skipped'][terminal.node_id]}")
     selections = {node.node_id: _terminal_selection(engine, node) for node in terminals}
     if any(not values for values in selections.values()):
         raise ValueError("每个终点至少需要一项输出；请在图旁勾选图片、数据或 PPT")
@@ -65,7 +69,8 @@ def build_workflow_exports(engine, datasets, *, destination=None):
                 continue
             for figure_key, formats in selections[node.node_id].items():
                 formats_by_figure.setdefault(figure_key, set()).update(formats)
-        runs[key] = engine.run_recipe_on_dataset(item, retain_results=False, figure_formats=formats_by_figure)
+        runs[key] = engine.run_recipe_on_dataset(item, retain_results=False, figure_formats=formats_by_figure,
+                                                 published_run=published_run if item is engine.active_dataset else None)
     manifest = []
     buf = io.BytesIO() if destination is None else destination
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:

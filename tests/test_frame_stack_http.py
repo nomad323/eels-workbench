@@ -36,8 +36,8 @@ class FrameStackHTTPTests(unittest.TestCase):
                 np.save(str(stem) + ".npy", array)
                 Path(str(stem) + ".json").write_text(json.dumps({"is_sequence": True,
                     "spatial_calibrations": [pkt.coords[a].to_dict() for a in axes]}), encoding="utf-8")
-            engine = WorkbenchEngine(root)
-            source = engine.add_root_block(item=scan_synchronized_directory(inputs)[0])
+            engine = WorkbenchEngine(root, manual_execution=True)
+            source = engine.add_root_block(item=scan_synchronized_directory(inputs)[0], apply_import=True)
             sock = socket.socket()
             sock.bind(("127.0.0.1", 0))
             origin = f"http://127.0.0.1:{sock.getsockname()[1]}"
@@ -70,6 +70,11 @@ class FrameStackHTTPTests(unittest.TestCase):
                                                    "params": {"max_shift": 3, "trim_empty": False}})
                     nid = added["added_node_id"]
                     ui = next(n for n in added["state"]["nodes"] if n["node_id"] == nid)
+                    self.assertTrue(ui['pending'])
+                    self.assertNotIn(nid, engine.cached_results)
+                    executed = request(f'/api/nodes/{nid}/execute', {})
+                    ui = next(n for n in executed['state']['nodes'] if n['node_id'] == nid)
+                    self.assertFalse(ui['pending'])
                     self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
                     self.assertEqual(ui['shape'], [10, 13, 2, 5])
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
@@ -89,21 +94,32 @@ class FrameStackHTTPTests(unittest.TestCase):
                                 np.testing.assert_array_equal(actual, array)
                             self.assertIsNone(archive.testzip())
                     self.assertEqual({f['slot_id'] for f in ui['linked_figures']},{'linked_eels','linked_haadf'})
-                    request('/api/endpoints', {})
+                    terminal = request('/api/endpoints', {})['added_node_id']
                     request(f'/api/nodes/{nid}/check-figure',{'slot_id':'linked_eels','checked':True,'target':'data'})
-                    with zipfile.ZipFile(io.BytesIO(request('/api/play',{},binary=True))) as archive:
+                    with patch.object(engine, '_evaluate', wraps=engine._evaluate) as evaluate:
+                        payload = request('/api/play',{},binary=True)
+                        self.assertEqual([c.args[0].node_id for c in evaluate.call_args_list], [source.node_id,nid,terminal])
+                    self.assertTrue(all(not n['pending'] for n in request('/api/workflow/state')['state']['nodes']))
+                    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                         field = next(name for name in archive.namelist() if name.endswith('_linked_eels.npy'))
                         np.testing.assert_array_equal(np.load(io.BytesIO(archive.read(field))),output.data)
                     before = engine.export_recipe_dict()
+                    output = engine.cached_packets[nid]  # Play has just published a new full-tree run.
+                    request(f"/api/nodes/{nid}/params", {"params": {"reference_frame": 99}}, "PATCH")
+                    self.assertIs(engine.cached_packets[nid], output)
+                    failed = request(f'/api/nodes/{nid}/execute', {})
+                    self.assertIn(nid, failed['update']['skipped'])
+                    self.assertNotIn(nid, engine.cached_packets)
                     with self.assertRaises(HTTPError) as error:
-                        request(f"/api/nodes/{nid}/params", {"params": {"reference_frame": 99}}, "PATCH")
+                        request(f'/api/nodes/{nid}/execute', {})
                     self.assertEqual(error.exception.code, 400)
                     error.exception.close()
-                    self.assertEqual(engine.export_recipe_dict(), before)
-                    self.assertIs(engine.cached_packets[nid], output)
                     request("/api/recipes/load", {"recipe": before})
+                    self.assertNotIn(nid, engine.cached_packets)
+                    request(f'/api/nodes/{nid}/execute', {})
                     np.testing.assert_array_equal(engine.cached_packets[nid].data, output.data)
                     request(f"/api/nodes/{nid}/params", {"params": {"stack_mode": "mean"}}, "PATCH")
+                    request(f'/api/nodes/{nid}/execute', {})
                     np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
                     after = request(f"/api/catalog/{nid}")
                     self.assertFalse(next(b for b in after["blocks"] if b["block_id"] == "frame_stack")["compatible"])
