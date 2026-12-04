@@ -23,7 +23,7 @@ const assets = {
 
 before(async () => {
   server = http.createServer(async (req, res) => {
-    const asset = assets[req.url];
+    const asset = assets[new URL(req.url, 'http://localhost').pathname];
     if (!asset) { res.writeHead(404).end(); return; }
     res.setHeader('Content-Type', asset.endsWith('.css') ? 'text/css' : asset.endsWith('.js') ? 'text/javascript' : 'text/html');
     res.end(await fs.readFile(path.join(__dirname, '..', asset)));
@@ -136,7 +136,7 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
           note:'局部 E–q 图（保留完整 q / E 轴，未做空间或动量积分）',
           eq_map:{data_url:figure('eq-' + JSON.stringify(selected)).data_url,
             width:node.shape[node.axes.indexOf('E')], height:node.shape[node.axes.indexOf('q')],
-            x_coord:{offset:-100,scale:1,unit:'meV'}, y_coord:{offset:-.3,scale:.1,unit:'1/Å'},
+            x_coord:{offset:-100,scale:1,unit:'meV'}, y_coord:{offset:-3e-105,scale:1e-105,unit:'1/Å'},
             x_label:'能量损失 ΔE (meV)', y_label:'动量通道 q (1/Å)', color_limits:[0,5],
             color_stops:[[.267,.005,.329],[.993,.906,.144]], color_label:'asinh scaled'},
           haadf:axes.includes('x') && axes.includes('y') ? result.haadf : null};
@@ -1286,6 +1286,43 @@ async function svgPoint(locator, x, y) {
     const transformed = point.matrixTransform(svg.getScreenCTM()); return {x:transformed.x,y:transformed.y}; }, {x,y});
 }
 
+async function assertScientificYTicksClear(plot) {
+  const { name, canvasLeft, labelLeft, labelRight, ticks } = await plot.evaluate(svg => {
+    const label = svg.querySelector('.plot-y-label').getBoundingClientRect();
+    return {
+      name: svg.getAttribute('aria-label'),
+      canvasLeft: new DOMPoint(svg.viewBox.baseVal.x, 0).matrixTransform(svg.getScreenCTM()).x,
+      labelLeft: label.left, labelRight: label.right,
+      ticks: Array.from(svg.querySelectorAll('.plot-y-tick'), n => ({
+        text: n.textContent, left: n.getBoundingClientRect().left,
+      })),
+    };
+  });
+  assert.ok(labelLeft > canvasLeft, `${name}: axis name must remain inside the viewBox (${labelLeft} vs ${canvasLeft})`);
+  assert.ok(ticks.some(tick => /e[+-]\d+/.test(tick.text)), 'Fixture must show scientific notation');
+  for (const tick of ticks) assert.ok(tick.left > labelRight, `Y tick ${tick.text} must clear the axis name`);
+}
+
+test('scientific y ticks clear axis names in linked spectra, residuals and HAADF', async t => {
+  const {page} = await openFixture(t, {width:640,height:720}, linkedSpectrum, 'root');
+  const raw = [1e105, 3e105, 2e105];
+  await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
+    x:[-100, 0, 100], energy_unit:'meV', indices:{x:24,y:18}, axes:[], note:'Scientific ticks fixture',
+    curves:{'原始谱':raw, '拟合谱':raw, '残差':[-2e-105, 1e-105, -4e-105]},
+    haadf:{data_url:figure('haadf').data_url, width:48, height:36, x_axis:'x', y_axis:'y',
+      y_coord:{offset:-4e-120, scale:1e-121}, y_label:'y (nm)'},
+  }}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const main = page.locator('.local-spectrum-plot');
+  await main.locator('.plot-y-tick').first().waitFor();
+  for (const zoomed of [false, true]) {
+    if (zoomed) await main.press('Enter');
+    for (const plot of [main, page.locator('.local-residual-plot'), page.locator('.haadf-point-view svg')]) {
+      await assertScientificYTicksClear(plot);
+    }
+  }
+});
+
 test('fit and residual use independent SVG viewports with fit windows confined to the main plot', async t => {
   const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
   await page.locator('[data-curve="原始谱"]').waitFor();
@@ -1321,6 +1358,53 @@ test('fit and residual use independent SVG viewports with fit windows confined t
   await page.mouse.move(to.x, to.y, {steps:6}); await page.mouse.up();
   assert.equal(await main.locator('.fit-window-boundary').first().getAttribute('x1'), before);
   assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
+});
+
+test('a captured fit-window drag stops editing below the fit frame, including on release', async t => {
+  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+  const main = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  const handle = main.locator('[data-window="0"][data-side="0"]');
+  await handle.waitFor(); await main.press('Enter');
+  const start = await svgPoint(main, 48 + 40/200*570, 120);
+  const inside = await svgPoint(main, 48 + 50/200*570, 120);
+  const outside = await svgPoint(residual, 480, 80);
+  await page.mouse.move(start.x,start.y); await page.mouse.down(); await page.mouse.move(inside.x,inside.y);
+  const lastInside = Number(await handle.getAttribute('aria-valuenow'));
+  assert.ok(Math.abs(lastInside + 50) < 0.1);
+  await page.mouse.move(outside.x,outside.y);
+  assert.equal(Number(await handle.getAttribute('aria-valuenow')), lastInside, 'Moving over residual must not edit the fit');
+  await page.mouse.up();
+  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
+  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]), lastInside);
+  assert.equal(requests.filter(([m,url]) => m === 'PATCH' && url.endsWith('/params')).length, 1);
+});
+
+test('residual pixels stay independent of the fit layer after an extreme model redraw', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
+  const main = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  await residual.locator('[data-curve="残差"]').waitFor({state:'attached'});
+  await page.route('**/api/nodes/align/spectrum', async route => {
+    const x = [-100,-75,-50,-25,0,25,50,75,100], fit = x.map((_,i) => i%2 ? 1e12 : -1e12);
+    await route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV', note:'Extreme model fixture',
+      curves:{'原始谱':x.map(Math.abs), '拟合谱':fit, '残差':fit.map((v,i) => Math.abs(x[i])-v)}}});
+  });
+  await page.evaluate(() => document.querySelector('.spectrum-view').previewWindows([[-50,-20],[20,50]]));
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('Extreme model fixture'));
+  for (const zoomed of [false,true]) {
+    if (zoomed) await main.press('Enter');
+    const before = await residual.screenshot();
+    // Compare actual browser pixels, not path attributes or bounding boxes. Hiding all
+    // fit ink leaves layout, the residual, and any overflow from other elements unchanged.
+    await main.evaluate(svg => { svg.style.visibility = 'hidden'; });
+    const withoutFit = await residual.screenshot();
+    await main.evaluate(svg => { svg.style.visibility = ''; });
+    assert.ok(before.equals(withoutFit), `Fit ink painted into residual (zoom=${zoomed})`);
+  }
+  const verticalLines = await residual.locator('path').evaluateAll(paths => paths.filter(path => {
+    const bounds = path.getBBox(), frame = path.ownerSVGElement.querySelector('.plot-frame').getBBox();
+    return bounds.width === 0 && bounds.height >= frame.height;
+  }).length);
+  assert.equal(verticalLines, 0, 'No full-height vertical lines that look like fit boundaries below matching energy ticks');
 });
 
 for (const viewport of [{width:1366,height:768}, {width:640,height:720}]) {
@@ -1364,8 +1448,47 @@ for (const viewport of [{width:1366,height:768}, {width:640,height:720}]) {
   });
 }
 
-test('enlargement without HAADF or residual keeps a single full-width live spectrum', async t => {
-  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+test('a paused ExpPoly4 fit keeps the residual pane through missing, valid and all-null responses', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    Object.assign(state.nodes[1], {block_id:'zlp_exppoly4', unavailable:true, status:'needs_review'});
+  }, 'root');
+  const raw = [2,10,4], result = {indices:{y:17,x:92}, axes:[], x:[-100,0,100], energy_unit:'meV',
+    haadf:{data_url:figure('guide').data_url,width:100,height:40,x_axis:'x',y_axis:'y'}};
+  const samples = [
+    {note:'拟合暂停 / 未配置，仅显示原谱',curves:{'原始谱':raw}},
+    {note:'有效拟合',curves:{'原始谱':raw,'拟合谱':[1,8,6],'残差':[1,2,-2]}},
+    {note:'局部缺测',curves:{'原始谱':raw,'拟合谱':[null,null,null],'残差':[null,null,null]}},
+  ];
+  let sample = 0;
+  await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{...result,...samples[sample]}}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const main = page.locator('.local-spectrum-plot'), lower = page.locator('.local-residual-plot');
+  const waitForSample = () => page.waitForFunction(note => document.querySelector('.spectrum-status').textContent.includes(note), samples[sample].note);
+  await waitForSample();
+  for (const zoom of [false,true]) {
+    if (zoom) await lower.press('Enter');
+    assert.equal(await lower.isVisible(), true, 'Missing fit result must not collapse the residual pane');
+    const heights = async () => [(await main.boundingBox()).height,(await lower.boundingBox()).height];
+    const initial = await heights();
+    assert.ok(initial.every(h=>h>0));
+    for (sample of [1,2,0]) {
+      await page.evaluate(()=>document.querySelector('.spectrum-view').refresh()); await waitForSample();
+      assert.deepEqual(await heights(), initial, 'Changing fit availability must not resize either plot');
+      assert.equal(await main.locator('[data-curve="原始谱"]').count(),1);
+      assert.equal(await lower.locator('[data-curve="残差"]').count(),sample===1?1:0);
+      assert.equal(await lower.locator('.residual-notice').isVisible(),sample!==1);
+      assert.equal(await main.locator('.fit-window-boundary').count(),4);
+      assert.equal(await lower.locator('.fit-window-boundary').count(),0);
+    }
+  }
+  await page.keyboard.press('Escape');
+});
+
+test('non-fit enlargement without HAADF or residual keeps a single full-width live spectrum', async t => {
+  const {page, requests} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[1], {block_id:'zlp_energy_align',spectrum_preview:true});
+  });
   await page.locator('[data-curve="原始谱"]').waitFor();
   await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
     indices:{}, axes:[], x:[-1,0,1], energy_unit:'meV', curves:{'原始谱':[1,2,1]}, note:'Single spectrum fixture',
@@ -1536,6 +1659,7 @@ test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexe
   assert.equal(await page.locator('.spectrum-position-controls input').count(), 2);
   assert.match(await map.locator('.plot-x-label').textContent(), /meV/);
   assert.match(await map.locator('.plot-y-label').textContent(), /q.*1\/Å/);
+  await assertScientificYTicksClear(map);
   assert.equal(await map.locator('.eq-map-colorbar').count(), 1);
   const before = await map.locator('.eq-map-raster').getAttribute('href');
   const image = page.getByRole('img', {name:'HAADF 局部谱位置图'});

@@ -10,6 +10,11 @@
   const clone = value => (value || []).map(pair => pair.slice());
   const nice = value => Number(value.toPrecision(8));
   const number = value => value === 0 ? '0' : Math.abs(value) >= 1e4 || Math.abs(value) < .001 ? value.toExponential(1) : String(Number(value.toPrecision(5)));
+  // Leave a fixed gutter for signed scientific ticks (e.g. -1.0e-105).
+  // Widen both viewBoxes to the left without moving the aligned energy axes or drag targets.
+  const spectrumLeft = -52;
+  const spectrumViewBox = height => `${spectrumLeft} 0 ${640 - spectrumLeft} ${height}`;
+  const verticalLabel = (x, y) => ({transform:`rotate(-90 ${x} ${y})`, class:'plot-y-label'});
   function ticks(lo, hi, count = 5) {
     const rough = (hi - lo) / count, power = 10 ** Math.floor(Math.log10(rough));
     const step = [1, 2, 5, 10].find(v => v * power >= rough) * power;
@@ -19,6 +24,8 @@
   }
   function create(node, onWindows, toolbar) {
     const box = el('section', 'spectrum-view');
+    // The layout belongs to the node, not to the success of an individual position/fit.
+    const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
     const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
     const guide = el('p', 'spectrum-guide', outputView ?
       '处理后网格 · 拖动 HAADF 光标查看该位置的 EELS。' : node.block_id === 'ingest_synchronized' ?
@@ -31,12 +38,17 @@
     const imageBox = el('div', 'haadf-point-view');
     const image = sv('svg', { role: 'img', 'aria-label': 'HAADF 局部谱位置图' });
     imageBox.appendChild(image);
-    const spectrum = sv('svg', { viewBox: '0 0 640 360', role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS、拟合谱及绝对能量拟合窗' });
+    const spectrum = sv('svg', { viewBox: spectrumViewBox(360), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS、拟合谱及绝对能量拟合窗' });
     spectrum.classList.add('local-spectrum-plot');
-    const residual = sv('svg', { viewBox: '0 0 640 180', role: 'img', overflow: 'hidden', hidden: '', 'aria-label': '局部 EELS 有符号残差' });
+    const residual = sv('svg', { viewBox: spectrumViewBox(180), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS 有符号残差' });
     residual.classList.add('local-residual-plot');
     const clipPrefix = 'local-spectrum-clip-' + nextClip++;
-    const spectrumBox = el('div','spectrum-panel'); spectrumBox.append(spectrum, residual);
+    // Clip at the HTML panes too: no SVG paint (including during a drag or resize)
+    // belongs in the sibling plot. Keep the toolbar outside both paint boundaries.
+    const mainPane = el('div', 'spectrum-plot-pane'), residualPane = el('div', 'spectrum-plot-pane residual-pane');
+    mainPane.append(spectrum); residualPane.append(residual); residualPane.hidden = true;
+    const spectrumBox = el('div','spectrum-panel'); spectrumBox.append(mainPane, residualPane);
+    const rawTop = 33, rawBottom = 290;
     plots.append(imageBox, spectrumBox);
     for (const fig of node.linked_figures || []) {
       const host = fig.slot_id === 'linked_haadf' ? imageBox : spectrumBox;
@@ -120,7 +132,9 @@
       const signature = JSON.stringify(geometry);
       if (imageSource === data_url && imageSignature === signature) { mark(); return; }
       imageSource = data_url; imageSignature = signature;
-      image.setAttribute('viewBox', `${-font * 4.5} ${-font * 2.7} ${w + font * 10} ${height + font * 8}`);
+      // HAADF uses pixel coordinates, so its gutter scales with its tick font.
+      const yLabelX = -font * 7, left = yLabelX - font * 1.2, right = w + font * 5.5;
+      image.setAttribute('viewBox', `${left} ${-font * 2.7} ${right - left} ${height + font * 8}`);
       const raster = sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' });
       image.replaceChildren(raster);
       const label = (x, y, value, attrs = {}) => { const n = sv('text', {x,y,'font-size':font,'text-anchor':'middle',fill:'#3f3f46',...attrs}); n.textContent=value; image.appendChild(n); };
@@ -133,10 +147,10 @@
       }
       for (const index of [...new Set([0, Math.floor((h.height - 1) / 2), h.height - 1])]) {
         const y = (index + .5) * height / h.height, c = h.y_coord || {offset:0,scale:1};
-        label(-font/2,y+font/3,number(c.offset+index*c.scale),{'text-anchor':'end'});
+        label(-font/2,y+font/3,number(c.offset+index*c.scale),{'text-anchor':'end', class:'plot-y-tick'});
       }
       label(w/2,height+font*3.4,h.x_label || `${h.x_axis} (px)`);
-      label(-font*3.4,height/2,h.y_label || `${h.y_axis || '行'} (px)`,{transform:`rotate(-90 ${-font*3.4} ${height/2})`});
+      label(yLabelX,height/2,h.y_label || `${h.y_axis || '行'} (px)`,verticalLabel(yLabelX,height/2));
       if(h.color_stops?.length){
         const id='haadf-color-'+node.node_id, defs=sv('defs'), gradient=sv('linearGradient',{id,x1:0,y1:1,x2:0,y2:0});
         h.color_stops.forEach((rgb,i)=>gradient.appendChild(sv('stop',{offset:i/(h.color_stops.length-1),'stop-color':`rgb(${rgb.map(v=>Math.round(v*255)).join(',')})`})));
@@ -198,7 +212,8 @@
       };
       axisTicks(h.width, h.x_coord, true); axisTicks(h.height, h.y_coord, false);
       label(left + width / 2, 330, h.x_label, {class:'plot-x-label'});
-      label(16, top + height / 2, h.y_label, {transform:`rotate(-90 16 ${top + height / 2})`, class:'plot-y-label'});
+      const yLabelX = -14, yMid = top + height / 2;
+      label(yLabelX, yMid, h.y_label, verticalLabel(yLabelX, yMid));
       const id = 'eq-color-' + node.node_id, defs = sv('defs');
       const gradient = sv('linearGradient', {id, x1:0, y1:1, x2:0, y2:0});
       h.color_stops.forEach((rgb, i) => gradient.appendChild(sv('stop', {
@@ -209,25 +224,32 @@
       label(584, top + height, number(h.color_limits[0]), {'text-anchor':'start'});
       label(580, top + height + 34, h.color_label);
     }
+    const text = (target, x, y, value, attrs={}) => {const n=sv('text',{x,y,fill:'#3f3f46','font-size':10,'text-anchor':'middle',...attrs});n.textContent=value;target.appendChild(n);return n;};
+    function resetResidualPane(visible, message = '') {
+      residual.replaceChildren(); residualPane.hidden = !visible;
+      spectrumBox.classList.toggle('has-residual', visible);
+      if (!visible) return;
+      text(residual,333,17,'局部 EELS · 有符号残差',{'font-weight':'bold',class:'plot-title'});
+      if (message) text(residual,333,80,message,{class:'residual-notice'});
+    }
     function drawSpectrum() {
       if (!data) return;
-      const hasResidual = !data.eq_map && Object.hasOwn(data.curves || {}, '残差');
-      residual.replaceChildren(); residual.toggleAttribute('hidden', !hasResidual);
-      spectrumBox.classList.toggle('has-residual', hasResidual);
+      spectrum.replaceChildren();
       spectrum.classList.toggle('local-eq-map', !!data.eq_map);
       spectrum.setAttribute('aria-label', data.eq_map ? '局部 E–q 强度图' : '局部 EELS、拟合谱及绝对能量拟合窗');
-      if (data.eq_map) { drawMomentumMap(); return; }
-      if (data.x.filter(Number.isFinite).length < 2) return;
+      if (data.eq_map) { resetResidualPane(false); drawMomentumMap(); return; }
+      if (data.x.filter(Number.isFinite).length < 2) { resetResidualPane(fitView, '有效能量通道不足，无法显示残差。'); return; }
       const x = data.x, [lo, hi] = domain(), px = e => 48 + (e - lo) / (hi - lo) * 570;
       const config = data.display || {}, factor = config.x_factor ?? 1, unit = config.energy_unit || data.energy_unit;
       const scale = config.scale || 'linear', curves = data.curves;
       const transform = (value, isResidual = false) => scale === 'asinh' ? Math.asinh(value) : scale === 'log' && !isResidual ? value > 0 ? Math.log10(value) : NaN : value;
-      spectrum.replaceChildren();
-      const text = (target, x, y, value, attrs={}) => {const n=sv('text',{x,y,fill:'#3f3f46','font-size':10,'text-anchor':'middle',...attrs});n.textContent=value;target.appendChild(n);return n;};
+      const selected = values => (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=lo&&x[i]<=hi);
+      const residualValues = selected(curves['残差']), hasFit = curves['拟合谱']?.some(Number.isFinite);
+      resetResidualPane(fitView || Object.hasOwn(curves, '残差'), residualValues.length ? '' :
+        curves['残差'] ? '当前位置和显示能区内没有有效残差。' : '暂无拟合残差，请查看下方拟合状态。');
       const title = draftWindows !== null ? previewPending ? '局部 EELS · 正在预拟合（未更新下游）' : '局部 EELS · 临时预拟合（未更新下游）' :
-        '局部 EELS · 原谱 / 拟合';
+        hasFit ? '局部 EELS · 原谱 / 拟合' : '局部 EELS · 原谱';
       text(spectrum,333,17,title,{'font-weight':'bold',class:'plot-title'});
-      if (hasResidual) text(residual,333,17,'局部 EELS · 有符号残差',{'font-weight':'bold',class:'plot-title'});
       const axis = (target, values, top, bottom, isResidual=false) => {
         const finite=values.filter(Number.isFinite);let low=Math.min(...finite),high=Math.max(...finite);
         if(!finite.length){low=0;high=1;}
@@ -240,12 +262,15 @@
           text(target,43,y+3,number(scale==='log'&&!isResidual?10**value:value),{'text-anchor':'end',class:'plot-y-tick'});
         }
         for(const value of ticks(lo,hi)){
-          target.appendChild(sv('path',{d:`M${px(value)},${top}V${bottom}`,stroke:'#e4e4e7','stroke-width':.7,'pointer-events':'none'}));
+          // Keep energy ticks aligned, without apparent continuations of the fit handles in the residual.
+          const tick = isResidual ? `M${px(value)},${bottom}v3` : `M${px(value)},${top}V${bottom}`;
+          target.appendChild(sv('path',{d:tick,stroke:isResidual?'#52525b':'#e4e4e7','stroke-width':.7,'pointer-events':'none'}));
           text(target,px(value),bottom+16,number(value*factor),{class:'plot-x-tick'});
         }
         target.appendChild(sv('rect',{x:48,y:top,width:570,height:bottom-top,fill:'none',stroke:'#18181b','stroke-width':.8,'pointer-events':'none',class:'plot-frame'}));
         const label=isResidual?(config.residual_label || 'Residual (a.u.)'):(config.y_label || 'Counts / Intensity (a.u.)');
-        text(target,12,(top+bottom)/2,label+(scale==='asinh'?' · asinh':''),{transform:`rotate(-90 12 ${(top+bottom)/2})`,class:'plot-y-label'});
+        const yLabelX = spectrumLeft + 18, yMid = (top + bottom) / 2;
+        text(target,yLabelX,yMid,label+(scale==='asinh'?' · asinh':''),verticalLabel(yLabelX,yMid));
         const clipId = clipPrefix + (isResidual ? '-residual' : '-raw');
         const defs = sv('defs'), clip = sv('clipPath', {id:clipId, clipPathUnits:'userSpaceOnUse'});
         clip.appendChild(sv('rect', {x:48, y:top, width:570, height:bottom-top}));
@@ -253,30 +278,30 @@
         text(target,333,bottom+35,config.x_label || `能量损失 ΔE (${unit})`,{class:'plot-x-label'});
         return {py, clipId, target};
       };
-      const selected = values => (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=lo&&x[i]<=hi);
       // Independent SVGs and clips isolate fit overlays from signed residuals.
       // Keep the measured ZLP as the reference; model extrapolation must not flatten it.
       const rawValues=selected(curves['原始谱']).map(v=>transform(v));
-      const rawTop=33, rawBottom=290;
       const rawAxis=axis(spectrum,rawValues,rawTop,rawBottom);
-      const residualAxis=hasResidual?axis(residual,selected(curves['残差']).map(v=>transform(v,true)),33,110,true):null;
+      const residualAxis=residualValues.length?axis(residual,residualValues.map(v=>transform(v,true)),33,110,true):null;
+      const windowLayer = sv('g', {'clip-path':`url(#${rawAxis.clipId})`});
+      spectrum.appendChild(windowLayer);
       for (const [i, pair] of windows.entries()) {
         const a=Math.max(lo,pair[0]),b=Math.min(hi,pair[1]);if(a>=b)continue;
-        spectrum.appendChild(sv('rect',{x:px(a),y:rawTop,width:px(b)-px(a),height:rawBottom-rawTop,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
+        windowLayer.appendChild(sv('rect',{x:px(a),y:rawTop,width:px(b)-px(a),height:rawBottom-rawTop,class:'fit-window-band','data-window':i,'data-side':'move',fill:'#3b82f628'}));
         for(const side of [0,1])if(pair[side]>=lo&&pair[side]<=hi){
           const boundaryX=px(pair[side]);
           // Keep a generous invisible drag target around the thin, exact boundary.
-          spectrum.appendChild(sv('rect',{
+          windowLayer.appendChild(sv('rect',{
             x:boundaryX-4,y:rawTop,width:8,height:rawBottom-rawTop,class:'fit-window-handle','data-window':i,'data-side':side,
             fill:'transparent',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
             'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
-          spectrum.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:rawTop,y2:rawBottom,class:'fit-window-boundary',
+          windowLayer.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:rawTop,y2:rawBottom,class:'fit-window-boundary',
             stroke:'#2563eb','stroke-width':1,'vector-effect':'non-scaling-stroke','pointer-events':'none'}));
         }
         text(spectrum,px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
       }
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
-        if(!Object.hasOwn(curves,name))continue;
+        if(!Object.hasOwn(curves,name) || (name==='残差' && !residualAxis) || (name==='拟合谱' && !hasFit))continue;
         const isResidual=name==='残差', plot=isResidual?residualAxis:rawAxis;let d='',previous=false;
         curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?plot.py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i])&&x[i]>=lo&&x[i]<=hi;
           if(good)d+=`${previous?'L':'M'}${px(x[i])},${y} `;previous=good;});
@@ -287,13 +312,16 @@
         text(plot.target,legendX,legendY+4,extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' : extrapolated && isResidual ? '残差（显示值）' : outputView && name === '原始谱' ? '节点输出谱' : name,{'text-anchor':'start',fill:color,class:'plot-legend'});
       }
     }
-    function energy(event) { const [lo,hi]=domain();return Math.max(lo,Math.min(hi,lo+(point(event,spectrum).x-48)/570*(hi-lo))); }
+    function energy(plotX) { const [lo,hi]=domain();return Math.max(lo,Math.min(hi,lo+(plotX-48)/570*(hi-lo))); }
     function changeWindow(event) {
       if (!drag) return;
-      // A click, or pointer jitter below 3 plot units, is not an edit and must not create a manual draft.
-      if (!drag.moved && Math.abs(point(event, spectrum).x - drag.x) < 3) return;
+      // Pointer capture still delivers moves and release over the residual. Ignore those
+      // coordinates; releasing outside finishes the last edit actually made in the fit plot.
+      const p = point(event, spectrum);
+      if (p.y < rawTop || p.y > rawBottom) return;
+      if (!drag.moved && Math.abs(p.x - drag.x) < 3) return;
       drag.moved = true;
-      const delta = energy(event) - drag.start, pair = drag.pair.slice();
+      const delta = energy(p.x) - drag.start, pair = drag.pair.slice();
       const x = data.x.filter(Number.isFinite), lo = Math.min(...x), hi = Math.max(...x), epsilon = Math.abs(x[1] - x[0]) / 100;
       if (drag.side === 'move') { const d = Math.max(lo - pair[0], Math.min(hi - pair[1], delta)); pair[0] += d; pair[1] += d; }
       else if (drag.side === '0') pair[0] = Math.max(lo, Math.min(pair[1] - epsilon, pair[0] + delta));
@@ -303,7 +331,10 @@
     }
     spectrum.addEventListener('pointerdown', event => {
       const target = event.target.closest('[data-window]'); if (!target || event.button !== 0) return;
-      event.preventDefault(); document.activeElement?.blur(); const index = Number(target.dataset.window); drag = { index, side: target.dataset.side, start: energy(event), x: point(event, spectrum).x, pair: windows[index].slice(), moved: false }; spectrum.setPointerCapture(event.pointerId);
+      event.preventDefault(); document.activeElement?.blur();
+      const index = Number(target.dataset.window), {x} = point(event, spectrum);
+      drag = { index, side: target.dataset.side, start: energy(x), x, pair: windows[index].slice(), moved: false };
+      spectrum.setPointerCapture(event.pointerId);
     });
     spectrum.addEventListener('pointermove', event => { if (drag) changeWindow(event); });
     const endDrag = () => { const moved = drag.moved; drag = null; if (moved) onWindows(clone(windows), false); };
@@ -332,7 +363,12 @@
         if (!pointDrag && !pointPending) { indices = next.indices; positions.set(positionKey, { ...indices }); }
         drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
           (draftWindows !== null ? ' · 松开静止 2 秒或切换积木后，才更新后续块。' : '');
-      } catch (error) { if (error.name !== 'AbortError' && serial === sequence && box.isConnected) status.textContent = '局部谱读取失败：' + error.message; }
+      } catch (error) {
+        if (error.name !== 'AbortError' && serial === sequence && box.isConnected) {
+          status.textContent = '局部谱读取失败：' + error.message;
+          if (!data) resetResidualPane(fitView, '未能读取局部谱，暂无残差。');
+        }
+      }
       finally {
         if (controller === current) { controller = null; if (pointPending) reloadPoint(); }
       }
@@ -353,6 +389,7 @@
     box.exportIndices = () => data?.indices || {};
     box.dispose = () => { clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
     // Scheduled after the card is attached; detached cards cannot issue requests.
+    resetResidualPane(fitView, '正在读取局部谱…');
     reload(); return box;
   }
   root.SpectrumView = { create };

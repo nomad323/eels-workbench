@@ -44,8 +44,21 @@
 
 - 问题：原谱、拟合谱与残差仍在同一个 SVG 内；选窗色带、边界和拖动命中区使用跨越上下谱区的高度，因而延伸进残差。原放大样式只显示所点图，隐藏另一张 HAADF / EELS 联动图。
 - `static/js/spectrum-view.js` 将原谱 / 拟合谱和有符号残差分为两个独立 SVG，各有坐标轴、图框、图例、纵轴定标、曲线裁切与视口溢出限制；保留共同且对齐的能量显示范围。选窗仅挂在主谱 SVG，拖动残差不会修改窗口；主谱仍按实测谱定标，不让越界模型撑大纵轴。
-- `static/styles/index.css` 将独立谱图纵向排布；双击或 Enter 任一 HAADF / EELS / 残差图，均在同一放大视图保留 HAADF 与对应位置 EELS，拟合时包含残差。保留拖点更新、选窗平移 / 缩放、方向键、Esc / 按钮关闭及焦点返回；同节点重绘继续保留放大和草稿。无 HAADF 时不留空列，无残差或 E–q 导入时不显示空残差图。科学算法、数组、2 秒正式提交规则及导出图件语义不变。
+- `static/styles/index.css` 将独立谱图纵向排布；双击或 Enter 任一 HAADF / EELS / 残差图，均在同一放大视图保留 HAADF 与对应位置 EELS，拟合时包含残差。保留拖点更新、选窗平移 / 缩放、方向键、Esc / 按钮关闭及焦点返回；同节点重绘继续保留放大和草稿。无 HAADF 时不留空列；普通单谱或 E–q 导入无需残差面板。拟合节点缺少结果时的布局见下方复查。科学算法、数组、2 秒正式提交规则及导出图件语义不变。
 - 验证：新增独立视口 / 选窗隔离与桌面、窄屏联动放大共 **3 项回归在修复前均失败、修复后通过**；另增无 HAADF / 无残差的单谱放大检查。相关前端选择检查共 **42 项通过**（`node --test --test-name-pattern='fit|Fit|windows|HAADF|spectrum|EELS|q-axis|q-E-only|linked plots|linked enlargement|linked geometry' tests/test_layout.cjs`，使用已有 Playwright）。覆盖 linear / asinh / log 越界裁切、轴对齐、HAADF 连续拖动、E–q 导入、窗口延迟提交 / 失败重试 / 重绘及交互放大。`tests.test_spectrum_preview`、`tests.test_result_previews` 与 `WorkflowHTTPTests.test_local_spectrum_endpoint_and_absolute_background_windows`、`WorkflowHTTPTests.test_momentum_import_endpoint_returns_local_eq_map_without_mutating_workflow` 共 **25 项通过**；修改的 JavaScript / 测试语法检查和 `git diff --check` 通过。均为本机模拟接口或临时合成数据，未验证用户运行会话 / 实验数组，未重启服务。
+
+### 复查：跨图拖动与实际绘制
+
+两个 SVG 已分开，但主谱捕获指针后，旧逻辑只看 x：从主谱拖到残差仍能移动窗口并在释放时提交错误位置。此外，残差自己的纵向网格线与上方窗口边界同能量时容易混淆。在 Chromium 合成用例中复现了跨区编辑；普通和放大模式下，隐藏主谱前后的残差截图原本就相同，未在该用例复现模型像素溢出。
+
+- `static/js/spectrum-view.js`、`static/styles/index.css`：两个 SVG 各放入独立、限制绘制范围的 HTML 面板；选窗色带、线及命中区整体裁切到主谱轴框。移出主谱纵向范围后不再编辑，外部释放只结束最后一次框内编辑。残差保留短能量刻度、横网格和独立纵轴，不画贯穿图高的竖网格。`static/index.html` 更新这两个资源的版本地址。
+- `tests/test_layout.cjs` 新增跨区拖动/提交及极端模型重绘时的残差像素比较、竖线检查；相关 45 项通过。另用 `WorkflowHTTPTests` 的临时服务、合成数据及 Chromium 实际访问 Power-law 拟合节点（未模拟 API）：普通及放大时隐藏主谱均未改变残差截图；放大后跨区释放，正式提交保留最后框内端点。未操作用户的运行会话或实验数据。
+
+### 复查：暂停拟合不应收起残差面板
+
+- 原因：局部预览在拟合暂停 / 未配置时可只返回原谱。原查看器按响应中是否有 `curves['残差']` 决定下图是否可见，并相应变更主图高度；这不是选窗线溢出。
+- `static/js/spectrum-view.js` 根据节点的 `primary_windows` 参数契约 / 窗口编辑器保留两张图；无结果或当前显示区没有有限残差时，在下图提示，不绘制曲线、旧图例或虚构的零值。有效结果在同一面板恢复。普通查看和联动放大使用同一规则；非拟合单谱和 E–q 图不额外占位。
+- `tests/test_layout.cjs` 新增 ExpPoly4 暂停、有效、全缺测及切回暂停的等高检查，修复前复现下图隐藏；46 项相关前端检查通过。另用临时真实 HTTP 服务、合成输入和 Chromium 复核 ExpPoly4：正式响应仅原谱时下图保留，放大后有效局部预拟合和切回正式暂停状态均不改变两图高度。未更改拟合参数、模型或科学数据处理规则。
 
 ## 拟合窗延迟提交回退修复
 
