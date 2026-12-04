@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import operator
 import numpy as np
 
+from ..fit_jobs import fit_checkpoint
 from .large_arrays import empty_output
 
 
@@ -14,6 +15,7 @@ _TILE_VALUES = 65536
 
 
 def _spectrum_tiles(shape):
+    fit_checkpoint()
     size = shape[-1]
     for axis in reversed(range(len(shape) - 1)):
         span = max(1, _TILE_VALUES // max(1, size))
@@ -21,6 +23,7 @@ def _spectrum_tiles(shape):
             suffix = (slice(None),) * (len(shape) - axis - 2)
             for prefix in np.ndindex(shape[:axis]):
                 for start in range(0, shape[axis], span):
+                    fit_checkpoint()
                     yield prefix + (slice(start, start + span),) + suffix
             return
         size *= shape[axis]

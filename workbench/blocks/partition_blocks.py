@@ -133,6 +133,9 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     v = np.atleast_2d(valid)
     cuts = []
     try:
+        if params.get('connected', True):
+            from ..kernels.nan_lines import require_contiguous
+            require_contiguous(pkt, plane, "连通分区（可关闭四邻接）")
         labels,cuts = assign_regions(np.atleast_2d(score),v,np.atleast_2d(base),k,{**params,'method':method})
     except ValueError as exc:
         # Remain editable even when the support geometry cannot satisfy k,
@@ -187,6 +190,7 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     if len(grid) == 1:
         grid.insert(0, dict(axis='行', size=1, offset=0., scale=1., unit='px'))
     meta['partition_grid'] = grid
+    meta['partition_haadf_guide'] = h is not None
     meta["partition_cuts"] = cuts
     meta["unavailable"] = not (labels >= 0).any()
     meta["partition_count"] = k
@@ -217,16 +221,18 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
     if isinstance(label_map, np.ndarray) and label_map.ndim == 2:
         display_map = np.where(label_map >= 0, label_map + 1.0, np.nan)
         base_img = pkt.meta["partition_guide"]
+        haadf_guide = pkt.meta['partition_haadf_guide']
         y, x = pkt.meta['partition_grid']
-        grid = {f'{dim}_vals': c['offset'] + np.arange(c['size']) * c['scale'] for dim,c in [('x',x),('y',y)]}
+        grid = {f'{dim}_vals': np.asarray(c['values']) if 'values' in c else c['offset'] + np.arange(c['size']) * c['scale']
+                for dim,c in [('x',x),('y',y)]}
         grid.update({f'{dim}_label': f"{c['axis']} ({c['unit']})" for dim,c in [('x',x),('y',y)]})
         figs.append(
             make_image_figure(
                 base_img,
                 slot_id="partition_haadf_overlay",
                 title=f"分区空间分布叠加图 ({pkt.sample_id})",
-                cmap="magma" if pkt.haadf is not None else "viridis",
-                overlay_mask=display_map, **grid,
+                cmap="magma" if haadf_guide else "viridis",
+                overlay_mask=display_map, local_origin=haadf_guide, **grid,
             )
         )
         figs.append(
@@ -234,7 +240,7 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
                 display_map,
                 slot_id="partition_mask_map", **grid,
                 title=f"离散分区编号掩膜 (k={pkt.meta.get('partition_count', 3)})",
-                cmap="viridis",
+                cmap="viridis", local_origin=haadf_guide,
             )
         )
 

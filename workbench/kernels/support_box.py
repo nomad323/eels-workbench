@@ -17,7 +17,7 @@ def trim_support(pkt, valid, plane):
         lo, hi = int(used[0]), int(used[-1]) + 1
         if lo or hi != valid.shape[i]:
             bounds[axis] = slice(lo, hi)
-            coords.setdefault(axis, AxisCoord(1., 0., 'px')).offset += lo * coords[axis].scale
+            coords[axis] = coords.get(axis, AxisCoord(1., 0., 'px')).selected(valid.shape[i], bounds[axis])
     def cut(array, axes):
         return array[tuple(bounds.get(a, slice(None)) for a in axes)]
     if not bounds:

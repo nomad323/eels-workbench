@@ -143,6 +143,10 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
             color_stops:[[.267,.005,.329],[.993,.906,.144]], color_label:'asinh scaled'},
           haadf:axes.includes('x') && axes.includes('y') ? result.haadf : null};
       }
+    } else if (url.endsWith('/fit-jobs')) {
+      result = {token:'fixture-job'};
+    } else if (url.includes('/fit-jobs/')) {
+      result = {ok:true};
     } else if (url.endsWith('/params')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
       Object.assign(node.params_values, body.params);
@@ -251,6 +255,16 @@ test('linked geometry plots replace duplicate images and export from the display
   assert.equal(await page.locator('.geometry-editor').count(),0);
   assert.equal(await page.locator('.fig-item .fig-img').count(),1);
   assert.equal(await page.locator('.fig-item').getAttribute('data-slot-id'),'haadf_shift_trace');
+  await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
+    indices:{y:0,x:1}, axes:[{name:'y',size:3,value:0},{name:'x',size:3,value:1}], x:[0,1], curves:{'原始谱':[1,2]},
+    note:'packed grid', haadf:{data_url:figure('haadf').data_url,width:3,height:3,x_axis:'x',y_axis:'y',
+      x_coord:{offset:40,scale:-2,unit:'nm',values:[40,34,32]},y_coord:{offset:-7,scale:.5,unit:'nm'}}
+  }}));
+  await page.evaluate(()=>document.querySelector('.spectrum-view').refresh());
+  const haadf = page.locator('.haadf-point-view');
+  await haadf.getByText('HAADF · 缺口已折叠').waitFor();
+  assert.deepEqual((await haadf.locator('.plot-x-tick').allTextContents()).map(Number),[0,6,8]);
+  assert.deepEqual((await haadf.locator('.plot-y-tick').allTextContents()).map(Number),[1,.5,0]);
   const path='**/figures/linked_eels/export?*';
   await page.route(path,route=>route.fulfill({body:'synthetic export'}));
   const request=page.waitForRequest(r=>r.url().includes('/figures/linked_eels/export?'));
@@ -264,8 +278,13 @@ test('freehand region uses cropped raster coordinates even with viewport letterb
   const {page}=await openFixture(t,undefined,state=>{
     Object.assign(state.nodes[3],{block_id:'auto_partition',geometry_editor:true,params_values:{method:'manual',n_regions:2}});
   },'root');
+  await page.route('**/api/nodes/partition/geometry-editor', route => route.fulfill({json:{
+    shape:[36,48], image:figure('guide').data_url, cuts:[.5], haadf_guide:true,
+    grid:[{axis:'y',size:36,offset:-7,scale:.5,unit:'nm'},{axis:'x',size:48,offset:100,scale:-2,unit:'nm'}],
+  }}));
   await page.locator('.workflow-node[data-node-id="partition"]').click();
   const svg=page.locator('.geometry-editor svg');await svg.waitFor();
+  assert.match(await page.locator('.geometry-editor p').textContent(),/左下为原点.*y: 0…17\.5 nm；x: 0…94 nm/);
   await svg.evaluate(el=>{el.style.width='340px';el.style.height='130px';});await svg.scrollIntoViewIfNeeded();
   const points=await svg.locator('g').evaluate(g=>[[.1,.1],[.8,.1],[.8,.7],[.1,.7]].map(([x,y])=>{
     const p=new DOMPoint(x,y).matrixTransform(g.getScreenCTM());return [p.x,p.y];}));
@@ -1612,6 +1631,10 @@ test('HAADF marker selects a local spectrum while point requests never mutate sc
   await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=5, x=8'));
   assert.match(await page.locator('.haadf-marker').getAttribute('transform'), /8.5,5.5/);
   assert.notEqual(await page.locator('[data-curve="原始谱"]').getAttribute('d'),before);
+  const lowerLeft = await svgPoint(image,.5,35.5);
+  await page.mouse.click(lowerLeft.x,lowerLeft.y);
+  await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=35, x=0'));
+  assert.equal(await page.locator('.haadf-marker').getAttribute('transform'),'translate(0.5,35.5)');
   assert.equal(requests.filter(([m,url]) => m==='PATCH' && url.endsWith('/params')).length,0);
   assert.equal(await page.locator('[data-curve]').count(),3);
   assert.equal(await page.locator('.haadf-point-view').isVisible(),true);
@@ -1666,6 +1689,8 @@ test('slow HAADF previews stay single-flight and retain only the latest pending 
   await move(15, 12); await page.waitForTimeout(110);
   await move(30, 22); await page.waitForTimeout(110);
   assert.equal(held.length, 1, 'Pointer moves must not abort or overlap a slow preview');
+  assert.deepEqual(await page.locator('.spectrum-view').evaluate(v => v.exportIndices()), {y:18,x:24},
+    'The displayed curve still belongs to the last response, not the moving cursor');
   const secondArrival = nextRoute();
   await first.fallback();
   await page.waitForFunction(() => document.querySelector('.spectrum-status').textContent.includes('y=10, x=10'));
@@ -1842,7 +1867,7 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   assert.equal(await page.locator('.fit-window-band').count(),2);
 });
 
-test('dragging only requests local previews; descendants update once after release and two seconds idle', async t => {
+test('dragging only requests local previews; the full fit starts once on pointer release without an idle delay', async t => {
   const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
   const previews=[];page.on('request',req=>{if(req.url().endsWith('/spectrum'))previews.push(req.postDataJSON());});
   await page.locator('[data-curve="原始谱"]').waitFor();
@@ -1853,10 +1878,55 @@ test('dragging only requests local previews; descendants update once after relea
   assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
   assert.ok(previews.some(body=>Array.isArray(body.primary_windows)));
   assert.equal(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0]),-60);
-  await page.mouse.up();await page.waitForTimeout(900);
-  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  const patch = page.waitForRequest(req => req.method() === 'PATCH', {timeout:1200});
+  await page.mouse.up(); await patch;
   await page.waitForFunction(()=>Math.abs(APP_STATE.nodes[1].params_values.primary_windows[0][0]+50)<.1);
   assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
+});
+
+test('continuous fit-window movement renders slow single-flight previews before release', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  const svg = page.locator('.local-spectrum-plot'); await svg.locator('.fit-window-band').first().waitFor();
+  let active=0, peak=0, responses=0;
+  await page.route('**/align/spectrum', async route => {
+    peak=Math.max(peak,++active);
+    await new Promise(resolve => setTimeout(resolve,100));
+    await route.fallback(); --active; ++responses;
+  });
+  const from=await svgPoint(svg,219,140), to=await svgPoint(svg,262,140);
+  await page.mouse.move(from.x,from.y); await page.mouse.down();
+  await page.mouse.move(to.x,to.y,{steps:60});
+  assert.ok(responses >= 2); assert.equal(peak,1);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  await page.mouse.up();
+  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
+});
+
+test('HAADF drag pauses and resumes the same full fit, while changing EELS windows cancels it', async t => {
+  const {page} = await openFixture(t,undefined,linkedSpectrum);
+  let first, patches=0; const actions=[];
+  await page.route('**/align/params', route => ++patches===1 ? (first=route, undefined) : route.fallback());
+  await page.route('**/align/fit-jobs/*', async route => {
+    const {action,sequence} = route.request().postDataJSON(); actions.push([action,sequence,route.request().url()]);
+    await route.fulfill({json:{ok:true}});
+    if (action==='cancel') await first.fulfill({json:{cancelled:true}});
+  });
+  const arrival = page.waitForRequest(req=>req.method()==='PATCH');
+  await dragFitWindow(page); await arrival;
+  const im=page.locator('.haadf-point-view svg'), at=await svgPoint(im,7.5,5.5);
+  await page.mouse.move(at.x,at.y); await page.mouse.down();
+  await page.waitForFunction(()=>document.querySelector('.spectrum-status').textContent.includes('y=5, x=7'));
+  assert.equal(actions[0][0],'pause');
+  assert.ok(await page.evaluate(()=>FIT_WINDOW_UPDATES.get('align').running!==null));
+  const resume = page.waitForRequest(req=>req.url().includes('/fit-jobs/') && req.postDataJSON().action==='resume');
+  await page.mouse.up(); await resume;
+  assert.equal(patches,1);
+  await dragFitWindow(page,-30,-25);
+  await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
+  assert.deepEqual(actions.map(a=>a[0]),['pause','resume','cancel']);
+  assert.equal(new Set(actions.map(a=>a[2])).size,1);
+  assert.equal(patches,2);
+  assert.ok(Math.abs(await page.evaluate(()=>APP_STATE.nodes[1].params_values.primary_windows[0][0])+45)<.1);
 });
 
 async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
@@ -1905,7 +1975,6 @@ test('fit draft survives an older response while its commit is queued and a newe
   Object.assign(first.nodes[1].params_values, firstPatch);
   first.nodes[1].window_editor.primary = firstPatch.primary_windows;
   await patches[1].fulfill({json:{state:first}});
-  await page.waitForFunction(() => !FIT_WINDOW_UPDATES.get('align')?.running);
   await assertFitDraft(page, -45);
   await page.waitForFunction(() => !!FIT_WINDOW_UPDATES.get('align')?.running);
   // running marks queued work before Playwright has necessarily routed HTTP.
@@ -1923,13 +1992,16 @@ test('fit draft survives an older response while its commit is queued and a newe
   assert.ok(Math.abs(Number(await page.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow')) + 45) < .1);
 });
 
-test('fit draft survives a full node redraw before the idle deadline', async t => {
-  const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
+test('fit draft survives a full node redraw during the immediate commit', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
+  let unblock;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  await page.route('**/align/params', async route => { await gate; await route.fallback(); });
   await dragFitWindow(page);
   await page.evaluate(() => applyState(structuredClone(APP_STATE)));
   await page.locator('[data-curve="原始谱"]').waitFor();
   await assertFitDraft(page, -50);
-  assert.equal(requests.filter(([m]) => m === 'PATCH').length, 0);
+  unblock();
   await page.waitForFunction(() => !FIT_WINDOW_UPDATES.has('align'));
   assert.ok(Math.abs(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows[0][0]) + 50) < .1);
 });
@@ -2082,8 +2154,10 @@ test('single-figure export recovers after an earlier reported write failure', as
 
 test('a failed current fit blocks Play until its draft is successfully retried', async t => {
   const {page, requests} = await openFixture(t, undefined, linkedSpectrum);
-  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic current fit failure'}}), {times:1});
+  // Release now commits immediately. Keep failing through the first explicit Play retry.
+  await page.route('**/api/nodes/align/params', route => route.fulfill({status:400,json:{detail:'synthetic current fit failure'}}), {times:2});
   await dragFitWindow(page);
+  await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed);
   await page.locator('#btn-play').click();
   await page.waitForFunction(() => FIT_WINDOW_UPDATES.get('align')?.failed && !document.getElementById('btn-play').disabled);
   assert.equal(requests.filter(([,url]) => url === '/api/play').length, 0);
@@ -2319,6 +2393,9 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),'spectrum');
   assert.equal(await page.evaluate(el=>el===document.querySelector('.local-spectrum-plot'),original),true);
   assert.ok(await svg.evaluate(el=>el.getScreenCTM().a) > smallScale * 1.5, 'The plotted content is enlarged, with space retained for HAADF');
+  let unblock;
+  const gate = new Promise(resolve => { unblock = resolve; });
+  await page.route('**/align/params', async route => { await gate; await route.fallback(); });
   await dragFitWindow(page);
   await assertFitDraft(page,-50);
   await page.evaluate(()=>applyState(structuredClone(APP_STATE)));
@@ -2328,6 +2405,7 @@ test('interactive spectrum double-click enlarges the live SVG and keeps window d
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.spectrum-view').getAttribute('data-zoom'),null);
   assert.equal(await svg.evaluate(el=>el===document.activeElement),true);
+  unblock();
   await page.waitForFunction(()=>!FIT_WINDOW_UPDATES.has('align'));
 });
 

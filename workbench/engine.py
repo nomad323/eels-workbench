@@ -12,7 +12,9 @@ import numpy as np
 from threading import RLock
 
 from .block_spec import BLOCK_REGISTRY, BlockResult
+from .fit_jobs import fit_checkpoint
 from .kernels.large_arrays import float64_input
+from .kernels.nan_lines import SpatialGridGap, pretrim_indices, trim_nan_lines
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
 from .spectrum_preview import OUTPUT_VIEWERS, supports_preview
@@ -59,6 +61,7 @@ class WorkbenchEngine:
         self.export_settings = {"image_format": "png", "data_format": "npy"}
         self.recipe_filename = None
         self._lock = RLock()
+        self._graph_revision = 0
 
     @contextmanager
     def _transaction(self):
@@ -68,6 +71,7 @@ class WorkbenchEngine:
                         dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename)
             try:
                 yield
+                self._graph_revision += 1
             except Exception:
                 (self.nodes, self.node_order, self.cached_packets, self.cached_results,
                  self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename) = snapshot
@@ -149,6 +153,7 @@ class WorkbenchEngine:
                     raise ValueError(f"数据键冲突: {item.group_key}；请使用不同采集前缀后再导入，不能静默替换固定来源")
                 incoming[item.group_key] = item
             self.datasets = incoming
+            self._graph_revision += 1
 
     def _dataset_for(self, node, fallback):
         key = node.params.get("dataset_key") if BLOCK_REGISTRY[node.block_id].is_root else None
@@ -243,6 +248,8 @@ class WorkbenchEngine:
             if block_id == "cross_branch_compare" and "ref_node_id" in override_params and "ref_node_ids" not in override_params:
                 params["ref_node_ids"] = [override_params["ref_node_id"]] if override_params["ref_node_id"] else []
                 params.pop("ref_node_id", None)
+        if block_id in ("haadf_row_align", "frame_stack"):
+            params.pop("trim_empty", None)  # retired; auto-trim is part of producing the node's grid
         nid = explicit_id or f"n_{uuid.uuid4().hex[:6]}"
         if nid in self.nodes:
             raise ValueError(f"重复节点 ID: {nid}")
@@ -259,6 +266,8 @@ class WorkbenchEngine:
                 raise KeyError(f"父节点不存在: {parent_id}")
             if self.nodes[parent_id].block_id == "export_sink":
                 raise ValueError("终点是终结块，不能追加下游")
+            if block_id == "spatial_crop":
+                raise ValueError("空间裁剪块已停用；处理结果的全 NaN 行列自动裁剪")
             ok, reason = BLOCK_REGISTRY[block_id].check_compatibility(self.cached_packets.get(parent_id))
             if not ok:
                 raise ValueError(f"积木拼接防呆拦截: {reason}")
@@ -279,6 +288,8 @@ class WorkbenchEngine:
                 raise ValueError("终点连线仅用于收集图件；请在源块后追加处理，而非在收集线中插入")
             if parent.block_id == "export_sink" or child.block_id == "partition_area":
                 raise ValueError("区域输出端口不能在分区与 area 之间插入；请在 area 的下游连线插入")
+            if block_id == "spatial_crop":
+                raise ValueError("空间裁剪块已停用；处理结果的全 NaN 行列自动裁剪")
             if BLOCK_REGISTRY[block_id].is_root or block_id in ("partition_area", "export_sink"):
                 raise ValueError("连线中只能插入处理积木，导入/区域端口/终点不能作为中间步骤")
             if edge_kind == "parent":
@@ -359,12 +370,38 @@ class WorkbenchEngine:
         self.dirty_nodes.update(nid for nid in self.node_order if self.nodes[nid].block_id == "export_sink")
         self.execute_dirty()
 
+    def interactive_fit(self, node_id, params, job):
+        """Stage a complete subtree off-lock. Readers always see a complete published graph."""
+        with self._lock:
+            if (set(params) != {'primary_windows', 'window_mode'} or params['window_mode'] != 'manual' or
+                    not any(p.name == 'primary_windows' for p in BLOCK_REGISTRY[self.nodes[node_id].block_id].params)):
+                raise ValueError('交互拟合仅接受当前块的手动主拟合窗')
+            revision = self._graph_revision
+            staged = self.snapshot()  # shallow science arrays, private graph and result maps
+        info = staged.update_node_params(node_id, params)
+        # Validate / build the UI response before publishing, also outside the live graph lock.
+        fit_checkpoint()
+        state = staged.serialize_state()
+        with job.changed:
+            job.checkpoint()
+            with self._lock:
+                if revision != self._graph_revision:
+                    raise ValueError('计算期间工作流已改变，未应用过期结果；请重试')
+                self.nodes, self.node_order = staged.nodes, staged.node_order
+                self.cached_packets, self.cached_results = staged.cached_packets, staged.cached_results
+                self.dirty_nodes, self._claim_checks = staged.dirty_nodes, staged._claim_checks
+                self._graph_revision += 1
+                state['recipe_filename'] = self.recipe_filename
+        return {'update': info, 'state': state}
+
     def update_node_params(self, node_id, new_params):
         with self._transaction():
             node = self.nodes[node_id]
             if node.block_id == "cross_branch_compare" and "ref_node_id" in new_params:
                 new_params = {**new_params, "ref_node_ids": [new_params["ref_node_id"]] if new_params["ref_node_id"] else []}
                 new_params.pop("ref_node_id")
+            if node.block_id in ("haadf_row_align", "frame_stack") and "trim_empty" in new_params:
+                new_params = {k: v for k, v in new_params.items() if k != "trim_empty"}
             if node.block_id == 'auto_partition' and ('n_regions' in new_params or 'direction' in new_params):
                 new_params = {'cuts': [], **new_params}
             if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
@@ -399,7 +436,7 @@ class WorkbenchEngine:
                 raise ValueError('此节点没有分区编辑器')
             meta = self.cached_packets[node_id].meta
             image = meta['partition_guide']
-            return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'],
+            return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'], 'haadf_guide':meta['partition_haadf_guide'],
                     'image':raster_view(image,cmap='magma')['data_url'],'shape':list(image.shape)}
 
     def figure_curve_preview(self, node_id, slot_id):
@@ -426,10 +463,11 @@ class WorkbenchEngine:
             output_view = node.block_id in OUTPUT_VIEWERS
             raw = self.cached_packets[node.parent_id] if node.parent_id and not output_view else packet
             selected = select_indices(packet, indices or {})
+            raw_selected = pretrim_indices(packet, selected) if raw is not packet and not packet.meta.get('unavailable') else selected
             params = deepcopy(node.params)
             params.setdefault('haadf_cmap',params.get('cmap','magma'))
             base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id) and not output_view, params=params,
-                                    momentum_map=output_view or definition.block_id == 'ingest_synchronized',
+                                    raw_indices=raw_selected, momentum_map=output_view or definition.block_id == 'ingest_synchronized',
                                     haadf_cache=self._haadf_preview_cache)
             pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
             scope_note = "；Pearson 使用上游均谱拟合形状，再按当前位置缩放（与正式计算一致）" if pooled_pearson else ""
@@ -444,7 +482,7 @@ class WorkbenchEngine:
                 raise ValueError("此积木不支持临时拟合窗")
             if not isinstance(primary_windows, list):
                 raise ValueError("临时拟合区间须为起点/终点列表")
-            trace = raw.copy_with(data=local_curve(raw, raw.data, selected), axes=["E"],
+            trace = raw.copy_with(data=local_curve(raw, raw.data, raw_selected), axes=["E"],
                                   haadf=None, masks={}, series={}, background=None,
                                   meta={key: raw.meta[key] for key in ("source_role",) if key in raw.meta})
             ctx = {"paired_item": self._dataset_for(node, self.active_dataset),
@@ -484,6 +522,7 @@ class WorkbenchEngine:
             allowed = {"image_format": {"png", "svg"}, "data_format": DATA_FORMATS}
             if set(settings) - set(allowed) or any(value not in allowed[key] for key, value in settings.items()):
                 raise ValueError("不支持的全局导出格式")
+            self._graph_revision += 1
             self.export_settings.update(settings)
             for node in self.nodes.values():
                 if node.block_id == "export_sink":
@@ -506,6 +545,7 @@ class WorkbenchEngine:
                     node.checked_exports[slot_id] = sorted(kinds)
                 else:
                     node.checked_exports.pop(slot_id, None)
+            self._graph_revision += 1
             # Explicit use of the new controls opts terminals into the global,
             # independent image/data/PPT contract; old API clients stay legacy.
             if target is not None:
@@ -575,9 +615,25 @@ class WorkbenchEngine:
             if not defn.native_input or any(a is not None and a.dtype.kind == 'f' and a.dtype.itemsize > 8
                                             for a in (parent.data, parent.haadf)):
                 parent = _science_packet(parent)
-        output = defn.compute_fn(parent, node.params, ctx)
+        fit_checkpoint()
+        try:
+            output = defn.compute_fn(parent, node.params, ctx)
+        except SpatialGridGap as exc:
+            reason = str(exc)
+            output = parent.copy_with(meta={**parent.meta, "unavailable": True}, warnings=parent.warnings + [reason])
+            return BlockResult(output, [], {}, "needs_review", reason)
+        fit_checkpoint()
         if defn.native_input:
             output = _science_packet(output)  # includes unchanged companions and paused/pass-through results
+        if parent is not None and 'nan_line_indices' in output.meta and output.meta['nan_line_indices'] is parent.meta.get('nan_line_indices'):
+            output = output.copy_with(meta={k: v for k, v in output.meta.items() if k != 'nan_line_indices'})
+        # Align/stack finalize their own grids before returning from compute.
+        # Ingest and display-only steps do not change scientific support.
+        if (not output.meta.get('unavailable') and not defn.is_root and defn.category not in ('advisor', 'output')
+                and node.block_id not in ('spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')):
+            output = trim_nan_lines(output, node.block_id, ctx)
+        if output.meta.get('nan_line_all_missing'):
+            return BlockResult(output, [], {}, "needs_review", "; ".join(output.warnings), value_stats=ctx.get('output_value_stats'))
         if export_slots is None or defn.is_temporary:
             figures, metrics, status, reason = defn.render_fn(output, node.params, ctx)
         else:
@@ -600,6 +656,7 @@ class WorkbenchEngine:
             if not pending:
                 return recomputed
             for nid in pending:
+                fit_checkpoint()
                 node = self.nodes[nid]
                 result = self._evaluate(node, self.cached_packets, self.active_dataset, soft_incompatible=soft_incompatible)
                 self._claim_checks.pop(nid, None)
@@ -826,8 +883,6 @@ class WorkbenchEngine:
             self.update_export_settings(recipe.get("export_settings", {}))
             for raw in raw_nodes:
                 params = dict(raw.get('params',{}))
-                if raw['block_id'] in ('haadf_row_align','frame_stack'):
-                    params.setdefault('trim_empty',False)  # old recipes depend on the old grid
                 if raw['block_id']=='haadf_row_align':
                     if params.get('ref_mode') in ('boundary','manual'):
                         params['ref_mode'] = 'median_profile'

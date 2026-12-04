@@ -133,7 +133,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertEqual(frozen.nodes[sink.node_id].params["report_name"], "EELS")
         self.assertIs(frozen.cached_packets[self.root.node_id], self.engine.cached_packets[self.root.node_id])
 
-    def test_areas_preserve_cubes_masks_and_are_independent(self):
+    def test_areas_trim_empty_lines_preserve_masking_and_are_independent(self):
         part = self.partition()
         areas = [node for node in self.engine.nodes.values() if node.block_id == "partition_area"]
         self.assertEqual(len(areas), 3)
@@ -142,9 +142,13 @@ class WorkflowBlockTests(unittest.TestCase):
         for area in areas:
             packet = self.engine.cached_packets[area.node_id]
             mask = packet.meta["area_mask"]
-            total += mask
+            kept = packet.meta.get("nan_line_indices", {})
+            grid = np.ix_(*(kept.get(a, np.arange(self.packet.data.shape[i])) for i, a in enumerate(("y", "x"))))
+            total[grid] += mask
             self.assertEqual(packet.axes, self.packet.axes)
-            np.testing.assert_array_equal(packet.data[mask], self.packet.data[mask])
+            np.testing.assert_array_equal(packet.data[mask], self.packet.data[grid][mask])
+            self.assertTrue((~np.isnan(packet.data)).any(axis=(1, 2)).all())
+            self.assertTrue((~np.isnan(packet.data)).any(axis=(0, 2)).all())
             self.assertTrue(np.all(np.isnan(packet.data[~mask])))
             self.assertTrue(np.all(np.isnan(packet.haadf[~mask])))
         np.testing.assert_array_equal(total, 1)

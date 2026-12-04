@@ -16,7 +16,7 @@
   const spectrumViewBox = height => `${spectrumLeft} 0 ${640 - spectrumLeft} ${height}`;
   const verticalLabel = (x, y) => ({transform:`rotate(-90 ${x} ${y})`, class:'plot-y-label'});
   const {extent, limits, ticks} = PlotViewport;
-  function create(node, onWindows, toolbar) {
+  function create(node, onWindows, toolbar, pointPriority = () => {}) {
     const box = el('section', 'spectrum-view');
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
@@ -109,10 +109,20 @@
       if (h.y_axis) indices[h.y_axis] = Math.max(0, Math.min(h.height - 1, Math.floor(p.y * h.height / (h.view_height || h.height))));
       positions.set(positionKey, { ...indices }); mark(); syncIndices(); reloadPoint();
     }
-    image.addEventListener('pointerdown', event => { if (event.button !== 0 || !data?.haadf) return; event.preventDefault(); pointDrag = true; image.setPointerCapture(event.pointerId); selectPoint(event); });
+    let pauseLease;
+    const endPoint = () => {
+      if (!pointDrag) return;
+      pointDrag = false; clearInterval(pauseLease); pointPriority(false);
+      if (draftWindows !== null) reloadPoint(); else reload();
+    };
+    image.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !event.isPrimary || !data?.haadf) return;
+      event.preventDefault(); pointDrag = true; pointPriority(true);
+      if (fitView) pauseLease = setInterval(() => pointPriority(true), 5000);
+      image.setPointerCapture(event.pointerId); selectPoint(event);
+    });
     image.addEventListener('pointermove', event => { if (pointDrag) selectPoint(event); });
-    image.addEventListener('pointerup', () => { pointDrag = false; reload(); });
-    image.addEventListener('pointercancel', () => { pointDrag = false; reload(); });
+    for (const type of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(type, endPoint);
     image.addEventListener('keydown', event => {
       const h = data?.haadf; if (!h || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
       event.preventDefault();
@@ -132,22 +142,23 @@
       const signature = JSON.stringify(geometry);
       if (imageSource === data_url && imageSignature === signature) { mark(); return; }
       imageSource = data_url; imageSignature = signature;
-      // HAADF uses pixel coordinates, so its gutter scales with its tick font.
+      // SVG positions stay in raster pixels; labels are distances from the lower-left pixel.
       const yLabelX = -font * 7, left = yLabelX - font * 1.2, right = w + font * 5.5;
       image.setAttribute('viewBox', `${left} ${-font * 2.7} ${right - left} ${height + font * 8}`);
       const raster = sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' });
       image.replaceChildren(raster);
       const label = (x, y, value, attrs = {}) => { const n = sv('text', {x,y,'font-size':font,'text-anchor':'middle',fill:'#3f3f46',...attrs}); n.textContent=value; image.appendChild(n); };
       image.appendChild(sv('rect',{x:0,y:0,width:w,height,fill:'none',stroke:'#18181b','stroke-width':font/14,'pointer-events':'none',class:'plot-frame'}));
-      label(w / 2, -font, 'HAADF', {'font-weight':'bold'});
+      const packed = h.x_coord?.values || h.y_coord?.values;
+      label(w / 2, -font, packed ? 'HAADF · 缺口已折叠' : 'HAADF', {'font-weight':'bold'});
       for (const index of [...new Set([0, Math.floor((w - 1) / 2), w - 1])]) {
-        const x = index + .5, c = h.x_coord || {offset:0,scale:1};
+        const x = index + .5;
         image.appendChild(sv('path',{d:`M${x},${height}v${font/3}`,stroke:'#52525b','stroke-width':font/16}));
-        label(x,height+font*1.5,number(c.offset+index*c.scale));
+        label(x,height+font*1.5,number(PlotViewport.imageAxisDistance(h.x_coord,index,0)),{class:'plot-x-tick'});
       }
       for (const index of [...new Set([0, Math.floor((h.height - 1) / 2), h.height - 1])]) {
-        const y = (index + .5) * height / h.height, c = h.y_coord || {offset:0,scale:1};
-        label(-font/2,y+font/3,number(c.offset+index*c.scale),{'text-anchor':'end', class:'plot-y-tick'});
+        const y = (index + .5) * height / h.height;
+        label(-font/2,y+font/3,number(PlotViewport.imageAxisDistance(h.y_coord,index,h.height-1)),{'text-anchor':'end', class:'plot-y-tick'});
       }
       label(w/2,height+font*3.4,h.x_label || `${h.x_axis} (px)`);
       label(yLabelX,height/2,h.y_label || `${h.y_axis || '行'} (px)`,verticalLabel(yLabelX,height/2));
@@ -339,9 +350,9 @@
       spectrum.setPointerCapture(event.pointerId);
     });
     spectrum.addEventListener('pointermove', event => { if (drag) changeWindow(event); });
-    const endDrag = () => { const moved = drag.moved; drag = null; if (moved) onWindows(clone(windows), false); };
+    const endDrag = () => { const moved = drag.moved; drag = null; if (moved) onWindows(clone(windows), false, true); };
     spectrum.addEventListener('pointerup', event => { if (!drag) return; changeWindow(event); endDrag(); });
-    spectrum.addEventListener('pointercancel', () => { if (drag) endDrag(); });
+    for (const type of ['pointercancel','lostpointercapture']) spectrum.addEventListener(type, () => { if (drag) endDrag(); });
     spectrum.addEventListener('keydown', event => {
       const target = event.target.closest('[data-window]'); if (!target || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
       event.preventDefault(); const index = Number(target.dataset.window), side = Number(target.dataset.side), step = Math.abs(data.x[1] - data.x[0]);
@@ -355,16 +366,17 @@
       if (!box.isConnected) return;
       pointPending = false;
       const serial = ++sequence; controller?.abort();
-      const current = controller = new AbortController();
+      const current = controller = new AbortController(), requestedDraft = draftWindows;
       try {
         const response = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/spectrum`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftWindows === null ? indices : {indices,primary_windows:draftWindows}), signal: current.signal });
         const next = await response.json(); if (!response.ok) throw new Error(next.detail || response.statusText);
         if (serial !== sequence || !box.isConnected) return;
-        data = next; previewPending = false;
+        if ((requestedDraft === null) !== (draftWindows === null)) return;
+        data = next; previewPending = draftWindows !== requestedDraft;
         // Keep a newer pointer position while an older request was in flight.
-        if (!pointDrag && !pointPending) { indices = next.indices; positions.set(positionKey, { ...indices }); }
+        if (!pointDrag && !pointPending) { indices = { ...next.indices }; positions.set(positionKey, { ...indices }); }
         drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
-          (draftWindows !== null ? ' · 松开静止 2 秒或切换积木后，才更新后续块。' : '');
+          (draftWindows !== null ? ' · 当前仅为局部预览；松开拟合窗即更新整份数据。' : '');
       } catch (error) {
         if (error.name !== 'AbortError' && serial === sequence && box.isConnected) {
           status.textContent = '局部谱读取失败：' + error.message;
@@ -385,11 +397,11 @@
     function reload(delay = 0) { clearTimeout(timer); pointPending = false; ++sequence; scheduleTrace(delay); }
     box.updateNode = (updated, keepWindows = false) => { if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary); reload(); };
     box.setWindows = values => { windows = clone(values); drawSpectrum(); };
-    box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reload(75); };
+    box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reloadPoint(); };
     box.clearPreviewWindows = () => { draftWindows = null; reload(); };
     box.refresh = reload;
     box.exportIndices = () => data?.indices || {};
-    box.dispose = () => { clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
+    box.dispose = () => { endPoint(); clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
     // Scheduled after the card is attached; detached cards cannot issue requests.
     resetResidualPane(fitView, '正在读取局部谱…');
     reload(); return box;

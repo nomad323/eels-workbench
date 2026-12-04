@@ -1,7 +1,7 @@
 """DataPacket v1: Named-Axis semantic bundle with synchronized companions and Claim-Check summary."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 import numpy as np
 
@@ -50,7 +50,7 @@ class DataPacket:
     warnings: list[str] = field(default_factory=list)
 
     def copy_with(self, **changes: Any) -> "DataPacket":
-        new_coords = {k: AxisCoord(v.scale, v.offset, v.unit) for k, v in self.coords.items()}
+        new_coords = {k: replace(v) for k, v in self.coords.items()}
         pkt = DataPacket(
             sample_id=self.sample_id,
             acq_mode=self.acq_mode,
@@ -116,10 +116,12 @@ class DataPacket:
             ranges[ax] = {
                 "length": int(length),
                 "min": round(float(coord.offset), 4) if length else 0.0,
-                "max": round(float(coord.offset + (length - 1) * coord.scale), 4) if length else 0.0,
+                "max": round(float(coord.offset + (coord.indices[-1] if coord.indices else length - 1) * coord.scale), 4) if length else 0.0,
                 "scale": round(float(coord.scale), 6),
                 "unit": coord.unit,
             }
+            if coord.indices is not None:
+                ranges[ax]["gapped"] = True
         return to_jsonable(
             {
                 "sample_id": self.sample_id,

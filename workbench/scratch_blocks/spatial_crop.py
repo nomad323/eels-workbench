@@ -70,8 +70,7 @@ def compute(pkt: DataPacket, params, ctx):
         if not 0 <= start < stop <= length:
             raise ValueError(f"{axis} 裁剪须满足 0 ≤ 起点 < 终点 ≤ {length}（终点不包含，0 表示轴末端）")
         ranges[axis] = slice(start, stop)
-        coord = coords.setdefault(axis, AxisCoord(1., 0., "px"))
-        coord.offset += start * coord.scale
+        coords[axis] = coords.get(axis, AxisCoord(1., 0., "px")).selected(length, ranges[axis])
     def crop(array, axes, mask):
         view = array[tuple(ranges.get(axis, slice(None)) for axis in axes)]
         return copy_output(view, bool if mask else np.float64)
@@ -103,13 +102,14 @@ def render(pkt, params, ctx):
             y, x = display_axes
             figures.append(make_image_figure(image, slot_id="spatial_image", title=title + " · 均值投影（仅预览）",
                             x_vals=pkt.axis_values(x), y_vals=pkt.axis_values(y),
-                            x_label=pkt.axis_label(x), y_label=pkt.axis_label(y), cmap="viridis", norm_mode="asinh"))
+                            x_label=pkt.axis_label(x), y_label=pkt.axis_label(y), cmap="viridis", norm_mode="asinh",
+                            local_origin=pkt.modality == 'HAADF'))
     return figures, {"输出形状": " × ".join(map(str, pkt.data.shape)), "命名轴": ", ".join(pkt.axes)}, \
         "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 BLOCK_SPEC = BlockDefinition(
-    block_id="spatial_crop", title="Crop · 空间裁剪", category="geometry",
+    block_id="spatial_crop", title="Crop · 空间裁剪（旧配方）", category="geometry",
     summary="按命名空间轴 x/y/z 的像素索引裁剪（起点包含、终点不包含，终点 0 表示到末端）。同步裁剪 HAADF、背景和掩膜并更新坐标原点；不裁切 E/q/t，不修改上游原数组。旧分区/逐像素诊断和附带积分谱保留在上游，必要时在新网格重算。",
     requires_any_axes=list(SPATIAL), produces_desc="保留原命名轴的裁剪数据包",
     params=[spec for axis in SPATIAL for spec in (

@@ -39,7 +39,7 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
         stop = min(length, max(start + 1, int(round(hi * length))))
         slicer[idx] = slice(start, stop)
         if pkt.axes[idx] in coords:
-            coords[pkt.axes[idx]].offset += start * coords[pkt.axes[idx]].scale
+            coords[pkt.axes[idx]] = coords[pkt.axes[idx]].selected(length, slicer[idx])
     sum_axes = tuple(pkt.axes.index(ax) for ax in chosen)
     work = pkt.data[tuple(slicer)]
     reduced = strict_axis_sum(work, sum_axes, mode=agg_mode)
@@ -110,7 +110,8 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
             image = reduce_array(image, axes, 'display_mean')
         fig = make_image_figure(image, slot_id="integrated_2d_profile", title=f"积分结果 {y_axis}–{x_axis}",
                                 x_vals=pkt.axis_values(x_axis), y_vals=pkt.axis_values(y_axis),
-                                x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh")
+                                x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh",
+                                local_origin=pkt.modality == 'HAADF' and {x_axis, y_axis} <= {'x', 'y', 'z'})
     metrics = {"输出维度": str(pkt.axes)}
     if pkt.data.ndim > 2:
         metrics["预览"] = "仅显示二维均值投影，科学数据保留所有未勾选轴"

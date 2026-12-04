@@ -90,11 +90,23 @@ const ProjectStatus = (() => {
 })();
 
 async function apiFetch(url, options = {}) {
-  const { statusText, onUploadProgress, ...fetchOptions } = options;
+  const { statusText, onUploadProgress, fitAttempt, ...fetchOptions } = options;
   const request = async () => {
-    const text = statusText || (url.includes("/params") ? "正在更新参数与下游分支…" : "正在处理…");
+    const text = statusText || (url.includes("/params") ? "正在更新参数…" : "正在处理…");
     const task = ProjectStatus.begin(text);
     try {
+      if (fitAttempt) {
+        fitAttempt.status = task;
+        if (!fitAttempt.obsolete) {
+          const res = await fetch(fitAttempt.url, {method:'POST'});
+          if (!res.ok) throw new Error(`拟合任务未启动 (${res.status})`);
+          fitAttempt.token = (await res.json()).token;
+          if (!fitAttempt.token) throw new Error('拟合任务未返回标识，请重试');
+        }
+        if (fitAttempt.obsolete) { task.end('已切换到新的拟合窗口'); return {cancelled:true}; }
+        if (fitAttempt.paused) signalFit(fitAttempt, 'pause');
+        fetchOptions.body = JSON.stringify({...JSON.parse(fetchOptions.body), fit_job:fitAttempt.token});
+      }
       let result;
       if (onUploadProgress && options.body instanceof FormData) {
         result = await new Promise((resolve, reject) => {
@@ -619,7 +631,8 @@ function buildBlockCardDOM(node) {
   }
   if (node.geometry_editor) card.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
   if (node.spectrum_preview) card.appendChild(SpectrumView.create(node,
-    (windows, dragging) => queueFitWindows(node.node_id, windows, dragging), fig => figureToolbar(node,fig)));
+    (windows, dragging, released) => queueFitWindows(node.node_id, windows, dragging, released), fig => figureToolbar(node,fig),
+    active => pointFitPriority(node.node_id, active)));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
@@ -873,22 +886,50 @@ function syncFitWindowState(nodeId, updated) {
   }
 }
 
-function queueFitWindows(nodeId, windows, dragging) {
+// Control messages bypass the ordered graph-write queue (the PATCH may itself be paused).
+function signalFit(attempt, action) {
+  if (!attempt || attempt.obsolete) return;
+  attempt.obsolete = action === 'cancel';
+  attempt.paused = action === 'pause';
+  attempt.status?.update(action === 'cancel' ? '已改窗，优先预览当前谱…' :
+    attempt.paused ? '优先预览 HAADF 当前位置，保留整份拟合进度…' : '正在拟合整份 EELS…');
+  if (!attempt.token) return;
+  const sequence = ++attempt.sequence;
+  const send = async () => {
+    if (attempt.finished || sequence !== attempt.sequence) return;
+    try {
+      const res = await fetch(`${attempt.url}/${attempt.token}`, {method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action, sequence})});
+      if (!res.ok) throw new Error(String(res.status));
+    } catch (_) { setTimeout(send, 300); } // Only retry the current intent, never a stale pause.
+  };
+  void send();
+}
+
+function pointFitPriority(nodeId, active) {
+  const job = FIT_WINDOW_UPDATES.get(nodeId);
+  if (!job) return;
+  job.pointDrag = active;
+  signalFit(job.attempt, active ? 'pause' : 'resume');
+}
+
+function queueFitWindows(nodeId, windows, dragging, released = false) {
   const key = `${nodeId}_fit_windows`;
   let job = FIT_WINDOW_UPDATES.get(nodeId);
   if (!job) { job = { running: null, pending: null }; FIT_WINDOW_UPDATES.set(nodeId, job); }
+  signalFit(job.attempt, 'cancel');
   job.windows = windows.map(pair => pair.slice());
   job.pending = job.windows; job.dragging = dragging;
-  job.due = dragging ? Infinity : Date.now() + 2000; job.failed = false;
+  job.due = dragging ? Infinity : Date.now() + (released ? 0 : 2000); job.failed = false;
   showFitWindowDraft(nodeId, job.windows);
   clearTimeout(lightDebounceTimers[key]);
   PENDING_LIGHT_UPDATES.set(key, () => flushFitWindows(nodeId));
-  if (!dragging) lightDebounceTimers[key] = setTimeout(() => commitFitJob(nodeId, job).catch(() => {}), 2000);
+  if (!dragging) lightDebounceTimers[key] = setTimeout(() => commitFitJob(nodeId, job).catch(() => {}), released ? 0 : 2000);
 }
 
 async function commitFitJob(nodeId, job, force = false) {
   const key = `${nodeId}_fit_windows`;
-  if (job.running) await job.running;
+  while (job.running) await job.running;
   if (job.cancelled || job.pending === null) return;
   if (!force && (job.dragging || job.failed || Date.now() < job.due)) {
     if (!job.dragging && !job.failed) lightDebounceTimers[key] = setTimeout(() => commitFitJob(nodeId, job).catch(() => {}), Math.max(0, job.due - Date.now()));
@@ -896,10 +937,11 @@ async function commitFitJob(nodeId, job, force = false) {
   }
   clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
   const values = job.pending; job.pending = null;
+  const attempt = job.attempt = {url:`/api/nodes/${encodeURIComponent(nodeId)}/fit-jobs`, sequence:0, paused:!!job.pointDrag};
   const work = (async () => {
-    const ok = await patchNodeParam(nodeId, { primary_windows: values.length ? values : "", window_mode: "manual" }, true);
+    const ok = await patchNodeParam(nodeId, { primary_windows: values.length ? values : "", window_mode: "manual" }, true, attempt);
     // Cancellation may happen while this write is queued or in flight; never revive its draft.
-    if (job.cancelled) return;
+    if (job.cancelled || attempt.obsolete) return;
     if (!ok) {
       if (job.pending === null) job.pending = values;
       job.failed = true; PENDING_LIGHT_UPDATES.set(key, () => flushFitWindows(nodeId));
@@ -910,7 +952,7 @@ async function commitFitJob(nodeId, job, force = false) {
   job.running = work;
   try { await work; }
   finally {
-    job.running = null;
+    attempt.finished = true; job.attempt = null; job.running = null;
     if (job.pending === null && FIT_WINDOW_UPDATES.get(nodeId) === job) {
       FIT_WINDOW_UPDATES.delete(nodeId); PENDING_LIGHT_UPDATES.delete(key);
       const updated = APP_STATE?.nodes?.find(n => n.node_id === nodeId);
@@ -924,6 +966,7 @@ function cancelFitWindows(nodeId) {
   const job = FIT_WINDOW_UPDATES.get(nodeId), key = `${nodeId}_fit_windows`;
   if (!job) return;
   clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
+  signalFit(job.attempt, 'cancel');
   job.cancelled = true; job.pending = null; FIT_WINDOW_UPDATES.delete(nodeId);
   document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.clearPreviewWindows();
 }
@@ -933,11 +976,13 @@ async function flushFitWindows(nodeId) {
   while (job && !job.cancelled && (job.running || job.pending !== null)) await commitFitJob(nodeId, job, true);
 }
 
-async function patchNodeParam(nodeId, patch, isLight) {
+async function patchNodeParam(nodeId, patch, isLight, fitAttempt = null) {
   try {
     const res = await apiFetch(`/api/nodes/${nodeId}/params`, {
-      method: "PATCH", body: JSON.stringify({ params: patch }),
+      method: "PATCH", body: JSON.stringify({ params: patch }), fitAttempt,
+      statusText:fitAttempt ? '正在拟合整份 EELS…' : undefined,
     });
+    if (res.cancelled || fitAttempt?.obsolete) return true;
     if (isLight) {
       const updated = (res.state.nodes || []).find(n => n.node_id === nodeId);
       const card = document.getElementById(`card-${nodeId}`);
@@ -980,8 +1025,9 @@ async function patchNodeParam(nodeId, patch, isLight) {
     }
     return true;
   } catch (err) {
+    if (fitAttempt?.obsolete) return true;
     renderActiveNode();
-    showToast("参数更新失败: " + err.message, 3500);
+    showToast("参数更新失败： " + err.message, 3500);
     return false;
   }
 }
@@ -1035,7 +1081,7 @@ function cancelNodeUpdates(nodes) {
       clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
     }
     const job = FIT_WINDOW_UPDATES.get(node.node_id);
-    if (job) { job.cancelled = true; job.pending = null; FIT_WINDOW_UPDATES.delete(node.node_id); }
+    if (job) cancelFitWindows(node.node_id);
   }
 }
 

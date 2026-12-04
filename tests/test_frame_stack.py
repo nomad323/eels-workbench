@@ -16,7 +16,7 @@ from workbench.kernels import large_arrays
 from workbench.kernels.npy_io import AxisCoord, scan_synchronized_directory
 from workbench.kernels.spatial import register_2d, sample_spatial
 from workbench.packet import DataPacket
-from workbench.scratch_blocks.frame_stack import BLOCK_SPEC as STACK, _stack_array
+from workbench.scratch_blocks.frame_stack import BLOCK_SPEC as STACK, _stack_array, _stack_packet
 
 
 def shifted(array, dy, dx):
@@ -39,13 +39,14 @@ def packet():
 
 
 class FrameStackTests(unittest.TestCase):
-    def compute(self, pkt=None, **params):
-        return STACK.compute_fn(pkt if pkt is not None else packet(), {**STACK.default_params(), "max_shift": 3, **params}, {})
+    def compute(self, pkt=None, *, finalize=True, **params):
+        compute = STACK.compute_fn if finalize else _stack_packet
+        return compute(pkt if pkt is not None else packet(), {"max_shift": 3, **params}, {})
 
     def test_integer_registration_sums_all_channels_and_companions_without_mutating_input(self):
         pkt = packet()
         before = pkt.data.copy()
-        out = self.compute(pkt, trim_empty=False)
+        out = self.compute(pkt, finalize=False)
         self.assertEqual(out.axes, ["y", "x", "q", "E"])
         self.assertEqual(out.data.shape, (12, 16, 2, 5))
         self.assertEqual(out.haadf.shape, (12, 16))
@@ -78,12 +79,12 @@ class FrameStackTests(unittest.TestCase):
         self.assertEqual(status, "needs_review")
         self.assertIn("NaN", reason)
 
-    def test_default_crop_is_minimal_and_preserves_holes_and_coordinates(self):
+    def test_default_trims_empty_lines_and_preserves_partial_holes_and_coordinates(self):
         pkt = packet()
         pkt.haadf[0,5,5] = np.nan
-        full = self.compute(pkt, trim_empty=False)
-        out = self.compute(pkt)
-        rows,cols = np.where(np.isfinite(full.haadf))
+        full = self.compute(pkt, finalize=False)
+        out = self.compute(pkt, trim_empty=False)  # a retired parameter cannot suppress finalization
+        rows,cols = np.where((~np.isnan(full.data)).any(axis=(2, 3)))
         ys,xs = slice(rows.min(),rows.max()+1), slice(cols.min(),cols.max()+1)
         self.assertLess(out.data.size,full.data.size)
         np.testing.assert_array_equal(out.data,full.data[ys,xs])
@@ -96,7 +97,7 @@ class FrameStackTests(unittest.TestCase):
 
     def test_mean_reference_choice_and_light_color_changes(self):
         pkt = packet()
-        out = self.compute(pkt, reference_frame=1, stack_mode="mean", trim_empty=False)
+        out = self.compute(pkt, reference_frame=1, stack_mode="mean", finalize=False)
         shifts = out.meta["frame_stack"]["sample_shifts_px"]
         np.testing.assert_array_equal(shifts, [[-1, 2], [0, 0], [-2, 3]])
         expected = sum(shifted(f, *s) for f, s in zip(pkt.data, shifts)) / 3
@@ -130,7 +131,7 @@ class FrameStackTests(unittest.TestCase):
         data = np.repeat(h[..., None], 4, axis=-1)
         data[1, 10, 10, 0] = np.nan
         pkt = DataPacket(sample_id="subpixel", axes=["t", "y", "x", "E"], data=data, haadf=h)
-        out = self.compute(pkt, trim_empty=False)
+        out = self.compute(pkt, finalize=False)
         shifts = out.meta["frame_stack"]["sample_shifts_px"]
         np.testing.assert_allclose(shifts[1], offsets[1], atol=.2)
         expected = sum(shifted(f, *s) for f, s in zip(data, shifts))

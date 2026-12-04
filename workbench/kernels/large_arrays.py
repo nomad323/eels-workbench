@@ -119,7 +119,7 @@ def check_dense_work(nbytes, label):
         pass
     if limits and nbytes > min(limits):
         raise ValueError(f'{label} 预计需要约 {nbytes / 2**30:.2f} GiB 工作内存，可用约 '
-                         f'{max(0, min(limits)) / 2**30:.2f} GiB。请先 Crop/Pooling 或选择较小区域；未自动降采样或更换算法。')
+                         f'{max(0, min(limits)) / 2**30:.2f} GiB。请先 Pooling 或选择较小输入；未自动降采样或更换算法。')
 
 
 def float64_input(array):

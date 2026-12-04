@@ -121,7 +121,13 @@ class SpatialBlockTests(unittest.TestCase):
             engine.active_dataset = SimpleNamespace(group_key="synthetic", modality="EELS", to_summary=lambda: {"group_key": "synthetic"})
             root = engine._create_node(source_id, None)
             engine.execute_dirty()
-            crop = engine.add_child_block(root.node_id, "spatial_crop", {"x_start": 1, "x_stop": 5})
+            with self.assertRaisesRegex(ValueError, "已停用"):
+                engine.add_child_block(root.node_id, "spatial_crop")
+            recipe = engine.export_recipe_dict()
+            recipe["nodes"].append({"node_id": "old_crop", "parent_id": root.node_id,
+                                    "block_id": "spatial_crop", "params": {"x_start": 1, "x_stop": 5}})
+            engine.load_recipe_dict(recipe)
+            crop = engine.nodes["old_crop"]
             pool = engine.add_child_block(crop.node_id, "spatial_pooling", {"x_factor": 2})
             state = {n["node_id"]: n for n in engine.serialize_state()["nodes"]}
             schema = {p["name"]: p for p in state[crop.node_id]["params_schema"]}

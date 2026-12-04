@@ -106,12 +106,29 @@ class AxisCoord:
     scale: float = 1.0
     offset: float = 0.0
     unit: str = "ch"
+    # Retained source indices relative to offset, only set for interior gaps.
+    indices: tuple[int, ...] | None = None
 
     def values(self, length: int) -> np.ndarray:
-        return self.offset + np.arange(length, dtype=np.float64) * self.scale
+        index = np.arange(length, dtype=np.float64) if self.indices is None else np.asarray(self.indices, dtype=np.float64)
+        return self.offset + index * self.scale
+
+    def selected(self, length: int, selection) -> AxisCoord:
+        if self.indices is None and isinstance(selection, slice) and selection.step in (None, 1):
+            start, _, _ = selection.indices(length)
+            return AxisCoord(self.scale, self.offset + start * self.scale, self.unit)
+        index = (np.arange(length) if self.indices is None else np.asarray(self.indices))[selection]
+        if not index.size:
+            return AxisCoord(self.scale, self.offset, self.unit)
+        first = int(index[0])
+        gaps = None if np.all(np.diff(index) == 1) else tuple(map(int, index - first))
+        return AxisCoord(self.scale, self.offset + first * self.scale, self.unit, gaps)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"scale": float(self.scale), "offset": float(self.offset), "unit": str(self.unit)}
+        result = {"scale": float(self.scale), "offset": float(self.offset), "unit": str(self.unit)}
+        if self.indices is not None:
+            result["values"] = self.values(len(self.indices)).tolist()
+        return result
 
 
 def _calibration_number(value: Any, name: str) -> float:

@@ -28,12 +28,12 @@ def make_export(block, pkt, params, slot, formats, indices=None):
         plane, _, geom = haadf_plane(pkt, chosen)
         def coords(name, length):
             c = geom[name+'_coord']
-            return c['offset'] + np.arange(length)*c['scale']
+            return np.asarray(c['values']) if 'values' in c else c['offset'] + np.arange(length)*c['scale']
         x, y = coords('x',plane.shape[1]), coords('y',plane.shape[0])
         with export_figure_slots({slot: formats}):
             return make_image_figure(plane, slot_id=slot, title='HAADF', x_vals=x, y_vals=y,
                 x_label=geom['x_label'], y_label=geom['y_label'], cmap=params.get('haadf_cmap',params.get('cmap','magma')),
-                percentile=params.get('percentile',99.5))
+                percentile=params.get('percentile',99.5), local_origin=True)
     if images:
         position = {a:i for a,i in chosen.items() if a != 'q'}
         sample = pkt.data[tuple(position.get(a,slice(None)) for a in pkt.axes)]

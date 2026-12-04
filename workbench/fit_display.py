@@ -5,6 +5,7 @@ explicit diagnostic extrapolation, not new observations or downstream data.
 """
 import numpy as np
 
+from .kernels.nan_lines import pretrim_indices
 from .spectrum_preview import local_curve
 
 
@@ -13,6 +14,7 @@ def full_background_curve(pkt, indices):
         return None
     existing = local_curve(pkt, pkt.background, indices)
     report = pkt.meta.get('toolbox_zlp', {})
+    indices = pretrim_indices(pkt, indices)
     e = pkt.axis_values('E')
     try:
         with np.errstate(over='ignore', invalid='ignore', divide='ignore'):

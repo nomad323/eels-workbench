@@ -14,9 +14,9 @@ WSL 中在工作台目录运行 `TMPDIR=/var/tmp .venv/bin/python run.py`，然�
 | 路径 | 当前行为 |
 |---|---|
 | `workbench/kernels/large_arrays.py` | 小数组在内存中；使用该分配器的独立数值结果达到 128 MiB 后，先预留临时盘空间再创建映射，以免稀疏文件写满触发 SIGBUS。文件随最后一个映射/视图释放；空间不足不回退到巨额堆分配。 |
-| `workbench/{engine,packet,block_spec}.py`、`workbench/scratch_blocks/spatial_{pooling,crop}.py` | 只有支持原 dtype 分块取数的块才跳过全卷预提升；旧/自定义块保持 float64 输入。Pooling 用基本切片和 float64 求和，跨块完成整组后才做平均。严格传播 NaN/±Inf、同步 HAADF/背景/全覆盖掩膜；边缘策略及物理坐标不变。因子 1 直接复制并规整非有限值；大结果的紧凑预览和精确范围/支持率在写最终片时统计，不为状态再读两遍。Crop 先切再复制。 |
+| `workbench/{engine,packet,block_spec}.py`、`workbench/scratch_blocks/spatial_{pooling,crop}.py` | 只有支持原 dtype 分块取数的块才跳过全卷预提升；旧/自定义块保持 float64 输入。Pooling 用基本切片和 float64 求和，跨块完成整组后才做平均。严格传播 NaN/±Inf、同步 HAADF/背景/全覆盖掩膜；边缘策略及物理坐标不变。因子 1 直接复制并规整非有限值；大结果的紧凑预览和精确范围/支持率在写最终片时统计，不为状态再读两遍。旧配方的 Crop 先切再复制；处理块输出自动裁剪见 [空间算子](spatial_blocks.md)。 |
 | `workbench/{server,import_data,blocks/ingest_blocks,kernels/npy_io}.py` | 会话与 multipart 落盘；NPY 及选定的实数 DM4 数据集均可按原 dtype 只读映射。DM4 使用 ncempy 的索引/尺度表，恢复单例维和命名能量轴，不猜标尺。连续行选择保留视图，乱序/重复行按原选择分块收集。打开积木抽屉复用引擎摘要。 |
-| `workbench/blocks/`、`workbench/kernels/`、`workbench/{fit_windows,zlp_toolbox,vacuum_zlp}.py` | 积分、指引谱和显示投影分块累加和与实际计数；保留各路径原本不同的非有限值规则。行对齐的临时收集不再随整行 4D 体积增长。大的校能、背底/残差及诊断、区域端口、FFT/KK 数组可落盘；显示局部谱面不先展平整卷。真空模板按共同有限支持聚合，不缓存整份对齐后的真空体积。谱分区仍使用完整 SVD；Linux 上已知工作区估算超过可用内存时，明确拒绝并建议先 Crop/Pooling，不偷换聚类算法。 |
+| `workbench/blocks/`、`workbench/kernels/`、`workbench/{fit_windows,zlp_toolbox,vacuum_zlp}.py` | 积分、指引谱和显示投影分块累加和与实际计数；保留各路径原本不同的非有限值规则。行对齐的临时收集不再随整行 4D 体积增长。大的校能、背底/残差及诊断、区域端口、FFT/KK 数组可落盘；显示局部谱面不先展平整卷。真空模板按共同有限支持聚合，不缓存整份对齐后的真空体积。谱分区仍使用完整 SVD；Linux 上已知工作区估算超过可用内存时，明确拒绝并建议先用 Pooling 或选择较小输入，不偷换聚类算法。 |
 | `workbench/{workflow_export,server}.py` | HTTP Play 仍完整重放并先验证、完成 ZIP，之后从会话临时文件发送，成功/发送中断/打包失败清理，不在 Python 堆保留整份 ZIP。Python 的原有 bytes 接口、文件选择、清单、PPT 和配方格式不变。 |
 
 ## 实测（合成数据，不是实验吞吐承诺）

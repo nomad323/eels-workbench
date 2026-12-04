@@ -26,6 +26,10 @@ window.PlotViewport = (() => {
     }
     return values;
   }
+  function imageAxisDistance(coord, index, origin) {
+    return coord?.values ? Math.abs(coord.values[index] - coord.values[origin]) :
+      Math.abs((index - origin) * (coord?.scale ?? 1));
+  }
   // Use the axes in screen pixels, not the SVG element (which may be letterboxed).
   // Only the pointerdown hit matters: a pan may subsequently cross an editor handle.
   function attach(surface, measure, redraw, {x = axis(), accept = () => true} = {}) {
@@ -78,5 +82,5 @@ window.PlotViewport = (() => {
     return {x, y, restore, home: () => [x,y].every(a => a.center === .5 && a.percent === 100)};
   }
   const zoomHint = 'Ctrl + 拖动按起拖方向锁轴：向右放大横轴，向上放大纵轴，反向缩小；按下处保持不动';
-  return {attach, extent, limits, ticks, zoomHint};
+  return {attach, extent, limits, ticks, imageAxisDistance, zoomHint};
 })();

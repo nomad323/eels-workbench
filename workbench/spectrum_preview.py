@@ -12,7 +12,7 @@ import numpy as np
 from matplotlib import colormaps
 from matplotlib.image import imsave
 
-from .kernels.npy_io import to_jsonable
+from .kernels.npy_io import AxisCoord, to_jsonable
 from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
 
 
@@ -57,15 +57,17 @@ def local_curve(pkt, array, indices, support=None):
 
 def haadf_coordinate(pkt, axis):
     current = pkt.coords.get(axis)
-    fallback = dict(offset=float(current.offset), scale=float(current.scale), unit=current.unit) if current else dict(offset=0., scale=1., unit="px")
+    fallback = current.to_dict() if current else dict(offset=0., scale=1., unit="px")
     own = pkt.meta.get("haadf_coordinates", {}).get(axis)
     source = pkt.meta.get("source_spatial_coordinates", {}).get(axis)
     if own is None:
         return fallback
     if current is not None and source and source["unit"] == current.unit and source["scale"]:
-        return dict(offset=own["offset"] + (current.offset - source["offset"]) / source["scale"] * own["scale"],
-                    scale=own["scale"] * current.scale / source["scale"], unit=own["unit"])
-    return dict(own)
+        offset = own["offset"] + (current.offset - source["offset"]) / source["scale"] * own["scale"]
+        scale = own["scale"] * current.scale / source["scale"]
+        return AxisCoord(scale, offset, own["unit"], current.indices).to_dict()
+    # No calibration relating the two grids; do not present false regular spacing.
+    return fallback if current is not None and current.indices is not None else dict(own)
 
 
 def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
@@ -172,12 +174,12 @@ def momentum_preview(pkt, requested, *, include_image=True, params=None, haadf_c
 
 
 def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None,
-                     momentum_map=False, haadf_cache=None):
+                     momentum_map=False, haadf_cache=None, raw_indices=None):
     if momentum_map and "q" in pkt.axes:
         return momentum_preview(pkt, requested, include_image=include_image, params=params, haadf_cache=haadf_cache)
     params = params or {}
     indices = select_indices(pkt, requested)
-    curves = {"原始谱": local_curve(raw, raw.data, indices)}
+    curves = {"原始谱": local_curve(raw, raw.data, indices if raw_indices is None else raw_indices)}
     extrapolated = np.zeros(len(pkt.axis_values("E")), bool)
     if background and pkt.background is not None and not pkt.meta.get("unavailable"):
         from .fit_display import full_background_curve

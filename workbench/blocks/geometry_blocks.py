@@ -6,6 +6,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.large_arrays import reduce_array
+from ..kernels.nan_lines import require_contiguous, trim_nan_lines
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
@@ -35,6 +36,7 @@ def haadf_align_axis(pkt: DataPacket, choice: Any) -> int:
 def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     align_index = haadf_align_axis(pkt, params.get("align_dim", "dim1_fast"))
     plane = haadf_spatial_axes(pkt)
+    require_contiguous(pkt, plane, "HAADF Align")
     align_axis = plane.index(pkt.axes[align_index])
 
     def warp(array, names):
@@ -93,12 +95,7 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
         masks=masks, background=background, meta=meta, warnings=warnings,
         provenance=pkt.provenance + [f"haadf_align_{pkt.axes[align_index]}"])
 
-    if params.get('trim_empty',True):
-        from ..kernels.support_box import trim_support
-        result, cuts = trim_support(result,np.isfinite(aligned_guide),plane)
-        result.meta['aligned_guide'] = aligned_guide[cuts]
-        result.meta['row_shifts_px'] = shifts[cuts[1-align_axis]]
-    return result
+    return trim_nan_lines(result, 'haadf_row_align', _ctx)
 
 
 def _render_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]):
@@ -116,6 +113,7 @@ def _render_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
             x_vals=pkt.axis_values(plane[1]), y_vals=pkt.axis_values(plane[0]),
             x_label=pkt.axis_label(plane[1]), y_label=pkt.axis_label(plane[0]),
             cmap=str(params.get("cmap", "magma")), highlight_row=row,
+            local_origin=pkt.haadf is not None or pkt.modality == 'HAADF',
         ),
         make_spectra_figure(
             pkt.axis_values(trace_axis), {f"Δ{axis_name}": shifts},
@@ -172,7 +170,6 @@ register_block(
                     {"value": "neighbor_chain", "label": "相邻行递推消抖 (保留自然斜率)"},
                 ],
             ),
-            ParamSpec('trim_empty','裁去有效图像外围空行/列',kind='checkbox',default=True),
             ParamSpec(
                 name="damping",
                 label="相邻递推阻尼系数",
@@ -250,7 +247,7 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         background = np.moveaxis(align_energy(np.moveaxis(background, e_axis, -1), fill_ch, ref_ch), -1, e_axis)
 
     # Never mutate the upstream calibration (other branches still use it).
-    new_coords = {key: AxisCoord(coord.scale, coord.offset, coord.unit) for key, coord in pkt.coords.items()}
+    new_coords = pkt.copy_with().coords
     new_coords.setdefault("E", AxisCoord(1.0, 0.0, "ch"))
     if bool(params.get("rezero_axis", True)):
         new_coords["E"].offset = -ref_ch * new_coords["E"].scale
@@ -320,6 +317,8 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
                 slot_id="zlp_shift_map",
                 title="逐像素能量漂移分布 ΔE0",
                 cmap="RdBu_r",
+                x_vals=pkt.axis_values([axis for axis in pkt.axes if axis != "E"][1]),
+                y_vals=pkt.axis_values([axis for axis in pkt.axes if axis != "E"][0]),
                 x_label=pkt.axis_label([axis for axis in pkt.axes if axis != "E"][1]),
                 y_label=pkt.axis_label([axis for axis in pkt.axes if axis != "E"][0]),
             )

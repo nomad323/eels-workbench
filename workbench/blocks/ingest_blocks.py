@@ -184,6 +184,7 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
                 y_label=y_label,
                 cmap=cmap,
                 percentile=pct,
+                local_origin=True,
             )
         )
 

@@ -3,6 +3,7 @@ import io
 import json
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 import zipfile
 
 import numpy as np
@@ -75,6 +76,37 @@ class FigureDataExportTests(unittest.TestCase):
         self.assertEqual(metadata["arrays"]["data"]["npy_file"], "figure.npy")
         self.assertEqual(metadata["axis_units"]["y"], "1/nm")
         self.assertEqual(metadata["description"]["display"]["norm_mode"], "asinh")
+
+    def test_haadf_images_show_lower_left_origin_but_export_native_coordinates(self):
+        from workbench.blocks.ingest_blocks import _render_ingest
+        from workbench.kernels.npy_io import AxisCoord
+        from workbench.linked_output import make_export
+        from workbench.packet import DataPacket
+
+        image = np.arange(9.).reshape(3, 3)
+        coords = {'x': AxisCoord(-2., 40., 'nm', (0, 3, 4)), 'y': AxisCoord(.5, -7., 'nm')}
+        standalone = DataPacket('standalone', modality='HAADF', axes=['y', 'x'],
+                                data=image, haadf=image, coords=coords)
+        paired = standalone.copy_with(modality='EELS+HAADF', axes=['y', 'x', 'E'], data=image[..., None])
+        with export_figure_slots({'raw_haadf': {'svg', 'npy'}}):
+            raw = _render_ingest(standalone, {}, {})[0][0]
+        linked = make_export('ingest_synchronized', paired, {}, 'linked_haadf', {'svg', 'npy'})
+        ns = {'svg': 'http://www.w3.org/2000/svg'}
+        for figure in (raw, linked):
+            with self.subTest(slot=figure.slot_id):
+                svg = ET.fromstring(figure.svg_bytes)
+                def ticks(axis, position):
+                    group = svg.find(f".//svg:g[@id='matplotlib.axis_{axis}']", ns)
+                    labels = [tick.find('.//svg:text', ns) for tick in group
+                              if tick.get('id', '').startswith(('xtick_', 'ytick_'))]
+                    return [n.text for n in sorted(labels, key=lambda n: float(n.attrib[position]))]
+                self.assertEqual(ticks(1, 'x'), ['0', '6', '8'])
+                self.assertEqual(ticks(2, 'y'), ['1', '0.5', '0'])  # SVG top to bottom
+                self.assertEqual(figure.data_description['display']['coordinate_origin'], 'lower_left_pixel_center')
+                np.testing.assert_array_equal(figure.data_arrays['x'], [40., 34., 32.])
+                np.testing.assert_array_equal(figure.data_arrays['y'], [-7., -6.5, -6.])
+                np.testing.assert_array_equal(figure.data_arrays['data'], image)
+        self.roundtrip(linked)
 
     def test_uint64_text_and_npy_do_not_round_through_float(self):
         values = np.array([[2**63 + 3, 2**64 - 1]], dtype=np.uint64)

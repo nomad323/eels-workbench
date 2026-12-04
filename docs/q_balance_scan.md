@@ -21,6 +21,6 @@
 
 来源是 `~/research/projects/AlGaN/raw/20261118/4D-EELS TOOLBOX(fachen).zip` 中的 `4D-EELS TOOLBOX(fachen)/Process/ScanQWindowsDetailedBalance.m`（`build_windows`、`fit_spectrum`、`gain_snr_metric`）及同目录 `QWindowScan_4Dtoolbox_使用说明.pptx` 第 2–6 页。只读检查，按工作台 DataPacket 重新实现，无 MATLAB、项目后端或私有文件的运行时依赖。
 
-与原工具不同：空间聚合由用户在上游决定；不把空间全缺测或部分 q 覆盖当成完整计数；不靠加密插值增加拟合点数。这里每次扫描一个窗宽，零点灵敏度是可选的双侧最大偏差，不是原脚本多点位移的标准差。未移植像素统计、复合 score、自动排序或温度 mapping。空间裁剪/合并、对齐和零峰背景已有对应工作台积木，没有用同名 MATLAB 例程替换它们；BM3D/NMF 等是改变谱形的独立方法，也未引入。
+与原工具不同：空间聚合由用户在上游决定；不把空间全缺测或部分 q 覆盖当成完整计数；不靠加密插值增加拟合点数。这里每次扫描一个窗宽，零点灵敏度是可选的双侧最大偏差，不是原脚本多点位移的标准差。未移植像素统计、复合 score、自动排序或温度 mapping。全 NaN 空间行列由工作台自动裁剪，像素合并、对齐和零峰背景已有对应积木，没有用同名 MATLAB 例程替换它们；BM3D/NMF 等是改变谱形的独立方法，也未引入。
 
 验证用 `tests/test_q_balance_scan.py` 的合成数据：已知斜率、混合 q 强度、eV/meV 升降序、缺测/坏配对、噪声和零点扰动、配方重放及 NPY 导出。不是 AlGaN 实验结果或与 MATLAB 的逐值对标。

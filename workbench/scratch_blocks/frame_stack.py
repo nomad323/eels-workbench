@@ -91,11 +91,14 @@ def _number(params, key):
     return value
 
 
-def compute(pkt, params, ctx):
+def _stack_packet(pkt, params, ctx):
+    """Accumulate on the reference grid, before trimming the node's output."""
     params = {**BLOCK_SPEC.default_params(), **params}
     plane = [a for a in pkt.axes if a in SPATIAL]
     if "t" not in pkt.axes or len(plane) not in (1, 2) or pkt.data.ndim != len(pkt.axes) or not pkt.data.size:
         raise ValueError("叠谱需要命名 t 帧轴及一或两个空间轴 x/y/z；不把 q/E 当作空间匹配轴")
+    from ..kernels.nan_lines import require_contiguous
+    require_contiguous(pkt, plane, "叠谱")
     frames = pkt.data.shape[pkt.axes.index("t")]
     reference = integer(params["reference_frame"], "参考帧")
     if reference >= frames:
@@ -177,26 +180,14 @@ def compute(pkt, params, ctx):
         "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
-    result = pkt.copy_with(data=data, axes=remaining, coords=coords,
+    return pkt.copy_with(data=data, axes=remaining, coords=coords,
         kind="eels_4d" if "q" in remaining and "E" in remaining else "eels_cube" if "E" in remaining else "image_2d",
         haadf=haadf, masks=masks, background=background, series={}, meta=meta,
         warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"])
 
-    if params['trim_empty']:
-        from ..kernels.support_box import trim_support
-        image = haadf if haadf is not None else data
-        names = [a for a in haadf_names if a != 't'] if haadf is not None else remaining
-        # With no HAADF, a guide may overlap even when the contributing frames
-        # have disjoint measured E channels. Use the actual output support.
-        support = np.zeros(tuple(image.shape[names.index(a)] for a in plane), bool)
-        collapse = tuple(i for i,a in enumerate(names) if a not in plane)
-        for key in tiles(image.shape):
-            dest = tuple(key[names.index(a)] for a in plane)
-            support[dest] |= np.isfinite(image[key]).any(axis=collapse)
-        result, _ = trim_support(result, support, plane)
-        if result.data.shape != data.shape:
-            ctx.pop('output_value_stats', None)
-    return result
+def compute(pkt, params, ctx):
+    from ..kernels.nan_lines import trim_nan_lines
+    return trim_nan_lines(_stack_packet(pkt, params, ctx), 'frame_stack', ctx)
 
 
 def render(pkt, params, ctx):
@@ -210,7 +201,8 @@ def render(pkt, params, ctx):
         y, x = plane
         result = make_image_figure(image, slot_id="stacked_image", title=title,
             x_vals=pkt.axis_values(x), y_vals=pkt.axis_values(y),
-            x_label=pkt.axis_label(x), y_label=pkt.axis_label(y), cmap=params.get("cmap", "magma"))
+            x_label=pkt.axis_label(x), y_label=pkt.axis_label(y), cmap=params.get("cmap", "magma"),
+            local_origin=info['guide_source'] == 'HAADF' or pkt.modality == 'HAADF')
     else:
         result = make_spectra_figure(pkt.axis_values(plane[0]), {title: image[0]},
             slot_id="stacked_image", title=title, e_label=pkt.axis_label(plane[0]))
@@ -234,7 +226,6 @@ BLOCK_SPEC = BlockDefinition(
     params=[
         ParamSpec("reference_frame", "参考帧 (从 0 起)", kind="number", default=0, min_val=0, step=1),
         ParamSpec("max_shift", "最大搜索位移 (px)", kind="number", default=10, min_val=0, step=1),
-        ParamSpec('trim_empty', '裁去有效图像外围空行/列', kind='checkbox', default=True),
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
         ParamSpec("min_ncc", "最低匹配相关系数", kind="number", default=.2, min_val=-1, max_val=1, step=.05, advanced=True),

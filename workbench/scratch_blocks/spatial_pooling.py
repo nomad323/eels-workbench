@@ -129,6 +129,9 @@ def compute(pkt, params, ctx):
                 raise ValueError(f"{axis} 长度 {length} 不能被合并因子 {factor} 整除")
             warnings.append(f"Pooling：{axis} 末端 {length % factor} 个像素未参与合并；原始数据保留在上游。")
         factors[axis] = factor
+        if factor > 1:
+            from ..kernels.nan_lines import require_contiguous
+            require_contiguous(pkt, [axis], "像素合并")
         coord = coords.setdefault(axis, AxisCoord(1., 0., "px"))
         coord.offset += (factor - 1) * coord.scale / 2
         coord.scale *= factor

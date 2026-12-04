@@ -64,6 +64,9 @@ def bind_reference(pkt, params, ctx):
             raise ValueError("测量 HAADF 与当前命名空间网格不一致")
         if any(ax not in spatial + ["t", "q"] for ax in taxes):
             raise ValueError("未映射的测量空间轴；请先积分或提供对应参考")
+        from .kernels.nan_lines import require_contiguous
+        require_contiguous(pkt, spatial, "局部零峰绑定")
+        require_contiguous(ref, spatial, "局部零峰绑定")
         offsets = []
         for ax in spatial:
             rc, tc = ref.coords.get(ax), pkt.coords.get(ax)

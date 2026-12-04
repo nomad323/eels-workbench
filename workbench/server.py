@@ -6,7 +6,7 @@ import os
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -21,6 +21,7 @@ from .block_spec import (
 )
 from .blocks import load_builtin_blocks
 from .engine import WorkbenchEngine
+from .fit_jobs import FitCancelled, FitJobs
 from .exporter import (
     build_accumulated_pptx,
     build_delivery_zip,
@@ -49,6 +50,7 @@ load_builtin_blocks()
 load_persisted_custom_blocks(ROOT_DIR)
 
 engine = WorkbenchEngine(ROOT_DIR)
+fit_jobs = FitJobs()
 
 
 @asynccontextmanager
@@ -133,6 +135,12 @@ class InsertNodeReq(AddNodeReq):
 
 class UpdateParamsReq(BaseModel):
     params: dict[str, Any]
+    fit_job: str | None = None
+
+
+class FitControlReq(BaseModel):
+    action: Literal['pause', 'resume', 'cancel']
+    sequence: int = Field(ge=1)
 
 
 class ToggleCheckReq(BaseModel):
@@ -423,7 +431,7 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
     items = [
         defn.to_catalog_item(pkt)
         for defn in BLOCK_REGISTRY.values()
-        if not defn.is_root and defn.block_id not in ("partition_area", "export_sink") and engine.nodes[parent_id].block_id != "export_sink"
+        if not defn.is_root and defn.block_id not in ("spatial_crop", "partition_area", "export_sink") and engine.nodes[parent_id].block_id != "export_sink"
     ]
     return {
         "parent_id": parent_id,
@@ -451,11 +459,27 @@ def api_insert_node(req: InsertNodeReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/nodes/{node_id}/fit-jobs")
+def reserve_fit(node_id: str):
+    return {"token": fit_jobs.reserve(node_id)}
+
+
+@app.post("/api/nodes/{node_id}/fit-jobs/{token}")
+def control_fit(node_id: str, token: str, req: FitControlReq):
+    fit_jobs.control(node_id, token, req.action, req.sequence)
+    return {"ok": True}
+
+
 @app.patch("/api/nodes/{node_id}/params")
 def api_update_params(node_id: str, req: UpdateParamsReq) -> dict[str, Any]:
     try:
+        if req.fit_job is not None:
+            with fit_jobs.claim(node_id, req.fit_job) as job:
+                return engine.interactive_fit(node_id, req.params, job)
         update_info = engine.update_node_params(node_id, req.params)
         return {"update": update_info, "state": engine.serialize_state()}
+    except FitCancelled:
+        return {"cancelled": True}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

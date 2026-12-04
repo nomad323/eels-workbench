@@ -61,18 +61,22 @@ class FrameStackHTTPTests(unittest.TestCase):
                             self.fail("synthetic HTTP service did not start")
                         time.sleep(.02)
                     catalog = request(f"/api/catalog/{source.node_id}")
+                    self.assertNotIn("spatial_crop", {b["block_id"] for b in catalog["blocks"]})
                     block = next(b for b in catalog["blocks"] if b["block_id"] == "frame_stack")
                     self.assertTrue(block["compatible"])
                     self.assertEqual(block["title"], "叠谱")
                     self.assertEqual(block["category_group"], "image")
-                    added = request("/api/nodes", {"parent_id": source.node_id, "block_id": "frame_stack", "params": {"max_shift": 3}})
+                    added = request("/api/nodes", {"parent_id": source.node_id, "block_id": "frame_stack",
+                                                   "params": {"max_shift": 3, "trim_empty": False}})
                     nid = added["added_node_id"]
                     ui = next(n for n in added["state"]["nodes"] if n["node_id"] == nid)
                     self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
                     self.assertEqual(ui['shape'], [10, 13, 2, 5])
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
+                    self.assertNotIn("trim_empty", ui["params_values"])
                     output = engine.cached_packets[nid]
                     figures = engine.cached_results[nid].figures
+                    self.assertEqual(figures[0].data_arrays["data"].shape, (10, 13))
                     for figure in figures:
                         payload = request(f"/api/nodes/{nid}/figures/{figure.slot_id}/export?format=npy", binary=True)
                         with zipfile.ZipFile(io.BytesIO(payload)) as archive:

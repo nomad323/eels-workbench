@@ -185,6 +185,7 @@ def make_image_figure(
     percentile: float = 99.5,
     overlay_mask: np.ndarray | None = None,
     highlight_row: int | None = None,
+    local_origin: bool = False,
 ) -> RenderedFigure:
     native_x = np.asarray(x_vals) if x_vals is not None else np.arange(image.shape[1])
     native_y = np.asarray(y_vals) if y_vals is not None else np.arange(image.shape[0])
@@ -201,13 +202,19 @@ def make_image_figure(
     }
     fig = Figure(figsize=(5.6, 4.2), dpi=145, facecolor="#FFFFFF")
     ax = fig.add_subplot(111)
-    if x_vals is not None:
+    if local_origin:
+        # Anchor to the lowest, leftmost pixel center without moving any pixels.
+        # Keep the native coordinates above for numeric exports.
+        x_vals = np.abs(native_x.astype(float) - native_x[0])
+        y_vals = np.abs(native_y.astype(float) - native_y[-1])
+        description['display']['coordinate_origin'] = 'lower_left_pixel_center'
+    elif x_vals is not None:
         unit = "meV" if "(meV)" in x_label else "eV" if "(eV)" in x_label else ""
         factor, displayed = energy_display_scale(x_vals, unit)
         x_vals = np.asarray(x_vals) * factor
         if unit:
             x_label = x_label.replace(f"({unit})", f"({displayed})")
-    if y_vals is not None:
+    if not local_origin and y_vals is not None:
         unit = "meV" if "(meV)" in y_label else "eV" if "(eV)" in y_label else ""
         factor, displayed = energy_display_scale(y_vals, unit)
         y_vals = np.asarray(y_vals) * factor
@@ -216,6 +223,23 @@ def make_image_figure(
     mapped, vmin, vmax = apply_display_norm(image, norm_mode=norm_mode, percentile=percentile)
 
     ny, nx = image.shape[:2]
+    # A packed raster cannot use an affine extent on an irregular axis. Label
+    # sample centers by their true coordinates and disclose folded gaps.
+    def packed_ticks(values, setter):
+        if values is None:
+            return values, False
+        steps = np.diff(values)
+        packed = len(steps) > 1 and not np.allclose(steps, steps[0], rtol=1e-6, atol=0)
+        positions = np.arange(len(values), dtype=float) if packed else values
+        if packed or local_origin:
+            ticks = np.linspace(0, len(values) - 1, min(5, len(values)), dtype=int)
+            setter(positions[ticks], [f'{values[i]:.6g}' for i in ticks])
+        return positions, packed
+
+    x_vals, packed_x = packed_ticks(x_vals, ax.set_xticks)
+    y_vals, packed_y = packed_ticks(y_vals, ax.set_yticks)
+    if packed_x or packed_y:
+        description['display']['packed_coordinates'] = True
     extent = None
     if x_vals is not None and y_vals is not None and len(x_vals) >= 1 and len(y_vals) >= 1:
         dx = float(x_vals[1] - x_vals[0]) if len(x_vals) >= 2 else 1.
@@ -227,6 +251,7 @@ def make_image_figure(
             float(y_vals[0] - dy / 2.0),
         ]
 
+    origin = 'upper' if local_origin else None
     norm_obj = None
     plot_data = mapped
     if norm_mode == "symlog":
@@ -235,9 +260,9 @@ def make_image_figure(
         linthresh = max(float(np.percentile(np.abs(fin), 50.0)) * 0.1, 1e-3) if fin.size else 1.0
         lim = max(float(np.percentile(np.abs(fin), percentile)), linthresh * 2) if fin.size else 1.0
         norm_obj = SymLogNorm(linthresh=linthresh, vmin=-lim if np.any(fin < 0) else 0.0, vmax=lim)
-        im = ax.imshow(plot_data, cmap=cmap, norm=norm_obj, aspect="auto", extent=extent, interpolation="nearest")
+        im = ax.imshow(plot_data, cmap=cmap, norm=norm_obj, aspect="auto", origin=origin, extent=extent, interpolation="nearest")
     else:
-        im = ax.imshow(plot_data, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto", extent=extent, interpolation="nearest")
+        im = ax.imshow(plot_data, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto", origin=origin, extent=extent, interpolation="nearest")
 
     if overlay_mask is not None and overlay_mask.shape == image.shape:
         # Draw class changes on pixel edges, not contours through class centers.
@@ -259,7 +284,7 @@ def make_image_figure(
         y_pos = float(y_vals[highlight_row]) if y_vals is not None and len(y_vals) > highlight_row else float(highlight_row)
         ax.axhline(y_pos, color="#F59E0B", linestyle="--", linewidth=1.2, alpha=0.9)
 
-    ax.set_title(title, fontsize=10.5, fontweight="bold", color="#18181B", pad=8)
+    ax.set_title(title + (" · 缺口已折叠" if packed_x or packed_y else ""), fontsize=10.5, fontweight="bold", color="#18181B", pad=8)
     ax.set_xlabel(x_label, fontsize=9, color="#3F3F46")
     ax.set_ylabel(y_label, fontsize=9, color="#3F3F46")
     ax.tick_params(labelsize=8, colors="#52525B")

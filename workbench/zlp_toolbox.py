@@ -11,6 +11,7 @@ import math
 import numpy as np
 
 from .block_spec import ParamSpec
+from .fit_jobs import fit_checkpoint
 from .fit_windows import parse_windows, resolve_windows, window_params
 from .fit_display import display_range
 from .kernels.large_arrays import copy_output, empty_output, full_output, has_finite
@@ -85,6 +86,7 @@ def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=No
     attempted = np.zeros(rows, bool)
     fits = []
     for windows in (primary, alternate):
+        fit_checkpoint()
         if fits and windows == primary:
             # Same data, model, settings and ordered windows: a second solve is
             # not an independent sensitivity test. Preserve both diagnostic
@@ -118,6 +120,7 @@ def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=No
                 for i in ids:
                     reasons[i] = ""
             for j in np.flatnonzero(attempted[sl] & ~success[sl]):
+                fit_checkpoint()
                 i = start + j
                 result = fit(flat[j])
                 reasons[i] = result["reason"]
@@ -236,18 +239,27 @@ def _finite_mean(array, axis):
     return np.divide(total, count, out=np.full(np.shape(total), np.nan), where=count > 0)
 
 
-def _preview(pkt, array, position):
+def _preview(pkt, array, position, *, pretrim=False):
     if array.ndim == 1:
         if position != 0:
             raise ValueError("一维谱的预览位置索引只能为 0")
         return array, None, None, ""
     non_e = [ax for ax in pkt.axes if ax != "E"]
     display_axis = "q" if "q" in non_e else non_e[-1]
-    moved = np.moveaxis(array, (pkt.axes.index(display_axis), pkt.axes.index("E")), (-2, -1))
-    positions = math.prod(moved.shape[:-2])
+    leading = [a for a in non_e if a != display_axis]
+    shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in leading)
+    positions = math.prod(shape)
     if position >= positions:
         raise ValueError(f"预览位置索引须在 0–{positions-1}，不自动改选位置")
-    image = moved[np.unravel_index(position, moved.shape[:-2])]
+    where = dict(zip(leading, np.unravel_index(position, shape)))
+    if pretrim:
+        from .kernels.nan_lines import pretrim_indices
+        where = pretrim_indices(pkt, where)
+    image = array[tuple(where.get(a, slice(None)) for a in pkt.axes)]
+    if pkt.axes.index("E") < pkt.axes.index(display_axis):
+        image = image.T
+    if pretrim and (kept := pkt.meta.get('nan_line_indices', {}).get(display_axis)) is not None:
+        image = image[kept]
     return _finite_mean(image, axis=0), image, display_axis, f" · 位置 {position}"
 
 
@@ -268,7 +280,12 @@ def render_background(pkt, params, _ctx):
     if isinstance(pos, bool) or not isinstance(pos, (float, int)) or not np.isfinite(pos) or pos < 0 or int(pos) != pos:
         raise ValueError("预览位置必须是非负整数")
     e = pkt.axis_values("E")
-    curve, image, display_axis, suffix = _preview(pkt, pkt.data, int(pos))
+    try:
+        curve, image, display_axis, suffix = _preview(pkt, pkt.data, int(pos))
+    except ValueError as exc:
+        if 'nan_line_indices' not in pkt.meta:
+            raise
+        return [], metrics, "needs_review", str(exc)
     curves = pkt.series or {"有符号残差" + suffix: curve}
     title = TITLES[report["method"]]
     if not any(np.isfinite(values).any() for values in curves.values()):
@@ -280,15 +297,15 @@ def render_background(pkt, params, _ctx):
                                          x_vals=e, y_vals=pkt.axis_values(display_axis), x_label=pkt.axis_label("E"),
                                          y_label=pkt.axis_label(display_axis), cmap="RdBu_r", norm_mode=params.get("residual_norm", "asinh")))
     if params.get("show_fit", False):
-        raw = _preview(pkt, report["raw_data"], int(pos))[0]
+        raw = _preview(pkt, report["raw_data"], int(pos), pretrim=True)[0]
         bg = _preview(pkt, pkt.background, int(pos))[0]
-        alt = _preview(pkt, info["alternate"]["background"], int(pos))[0]
+        alt = _preview(pkt, info["alternate"]["background"], int(pos), pretrim=True)[0]
         windows = [(lo / report["energy_to_mev"], hi / report["energy_to_mev"], "#3B82F6") for lo, hi in report["primary_windows_mev"]]
         figures.append(make_spectra_figure(e, {"原始谱": raw, "主窗背景": bg, **({"替代窗背景": alt} if report.get("independent_alternate", True) else {})},
                                           slot_id="zlp_toolbox_fit", title=title + " · 拟合诊断" + suffix,
                                           e_label=pkt.axis_label("E"), shaded_windows=windows, e_range=display_range(pkt, params)))
     if params.get("show_sensitivity", False) and report.get("independent_alternate", True):
-        delta = _preview(pkt, info["window_delta"], int(pos))[0]
+        delta = _preview(pkt, info["window_delta"], int(pos), pretrim=True)[0]
         figures.append(make_spectra_figure(e, {"替代背景 − 主背景 (非误差条)": delta}, slot_id="zlp_toolbox_window_delta",
                                           title=title + " · 窗口敏感性" + suffix, e_label=pkt.axis_label("E"), e_range=display_range(pkt, params)))
     return figures, metrics, "needs_review" if pkt.warnings else "ok", reason

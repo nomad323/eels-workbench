@@ -87,10 +87,13 @@ class RegionEditingTests(unittest.TestCase):
             eng.cached_packets[n.node_id] = out
             editor = eng.geometry_editor(n.node_id)
         self.assertEqual(editor['shape'],[4,6])
+        self.assertTrue(editor['haadf_guide'])
         self.assertEqual([g['offset'] for g in editor['grid']],[-.5,16])
         np.testing.assert_array_equal(out.meta['partition_label_map'][0],[0,0,0,1,1,1])
         from workbench.blocks.partition_blocks import _render_auto_partition
-        fig = _render_auto_partition(out,{}, {})[0][0]
+        fig, mask_fig, _ = _render_auto_partition(out,{}, {})[0]
+        for image_fig in (fig, mask_fig):
+            self.assertEqual(image_fig.data_description['display']['coordinate_origin'], 'lower_left_pixel_center')
         np.testing.assert_array_equal(fig.data_arrays['x'],[16,14,12,10,8,6])
         np.testing.assert_array_equal(fig.data_arrays['y'],[-.5,0,.5,1])
 
@@ -107,15 +110,18 @@ class RegionEditingTests(unittest.TestCase):
                 np.testing.assert_array_equal(view['curves']['原始谱'],out.data[1,2])
                 self.assertEqual((view['haadf']['width'],view['haadf']['height']),(4,3))
 
-    def test_old_recipes_keep_grid_and_clustering_but_new_nodes_opt_in(self):
+    def test_old_recipes_retire_trim_override_but_keep_clustering(self):
         with tempfile.TemporaryDirectory() as folder:
             e=WorkbenchEngine(folder)
             nodes=[{'node_id':'r','parent_id':None,'block_id':'ingest_synchronized'}]
-            for bid in ('haadf_row_align','frame_stack','auto_partition'):
-                nodes.append({'node_id':bid,'parent_id':'r','block_id':bid,'params':{}})
+            for bid, params in [('haadf_row_align', {'trim_empty': True}), ('frame_stack', {}), ('auto_partition', {})]:
+                nodes.append({'node_id':bid,'parent_id':'r','block_id':bid,'params':params})
             e.load_recipe_dict({'nodes':nodes})
-            for bid,key in [('haadf_row_align','trim_empty'),('frame_stack','trim_empty'),('auto_partition','connected')]:
-                self.assertFalse(e.nodes[bid].params[key]); self.assertTrue(e._create_node(bid,'r').params[key])
+            for bid in ('haadf_row_align', 'frame_stack'):
+                self.assertNotIn('trim_empty', e.nodes[bid].params)
+                self.assertNotIn('trim_empty', e._create_node(bid, 'r').params)
+            self.assertFalse(e.nodes['auto_partition'].params['connected'])
+            self.assertTrue(e._create_node('auto_partition', 'r').params['connected'])
 
     def test_boundary_recipe_replays_as_original_median_profile(self):
         with tempfile.TemporaryDirectory() as folder:

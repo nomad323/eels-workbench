@@ -576,6 +576,77 @@ class WorkflowHTTPTests(unittest.TestCase):
                     self.assertEqual(isolated.datasets[node['dataset']['group_key']].to_summary()['file_formats'], formats)
                     self.assertTrue((folder / names[dm4_role]).is_file())
 
+    def test_toolbox_pearson_haadf_pauses_resumes_without_restarting_and_refit_cancels(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from workbench.fit_jobs import _current
+        from workbench.kernels.toolbox_background import PreparedProfile
+        from tests.test_toolbox_zlp import packet_for
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary); stem = folder / 'Sequence Synchronized EELS 985'
+            trace, _ = packet_for('toolbox-pearson')
+            data = np.arange(1, 13)[:, None] * trace.data
+            np.save(str(stem) + '.npy', data.reshape(3, 4, -1))
+            Path(str(stem) + '.json').write_text(json.dumps({'spatial_calibrations': [
+                {'offset': 0, 'scale': 1, 'units': 'px'}] * 2 + [
+                {'offset': -100, 'scale': 1, 'units': 'meV'}]}))
+            isolated = WorkbenchEngine(folder)
+            root = isolated.add_root_block(item=scan_synchronized_directory(folder)[0])
+            fit = isolated.add_child_block(root.node_id, 'zlp_toolbox_pearson', {'window_mode':'manual'}).node_id
+            child = isolated.add_child_block(fit, 'eels_spatial_integrate').node_id
+            path = f'/api/nodes/{fit}'
+            original_fit = PreparedProfile.fit
+            with patch.object(self.module, 'engine', isolated), ThreadPoolExecutor(1) as pool:
+                for outcome, edge in [('resume', -79.), ('cancel', -78.), ('conflict', -77.)]:
+                    before = isolated.cached_packets[fit], isolated.cached_packets[child], isolated.nodes[fit].params.copy()
+                    windows = [[edge,-30.],[60.,145.]]
+                    token = self.request(path + '/fit-jobs', {})['token']
+                    def control(action, sequence):
+                        self.request(path + '/fit-jobs/' + token, dict(action=action, sequence=sequence))
+                    solved, hold, reached = [], threading.Event(), threading.Event()
+                    def counted(self_, row):
+                        result = original_fit(self_, row)
+                        if _current.get() is not None:
+                            solved.append(float(row.max()))
+                            if len(solved) == 3:
+                                reached.set()
+                                if not hold.wait(5): raise TimeoutError('test gate')
+                        return result
+                    with patch.object(PreparedProfile, 'fit', counted):
+                        future = pool.submit(self.request, path + '/params', {'fit_job':token, 'params':{
+                            'primary_windows':windows,'window_mode':'manual'}}, 'PATCH')
+                        try:
+                            self.assertTrue(reached.wait(5))
+                            control('pause', 2); hold.set()
+                            control('resume', 1)  # network-reordered, must not unpause
+                            for position in (0, 1, 2):
+                                indices = {a: min(position,s-1) for a,s in zip(before[0].axes,before[0].data.shape) if a != 'E'}
+                                preview = self.request(path + '/spectrum', dict(indices=indices, primary_windows=windows))
+                                self.assertTrue(preview['preview_only']); self.assertIn('拟合谱', preview['curves'])
+                                self.assertEqual(preview['indices'], indices)
+                            self.assertEqual(len(solved), 3)
+                            self.assertFalse(future.done()); self.assertIs(isolated.cached_packets[child], before[1])
+                            self.assertEqual(isolated.nodes[fit].params, before[2])
+                            if outcome == 'conflict': isolated.toggle_figure_check(child, 'test', True)
+                            control('cancel' if outcome == 'cancel' else 'resume', 3)
+                            if outcome == 'conflict':
+                                with self.assertRaises(HTTPError) as error: future.result(5)
+                                error.exception.close()
+                                self.assertIn('test', isolated.nodes[child].checked_figures)
+                            elif outcome == 'resume':
+                                self.assertIn(child, future.result(5)['update']['recomputed_nodes'])
+                                np.testing.assert_array_equal(solved[:len(data)], data.max(axis=1))
+                                self.assertEqual(len(solved), len(data) + len(isolated.cached_packets[root.node_id].series))
+                                self.assertEqual(preview['curves'], self.request(path + '/spectrum', indices)['curves'])
+                            else:
+                                self.assertEqual(future.result(5), {'cancelled':True})
+                                self.assertEqual(len(solved), 3)
+                            if outcome != 'resume':
+                                self.assertIs(isolated.cached_packets[fit], before[0]); self.assertIs(isolated.cached_packets[child], before[1])
+                                self.assertEqual(isolated.nodes[fit].params, before[2])
+                        finally:
+                            hold.set(); control('cancel', 4)
+
     def test_pearson_drag_preview_and_committed_curve_agree_over_real_http(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary) / 'sample_data'; folder.mkdir()

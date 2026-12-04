@@ -83,7 +83,8 @@ def render(pkt, params, ctx):
         figs.append(make_image_figure(image, slot_id="area_image",
                                       title=f"area {index} · HAADF" if pkt.haadf is not None else f"area {index} · mask",
                                       x_vals=pkt.axis_values(x_axis), y_vals=pkt.axis_values(y_axis),
-                                      x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis)))
+                                      x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis),
+                                      local_origin=pkt.haadf is not None))
     figs.append(make_spectra_figure(pkt.axis_values("E"), {f"area {index}": mean}, slot_id="area_mean_eels",
                                     title=f"area {index} · EELS", e_label=pkt.axis_label("E")))
     return figs, {"有效区域像素": int(np.count_nonzero(mask))}, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
@@ -91,7 +92,7 @@ def render(pkt, params, ctx):
 
 BLOCK_SPEC = BlockDefinition(
     block_id="partition_area", title="area", category="partition",
-    summary="独立区域输入。保留原维度、标尺和区内科学信号；区外设为 NaN，不与其他区域混合。",
+    summary="独立区域输入。保留命名轴、物理坐标和区内科学信号；区外设为 NaN，自动裁去全 NaN 行列，不与其他区域混合。",
     requires_all_axes=["E"], produces_desc="独立区域数据，可继续追加处理积木",
     params=[ParamSpec("area_index", "区域", kind="hidden", default=1)],
     compute_fn=compute, render_fn=render,
