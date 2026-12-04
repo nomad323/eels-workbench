@@ -9,7 +9,6 @@ import zipfile
 
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches, Pt
 
 
@@ -110,21 +109,14 @@ def build_accumulated_pptx(batch_runs: list[dict[str, Any]], workflow_name: str 
                     img_stream = io.BytesIO(fig.png_bytes)
                     # Fit image inside cell box while preserving aspect ratio (no stretching!)
                     pic = slide.shapes.add_picture(img_stream, Inches(bx), Inches(by), width=Inches(bw))
-                    if pic.height > Inches(bh - 0.24):
-                        scale = float(Inches(bh - 0.24)) / float(pic.height)
+                    if pic.height > Inches(bh):
+                        scale = float(Inches(bh)) / float(pic.height)
                         pic.height = int(pic.height * scale)
                         pic.width = int(pic.width * scale)
                     # Center inside allocated grid box
                     pic.left = int(Inches(bx) + (Inches(bw) - pic.width) / 2)
-                    pic.top = int(Inches(by) + (Inches(bh - 0.22) - pic.height) / 2)
-
-                    cap = slide.shapes.add_textbox(Inches(bx), Inches(by + bh - 0.23), Inches(bw), Inches(0.22))
-                    ctf = cap.text_frame
-                    cp = ctf.paragraphs[0]
-                    cp.alignment = PP_ALIGN.CENTER
-                    cp.text = f"[{item_entry['block_title']}] {fig.title}"
-                    cp.font.size = Pt(8.5)
-                    cp.font.color.rgb = RGBColor(63, 63, 70)
+                    pic.top = int(Inches(by) + (Inches(bh) - pic.height) / 2)
+                    pic.name = fig.title
 
     out_buf = io.BytesIO()
     prs.save(out_buf)

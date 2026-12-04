@@ -18,6 +18,7 @@ import zipfile
 
 import numpy as np
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 import uvicorn
 
 from workbench.demo_data import ensure_demo_datasets
@@ -953,7 +954,11 @@ class WorkflowHTTPTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(archive)) as zf:
             decks = [name for name in zf.namelist() if name.endswith(".pptx")]
             self.assertEqual(len(decks), 1)
-            self.assertEqual(len(Presentation(io.BytesIO(zf.read(decks[0]))).slides), 1)
+            slides = Presentation(io.BytesIO(zf.read(decks[0]))).slides
+            self.assertEqual(len(slides), 1)
+            self.assertEqual([shape.shape_type for shape in slides[0].shapes],
+                             [MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.TEXT_BOX, MSO_SHAPE_TYPE.PICTURE])
+            self.assertEqual(slides[0].shapes[-1].name, comp["figures"][0]["title"])
             self.assertEqual(len([name for name in zf.namelist() if name.endswith(".png")]), 1)
         self.assertFalse(list(Path(self.tmp.name).rglob("*.workflow.json")))
         before = self.request("/api/bootstrap")["state"]

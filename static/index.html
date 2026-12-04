@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="类 Scratch 分叉积木树 STEM-EELS 与同谱 HAADF 可扩展数据处理工作台，支持受限 Pi Agent 造块转正与固定网格累加 PPT 批量导出。" />
   <title>STEM-EELS 积木工作台 · Scratch Tree &amp; Pi Agent Workbench</title>
-  <link rel="stylesheet" href="/static/styles/index.css?v=plot-gestures-2" />
+  <link rel="stylesheet" href="/static/styles/index.css?v=plot-layout-1" />
 </head>
 <body>
   <main class="workspace">
@@ -152,10 +152,7 @@
   <div id="lightbox-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="大图预览">
     <div class="modal-panel" style="width:min(920px,95vw);align-items:center;padding:16px;">
       <img id="lightbox-img" src="" alt="放大预览" style="max-width:100%;max-height:78vh;border-radius:6px;" />
-      <div style="margin-top:10px;display:flex;gap:12px;align-items:center;">
-        <span id="lightbox-caption" style="font-weight:600;"></span>
-        <button id="btn-close-lightbox" class="btn" type="button">关闭预览</button>
-      </div>
+      <button id="btn-close-lightbox" class="btn" type="button" style="margin-top:10px;">关闭预览</button>
     </div>
   </div>
 
@@ -184,11 +181,11 @@
   <script src="/static/js/fit-windows.js"></script>
   <script src="/static/js/plot-viewport.js?v=haadf-origin-1"></script>
   <script src="/static/js/curve-preview.js?v=plot-gestures-3"></script>
-  <script src="/static/js/spectrum-view.js?v=haadf-origin-1"></script>
+  <script src="/static/js/spectrum-view.js?v=plot-layout-1"></script>
   <script src="/static/js/geometry-editor.js?v=haadf-origin-1"></script>
   <script src="/static/js/recipe-library.js"></script>
   <script src="/static/js/stitch-editor.js?v=plot-gestures-3"></script>
   <script src="/static/js/import-ui.js"></script>
-  <script src="/static/js/app.js?v=fit-priority-1"></script>
+  <script src="/static/js/app.js?v=plot-layout-1"></script>
 </body>
 </html>

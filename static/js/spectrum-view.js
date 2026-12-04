@@ -236,6 +236,23 @@
       label(580, top + height + 34, h.color_label);
     }
     const text = (target, x, y, value, attrs={}) => {const n=sv('text',{x,y,fill:'#3f3f46','font-size':10,'text-anchor':'middle',...attrs});n.textContent=value;target.appendChild(n);return n;};
+    function drawLegend({target, top, entries}) {
+      if (!entries.length) return;
+      // Stay inside the top right of the axes without catching drag events.
+      const key = sv('g', {class:'plot-key', 'pointer-events':'none'});
+      target.appendChild(key);
+      const rowHeight = 16;
+      entries.forEach(({label, color, dash}, i) => {
+        const y = 12 + i * rowHeight;
+        key.appendChild(sv('path', {d:`M6,${y}h18`, stroke:color, 'stroke-width':1.6, 'stroke-dasharray':dash}));
+        text(key,29,y+4,label,{'text-anchor':'start', class:'plot-legend'});
+      });
+      const {x, width} = key.getBBox();
+      const boxWidth = Math.ceil(x + width) + 6;
+      key.prepend(sv('rect', {width:boxWidth, height:entries.length*rowHeight+8, rx:3, fill:'#fafafa',
+        'fill-opacity':.92, stroke:'#e4e4e7', 'stroke-width':.8}));
+      key.setAttribute('transform', `translate(${618 - 6 - boxWidth},${top + 6})`);
+    }
     function resetResidualPane(visible, message = '') {
       residual.replaceChildren(); residualPane.hidden = !visible;
       spectrumBox.classList.toggle('has-residual', visible);
@@ -289,7 +306,7 @@
         clip.appendChild(sv('rect', {x:48, y:top, width:570, height:bottom-top}));
         defs.appendChild(clip); target.appendChild(defs);
         text(target,333,bottom+35,config.x_label || `能量损失 ΔE (${unit})`,{class:'plot-x-label'});
-        return {py, clipId, target};
+        return {py, clipId, target, top, entries:[]};
       };
       // Independent SVGs and clips isolate fit overlays from signed residuals.
       // Keep the measured ZLP as the reference; model extrapolation must not flatten it.
@@ -313,17 +330,20 @@
         }
         text(spectrum,px(a)+4,28,`${number(pair[0]*factor)}–${number(pair[1]*factor)} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
       }
+      const extrapolated = data.extrapolated?.some(Boolean);
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
         if(!Object.hasOwn(curves,name) || (name==='残差' && !residualAxis) || (name==='拟合谱' && !hasFit))continue;
         const isResidual=name==='残差', plot=isResidual?residualAxis:rawAxis;let d='',previous=false;
         curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?plot.py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i]);
           if(good)d+=`${previous?'L':'M'}${px(x[i])},${y} `;previous=good;});
-        plot.target.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none','pointer-events':'none','data-curve':name,'clip-path':`url(#${plot.clipId})`}));
-        const legendX=isResidual?80:{'原始谱':80,'拟合谱':220}[name], legendY=isResidual?163:343;
-        plot.target.appendChild(sv('path',{d:`M${legendX-25},${legendY}h20`,stroke:color,'stroke-width':1.6,'stroke-dasharray':name==='拟合谱'?'6 3':'none'}));
-        const extrapolated = data.extrapolated?.some(Boolean);
-        text(plot.target,legendX,legendY+4,extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' : extrapolated && isResidual ? '残差（显示值）' : outputView && name === '原始谱' ? '节点输出谱' : name,{'text-anchor':'start',fill:color,class:'plot-legend'});
+        const dash = name === '拟合谱' ? '6 3' : 'none';
+        plot.target.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':dash,'pointer-events':'none','data-curve':name,'clip-path':`url(#${plot.clipId})`}));
+        const label = extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' :
+          extrapolated && isResidual ? '残差（显示值）' : outputView && name === '原始谱' ? '节点输出谱' : name;
+        plot.entries.push({label, color, dash});
       }
+      drawLegend(rawAxis);
+      if (residualAxis) drawLegend(residualAxis);
     }
     function energy(plotX) { const [lo,hi]=limits(rawView.x,...domain());return Math.max(lo,Math.min(hi,lo+(plotX-48)/570*(hi-lo))); }
     function changeWindow(event) {

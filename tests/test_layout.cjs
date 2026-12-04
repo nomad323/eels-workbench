@@ -389,7 +389,8 @@ test('live slider keeps focus, reveals changed output, and opens the current ima
   const source = await page.locator('.fig-item[data-slot-id="row"] img').getAttribute('src');
   await page.locator('.fig-item[data-slot-id="row"] img').click();
   assert.equal(await page.locator('#lightbox-img').getAttribute('src'), source);
-  assert.equal(await page.locator('#lightbox-caption').textContent(), 'row · revision 13');
+  assert.equal(await page.locator('#lightbox-img').getAttribute('alt'), 'row · revision 13');
+  assert.equal(await page.locator('#lightbox-modal').getByText('row · revision 13').count(), 0);
 });
 
 test('light output-slot changes update only figures and keep the existing slider DOM', async t => {
@@ -467,6 +468,8 @@ test('each figure owns image data and PPT checks and page numbers outside the in
   assert.equal(await page.locator('.params-panel .fig-toolbar, .figure-options').count(), 0);
   assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
   const row = page.locator('.fig-toolbar[data-slot-id="row"]');
+  assert.doesNotMatch(await row.textContent(), /row · revision/);
+  assert.equal(await row.getByRole('button', {name:'row · revision 12 即时导出图片'}).count(), 1);
   await row.locator('input[type="number"]').fill('3');
   await row.locator('input[type="number"]').press('Tab');
   await page.waitForFunction(() => APP_STATE.export_cart.length === 2);
@@ -1448,6 +1451,19 @@ test('fit and residual use independent SVG viewports with fit windows confined t
     assert.equal(await plot.evaluate(svg => getComputedStyle(svg).overflow), 'hidden');
   }
   assert.equal(await residual.locator('[data-window], .fit-window-boundary').count(), 0);
+  assert.deepEqual(await main.locator('.plot-key .plot-legend').allTextContents(), ['原始谱', '拟合谱']);
+  assert.deepEqual(await residual.locator('.plot-key .plot-legend').allTextContents(), ['残差']);
+  for (const plot of [main, residual]) {
+    const corner = await plot.evaluate(svg => {
+      const frame = svg.querySelector('.plot-frame').getBoundingClientRect();
+      const key = svg.querySelector('.plot-key');
+      const bounds = key.getBoundingClientRect();
+      return { x:(bounds.right - frame.left)/frame.width, y:(bounds.top - frame.top)/frame.height,
+        bottom:bounds.bottom <= frame.bottom, pointer:getComputedStyle(key).pointerEvents };
+    });
+    assert.ok(corner.x > .95 && corner.x < 1 && corner.y >= 0 && corner.y < .1 && corner.bottom, JSON.stringify(corner));
+    assert.equal(corner.pointer, 'none');
+  }
   const frame = await main.locator('.plot-frame').evaluate(rect => ({
     top:Number(rect.getAttribute('y')), bottom:Number(rect.getAttribute('y')) + Number(rect.getAttribute('height')),
   }));

@@ -40,6 +40,22 @@ class ResultPreviewTests(unittest.TestCase):
                     self.assertTrue(result.svg_bytes == expected.svg_bytes, 'SVG changed')
                     self.assertEqual(result.interactive_trace, expected.interactive_trace)
 
+    def test_exported_spectrum_legend_is_inside_the_upper_right(self):
+        from workbench import plotting
+
+        with patch.object(plotting, '_export_figure', wraps=plotting._export_figure) as export:
+            plotting.make_spectra_figure(np.arange(4.), {'rising': [0., 1., 2., 3.]},
+                                         slot_id='spec', title='Spectrum')
+        ax = export.call_args.args[0].axes[0]
+        key = ax.get_legend().get_window_extent()
+        frame = ax.get_window_extent()
+        self.assertGreater(key.x0, frame.x0)
+        self.assertGreater(key.y0, frame.y0)
+        self.assertLess((frame.x1 - key.x1) / frame.width, 0.05)
+        self.assertLess((frame.y1 - key.y1) / frame.height, 0.05)
+        self.assertLess(key.x1, frame.x1)
+        self.assertLess(key.y1, frame.y1)
+
     def test_export_only_encodes_the_selected_formats_without_affecting_normal_draw(self):
         from matplotlib import rc_context
         from workbench import plotting

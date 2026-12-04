@@ -513,7 +513,6 @@ function hiddenByLinkedPlot(node, fig) {
 function figureToolbar(node, fig) {
   const toolbar = element("div", "fig-toolbar");
   toolbar.dataset.slotId = fig.slot_id;
-  toolbar.appendChild(element("span", "fig-title", fig.title));
   ["image", "data", "ppt"].forEach(target => {
     const group = element("div", "figure-export-group");
     group.dataset.target = target;
@@ -567,7 +566,8 @@ function appendFigureControls(node, card) {
     if (hiddenByLinkedPlot(node,fig)) {
       if (fig.checked || fig.image_checked || fig.data_checked) {
         const controls = element('div','linked-export'); controls.dataset.slotId=fig.slot_id;
-        controls.appendChild(figureToolbar(node,fig)); legacy.appendChild(controls);
+        controls.append(element('div','legacy-figure-name',fig.title), figureToolbar(node,fig));
+        legacy.appendChild(controls);
       }
       return;
     }
@@ -594,7 +594,6 @@ function appendFigureControls(node, card) {
 
 function syncFigureToolbar(item, figure) {
   const toolbar = item.querySelector(".fig-toolbar");
-  toolbar.querySelector(".fig-title").textContent = figure.title;
   toolbar.querySelectorAll('input[type="checkbox"]').forEach(check => {
     const target = check.dataset.target;
     check.checked = !!figure[target === "ppt" ? "checked" : `${target}_checked`];
@@ -1384,10 +1383,11 @@ function showBlockInfo(nodeId) {
   if (!dialog.open) dialog.showModal();
 }
 
-function openLightbox(url, caption, source = document.activeElement) {
+function openLightbox(url, title, source = document.activeElement) {
   LIGHTBOX_SOURCE = source;
-  document.getElementById("lightbox-img").src = url;
-  document.getElementById("lightbox-caption").textContent = caption;
+  const img = document.getElementById("lightbox-img");
+  img.src = url;
+  img.alt = title;
   document.getElementById("lightbox-modal").classList.add("open");
   document.getElementById("btn-close-lightbox").focus();
 }

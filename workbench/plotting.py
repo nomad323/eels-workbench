@@ -458,7 +458,7 @@ def make_spectra_figure(
     ax.tick_params(labelsize=8, colors="#52525B")
     ax.grid(True, alpha=0.22, linestyle="-")
     if len(curves) > 1 or any(k for k in curves):
-        ax.legend(fontsize=8, frameon=True, facecolor="#FAFAFA", edgecolor="#E4E4E7")
+        ax.legend(loc="upper right", fontsize=8, frameon=True, facecolor="#FAFAFA", edgecolor="#E4E4E7")
 
     interactive = {
         "kind": "spectrum_1d",
