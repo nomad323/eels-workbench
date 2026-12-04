@@ -83,7 +83,7 @@ def write_figure_data(archive, stem, figure, formats, context):
         ],
     }
     if description.get('kind') == 'eels_field':
-        metadata['notes'] = ['data 为该节点全部位置的 EELS，非当前光标谱；axis_* 给出各维坐标，含区域外 NaN。',
+        metadata['notes'] = ['数据覆盖当前节点网格的全部位置，非当前光标谱；变量含义见 description.array_meanings，axis_* 给出各维坐标。',
             'TXT 按 C 顺序排列前导索引，末轴为列（一维向量单列）；按 arrays 中的 shape 恢复。']
     if "npy" in formats:
         primary = next((key for key in ("data", "curve_1", "after") if key in arrays), next(iter(arrays)))
@@ -129,8 +129,9 @@ def write_figure_data(archive, stem, figure, formats, context):
 def _get_figure(engine, node_id, slot, fmt, indices=None):
     node = engine.nodes[node_id]
     result = engine.cached_results[node_id]
-    if slot in (linked_output.HAADF, linked_output.EELS):
-        return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices)
+    if slot in linked_output.slots(node.block_id, result.packet):
+        return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices,
+                                         raw=engine.cached_packets.get(node.parent_id))
     for fig in result.figures:
         if fig.slot_id == slot:
             return fig

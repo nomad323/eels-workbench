@@ -260,6 +260,15 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertEqual(set(preview["curves"]), {"原始谱", "拟合谱", "残差"})
             a, b, residual = (np.array(preview["curves"][key], dtype=float) for key in ("原始谱", "拟合谱", "残差"))
             np.testing.assert_allclose(a - b, residual, equal_nan=True)
+            out = self.engine.cached_packets[nid]
+            for slot, arrays in [('linked_fit', {'data': pkt.data, 'background': out.background}),
+                                 ('linked_residual', {'data': out.data})]:
+                payload = self.request(f'/api/nodes/{nid}/figures/{slot}/export?format=npy', binary=True)
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    meta = json.loads(archive.read(f'{nid}_{slot}.json'))
+                    for key, expected in arrays.items():
+                        actual = np.load(io.BytesIO(archive.read(meta['arrays'][key]['npy_file'])))
+                        np.testing.assert_array_equal(actual, expected)
             before = self.engine.export_recipe_dict()
             self.request(f"/api/nodes/{nid}/spectrum", {**point, "x": 1})
             self.assertEqual(self.engine.export_recipe_dict(), before)
@@ -726,12 +735,14 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertFalse(node["unavailable"])
             self.assertEqual(node["window_editor"]["primary"], [[-30., 0.], [0., 30.]])
             self.assertEqual(node["params_values"]["window_mode"], "split")
-            self.assertTrue(node["figures"][0]["data_url"].startswith("data:image/png;base64,"))
+            self.assertEqual(node["figures"], [])
+            self.assertIn("linked_fit", [f["slot_id"] for f in node["linked_figures"]])
             modified = self.request(f"/api/nodes/{vid}/params", {"params": {
                 "primary_windows": "-30..-10, 10..30", "window_mode": "manual", "show_fit": True}}, method="PATCH")["state"]
             node = next(n for n in modified["nodes"] if n["node_id"] == vid)
             self.assertEqual(node["window_editor"]["primary"], [[-30., -10.], [10., 30.]])
-            self.assertTrue(any(f["slot_id"] == "zlp_toolbox_fit" for f in node["figures"]))
+            self.assertNotIn("show_fit", node["params_values"])
+            self.assertIn("linked_residual", [f["slot_id"] for f in node["linked_figures"]])
             automatic = self.request(f"/api/nodes/{vid}/params", {"params": {
                 "window_mode": "auto", "primary_windows": "", "alternate_windows": "",
                 "vacuum_mode": "voigt", "ref_node_id": vac_root}}, method="PATCH")["state"]
@@ -741,13 +752,17 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertEqual(len(node["window_editor"]["second_derivative"]), len(e))
             self.assertIn("periodic", self.engine.cached_packets[vid].meta["toolbox_zlp"]["template"]["fft"]["boundary_policy"])
             self.request("/api/nodes", {"parent_id": vid, "block_id": "export_sink",
-                                      "params": {"formats": ["png", "svg", "html", "pptx"],
-                                      "figure_keys": [f"{vid}::zlp_toolbox_residual"]}})
+                                      "params": {"formats": ["png", "svg", "html", "pptx", "npy"],
+                                      "figure_keys": [f"{vid}::linked_fit", f"{vid}::linked_residual"]}})
             archive = self.request("/api/play", {}, binary=True)
             with zipfile.ZipFile(io.BytesIO(archive)) as zf:
                 for suffix in (".png", ".svg", ".html", ".pptx"):
                     self.assertTrue(any(name.endswith(suffix) for name in zf.namelist()))
                 exported = json.loads(zf.read("pipeline.workflow.json"))
+                for suffix, expected in [('linked_fit.npy', science), ('linked_fit__background.npy', self.engine.cached_packets[vid].background),
+                                         ('linked_residual.npy', self.engine.cached_packets[vid].data)]:
+                    name = next(name for name in zf.namelist() if name.endswith(suffix))
+                    np.testing.assert_allclose(np.load(io.BytesIO(zf.read(name))), expected, equal_nan=True)
                 vacuum_node = next(n for n in exported["nodes"] if n["node_id"] == vid)
                 self.assertEqual(vacuum_node["params"]["vacuum_mode"], "voigt")
                 self.assertEqual(vacuum_node["params"]["ref_node_id"], vac_root)
@@ -1010,10 +1025,15 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertFalse(view["unavailable"])
         self.assertNotIn("替代", view["status_reason"])  # retired recipe fields cannot trigger a second fit
         self.assertNotIn("替代拟合", view["metrics"])
-        self.assertEqual(view["figures"][0]["slot_id"], "zlp_toolbox_residual")
+        self.assertEqual(view["figures"], [])
+        self.assertEqual({f["slot_id"] for f in view["linked_figures"]}, {"linked_fit", "linked_residual"})
+        with self.assertRaises(HTTPError) as removed:
+            self.request(f"/api/nodes/{zlp}/figures/zlp_toolbox_residual/export?format=npy", binary=True)
+        self.assertEqual(removed.exception.code, 404)
+        removed.exception.close()
         self.request("/api/nodes", {"parent_id": zlp, "block_id": "export_sink",
                                    "params": {"formats": ["pptx", "png", "svg", "html"],
-                                              "figure_keys": [f"{zlp}::zlp_toolbox_residual"]}})
+                                              "figure_keys": [f"{zlp}::linked_residual"]}})
         archive = self.request("/api/play", {}, binary=True)
         with zipfile.ZipFile(io.BytesIO(archive)) as zf:
             for extension in (".pptx", ".png", ".svg", ".html"):

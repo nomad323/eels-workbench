@@ -355,8 +355,7 @@ class VacuumBackgroundTests(unittest.TestCase):
         self.assertEqual(out.meta["toolbox_zlp"]["settings"]["fixed_baseline"], 0.)
         self.assertNotIn("alternate", out.meta["toolbox_zlp"]["main"])
         figures = render_background(out, params, {})[0]
-        self.assertTrue(figures[0].png_bytes.startswith(b"\x89PNG"))
-        self.assertIn("zlp_toolbox_fit", [f.slot_id for f in figures])
+        self.assertEqual(figures, [])  # no static single-position exports, even for old show_fit
         paused = compute_vacuum(pkt, params, {})
         self.assertTrue(paused.meta["unavailable"])
         self.assertEqual(render_background(paused, params, {})[0], [])

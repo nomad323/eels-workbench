@@ -1,29 +1,63 @@
 """Lazy export targets of linked plots. Reading state never renders or copies a cube."""
 import numpy as np
 
-from .plotting import RenderedFigure, export_figure_slots, make_image_figure, make_spectra_figure
-from .spectrum_preview import OUTPUT_VIEWERS, haadf_display_axes, haadf_plane, select_indices
+from .fit_display import display_range
+from .kernels.nan_lines import grid_selector, pretrim_indices
+from .plotting import RenderedFigure, apply_energy_display_weight, export_figure_slots, make_image_figure, make_spectra_figure
+from .spectrum_preview import OUTPUT_VIEWERS, haadf_display_axes, haadf_plane, local_display_curves, select_indices
 
 HAADF = 'linked_haadf'
 EELS = 'linked_eels'
+FIT = 'linked_fit'
+RESIDUAL = 'linked_residual'
+FIT_BLOCKS = {'pearson_background', 'powerlaw_background', 'zlp_toolbox_pearson', 'zlp_exppoly2',
+              'zlp_exppoly3', 'zlp_exppoly4', 'zlp_power', 'zlp_exp2', 'zlp_vacuum'}
 
 
 def slots(block, pkt):
-    if block not in OUTPUT_VIEWERS | {'ingest_synchronized'} or 'E' not in pkt.axes or pkt.meta.get('unavailable'):
+    if block not in OUTPUT_VIEWERS | FIT_BLOCKS | {'ingest_synchronized'} or 'E' not in pkt.axes or pkt.meta.get('unavailable'):
         return {}
     result = {HAADF: 'HAADF'} if haadf_display_axes(pkt) else {}
+    if block in FIT_BLOCKS:
+        if pkt.background is not None:
+            result.update({FIT: 'EELS 原谱 + 拟合背景（数据：全部位置）', RESIDUAL: '有符号残差（数据：全部位置）'})
+        return result
     result[EELS] = '实时 EELS（数据：全部位置）'
     return result
 
 
-def make_export(block, pkt, params, slot, formats, indices=None):
+def _fit_image(pkt, raw, params, slot, indices, title):
+    curves, extrapolated = local_display_curves(pkt, raw, indices, pretrim_indices(pkt, indices), background=True)
+    e = pkt.axis_values('E')
+    windows = None
+    ylabel = None
+    if slot == FIT:
+        del curves['残差']
+        factor = 1000. if pkt.coords.get('E') and pkt.coords['E'].unit == 'eV' else 1.
+        windows = [(lo / factor, hi / factor, '#3B82F6') for lo, hi in pkt.meta.get('window_editor', {}).get('primary', [])]
+    else:
+        residual, ylabel = apply_energy_display_weight(e, curves['残差'], params.get('weight_mode', 'none'))
+        curves = {'有符号残差': residual}
+    scale = params.get('spectrum_scale', 'linear')
+    if scale == 'asinh':
+        curves = {name: np.arcsinh(values) for name, values in curves.items()}
+        ylabel = f'asinh · {ylabel or "Intensity (counts)"}'
+    if extrapolated.any():
+        title += '（含显示外推）'
+    return make_spectra_figure(e, curves, slot_id=slot, title=title, e_label=pkt.axis_label('E'),
+        e_range=display_range(pkt, params), shaded_windows=windows, y_label_override=ylabel,
+        log_y=slot == FIT and scale == 'log')
+
+
+def make_export(block, pkt, params, slot, formats, indices=None, *, raw=None):
     titles = slots(block, pkt)
     if slot not in titles:
         raise KeyError(slot)
-    chosen = select_indices(pkt, indices if indices is not None else {})
     images = set(formats) & {'png', 'svg', 'html', 'pptx'}
     numeric = set(formats) & {'npy', 'txt', 'mat'}
     fig = RenderedFigure(slot, titles[slot])
+    if images or slot == HAADF:
+        chosen = select_indices(pkt, indices if indices is not None else {})
     if slot == HAADF:
         plane, _, geom = haadf_plane(pkt, chosen)
         def coords(name, length):
@@ -34,7 +68,11 @@ def make_export(block, pkt, params, slot, formats, indices=None):
             return make_image_figure(plane, slot_id=slot, title='HAADF', x_vals=x, y_vals=y,
                 x_label=geom['x_label'], y_label=geom['y_label'], cmap=params.get('haadf_cmap',params.get('cmap','magma')),
                 percentile=params.get('percentile',99.5), local_origin=True)
-    if images:
+    if images and slot in (FIT, RESIDUAL):
+        label = 'EELS 原谱 + 拟合背景' if slot == FIT else '有符号残差'
+        with export_figure_slots({slot: images}):
+            fig = _fit_image(pkt, raw, params, slot, chosen, f'{label} · {chosen}' if chosen else label)
+    elif images:
         position = {a:i for a,i in chosen.items() if a != 'q'}
         sample = pkt.data[tuple(position.get(a,slice(None)) for a in pkt.axes)]
         title = f'局部 EELS · {position}' if position else 'EELS'
@@ -51,4 +89,12 @@ def make_export(block, pkt, params, slot, formats, indices=None):
         fig.data_arrays = {'data':pkt.data, **{f'axis_{a}':pkt.axis_values(a) for a in pkt.axes}}
         fig.data_description = {'kind':'eels_field','axes':list(pkt.axes),'axis_labels':{a:pkt.axis_label(a) for a in pkt.axes},
             'array_meanings':{'data':'该节点全部位置的 EELS；保持命名轴顺序、标尺、符号和 NaN。'}}
+        if slot == FIT:
+            # Never reconstruct raw values by adding residual and background: outside
+            # the fit support those may both be NaN even when the measurement is finite.
+            fig.data_arrays['data'] = grid_selector(pkt.meta.get('nan_line_indices', {}))(raw.data, pkt.axes)
+            fig.data_arrays['background'] = pkt.background
+            fig.data_description['array_meanings'] = {'data': '全部位置原谱（当前节点网格）', 'background': '正式拟合背景，不含显示外推'}
+        elif slot == RESIDUAL:
+            fig.data_description['array_meanings']['data'] = '全部位置的正式有符号残差，不含显示权重或外推。'
     return fig

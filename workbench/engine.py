@@ -45,6 +45,9 @@ class GraphNode:
                 "checked_exports": deepcopy(self.checked_exports)}
 
 
+RETIRED_FIT_VIEW_PARAMS = {'preview_position', 'show_fit', 'residual_norm'}
+
+
 class WorkbenchEngine:
     def __init__(self, workspace_dir: str | Path):
         self.workspace_dir = Path(workspace_dir)
@@ -239,7 +242,10 @@ class WorkbenchEngine:
             params["selection_mode"] = "legacy"  # explicit old delivery configurations remain readable
         if override_params:
             params.update(deepcopy(override_params))
-            if block_id in ("powerlaw_background", "pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum") and "window_mode" not in override_params:
+            if block_id in linked_output.FIT_BLOCKS:
+                for key in RETIRED_FIT_VIEW_PARAMS:
+                    params.pop(key, None)
+            if block_id in linked_output.FIT_BLOCKS and "window_mode" not in override_params:
                 if "primary_windows" in override_params:
                     params["window_mode"] = "manual"
                 elif block_id in ("pearson_background", "powerlaw_background") and any("win_" in k or k == "use_advisor_hint" for k in override_params):
@@ -261,6 +267,16 @@ class WorkbenchEngine:
         self.dirty_nodes.update(other for other in self.node_order if self.nodes[other].block_id == "export_sink")
         return node
 
+    def _check_default_figure(self, node):
+        result = self.cached_results.get(node.node_id)
+        if not result:
+            return
+        if node.block_id in linked_output.FIT_BLOCKS:
+            if linked_output.RESIDUAL in linked_output.slots(node.block_id, result.packet):
+                node.checked_figures[linked_output.RESIDUAL] = 1
+        elif result.figures:
+            node.checked_figures[result.figures[0].slot_id] = 1
+
     def add_child_block(self, parent_id, block_id, override_params=None):
         with self._transaction():
             if parent_id not in self.nodes:
@@ -274,9 +290,7 @@ class WorkbenchEngine:
                 raise ValueError(f"积木拼接防呆拦截: {reason}")
             node = self._create_node(block_id, parent_id, override_params)
             self.execute_dirty()
-            result = self.cached_results.get(node.node_id)
-            if result and result.figures:
-                node.checked_figures[result.figures[0].slot_id] = 1
+            self._check_default_figure(node)
             return node
 
     def insert_on_edge(self, parent_id, child_id, block_id, override_params=None, edge_kind="parent"):
@@ -316,9 +330,7 @@ class WorkbenchEngine:
             self._topological_order()
             self.dirty_nodes |= affected
             self.execute_dirty()
-            result = self.cached_results.get(node.node_id)
-            if result and result.figures:
-                node.checked_figures[result.figures[0].slot_id] = 1
+            self._check_default_figure(node)
             return node
 
     def _extra_area(self, node):
@@ -407,6 +419,8 @@ class WorkbenchEngine:
                 new_params = {'cuts': [], **new_params}
             if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
                 new_params = {**new_params, 'retired_edge_mode': False}
+            if node.block_id in linked_output.FIT_BLOCKS:
+                new_params = {k: v for k, v in new_params.items() if k not in RETIRED_FIT_VIEW_PARAMS}
             specs = {p.name: p for p in BLOCK_REGISTRY[node.block_id].params}
             heavy, changed = False, False
             for key, value in new_params.items():
@@ -965,7 +979,7 @@ class WorkbenchEngine:
                 selected = slot in node.checked_figures if figure_keys is None else f'{nid}::{slot}' in figure_keys
                 if selected:
                     export_figures.append(linked_output.make_export(node.block_id,result.packet,node.params,slot,
-                        (slots or {}).get(slot,{'png','svg','pptx','html'})))
+                        (slots or {}).get(slot,{'png','svg','pptx','html'}), raw=packets.get(node.parent_id)))
             for fig in export_figures:
                 selected = fig.slot_id in node.checked_figures if figure_keys is None else f"{nid}::{fig.slot_id}" in figure_keys
                 if selected:

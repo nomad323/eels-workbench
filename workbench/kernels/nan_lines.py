@@ -17,6 +17,26 @@ def _runs(indices):
                  for lo, hi in zip(breaks[:-1], breaks[1:]))
 
 
+def grid_selector(kept):
+    """Select retained named-axis runs; use a view for a contiguous grid."""
+    runs = {a: _runs(indices) for a, indices in kept.items()}
+    whole = ((slice(None), slice(None)),)
+
+    def cut(array, axes):
+        grid = [runs.get(a, whole) for a in axes]
+        if all(len(parts) == 1 for parts in grid):
+            return array[tuple(parts[0][0] for parts in grid)]
+        shape = tuple(kept[a].size if a in kept else n for a, n in zip(axes, array.shape))
+        out = empty_output(shape, array.dtype)
+        for regions in product(*grid):
+            fit_checkpoint()
+            src, dst = zip(*regions)
+            np.copyto(out[dst], array[src])
+        return out
+
+    return cut
+
+
 def trim_nan_lines(pkt, block_id, ctx):
     data = pkt.data
     stats = ctx.get('output_value_stats')
@@ -48,21 +68,8 @@ def trim_nan_lines(pkt, block_id, ctx):
                              warnings=[*pkt.warnings, warning])
 
     kept = {pkt.axes[i]: np.flatnonzero(used) for i, used in pending.items()}
-    runs = {a: _runs(indices) for a, indices in kept.items()}
+    cut = grid_selector(kept)
     original_sizes = dict(zip(pkt.axes, data.shape))
-    whole = ((slice(None), slice(None)),)
-
-    def cut(array, axes):
-        grid = [runs.get(a, whole) for a in axes]
-        if all(len(parts) == 1 for parts in grid):
-            return array[tuple(parts[0][0] for parts in grid)]
-        shape = tuple(kept[a].size if a in kept else n for a, n in zip(axes, array.shape))
-        out = empty_output(shape, array.dtype)
-        for regions in product(*grid):
-            fit_checkpoint()
-            src, dst = zip(*regions)
-            np.copyto(out[dst], array[src])
-        return out
 
     warnings = list(pkt.warnings)
 

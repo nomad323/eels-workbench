@@ -604,11 +604,12 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .haadf-point-view { min-width: 0; }
 .spectrum-panel { display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; }
 .spectrum-plot-pane { min-width: 0; min-height: 0; overflow: hidden; contain: paint; }
+.spectrum-view:not([data-zoom]) .spectrum-panel.has-residual { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.spectrum-view.fit-view:not([data-zoom]) .haadf-point-view svg { max-height: min(180px, 21vh); }
 .spectrum-panel.has-residual > .spectrum-plot-pane { background: white; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--border-light); }
 .local-spectrum-plot, .local-residual-plot { width: 100%; display: block; touch-action: none; overflow: hidden; }
 .local-spectrum-plot { max-height: 270px; }
-.spectrum-panel.has-residual .local-spectrum-plot { max-height: 180px; }
-.local-residual-plot { max-height: 90px; }
+.spectrum-panel.has-residual .local-spectrum-plot, .local-residual-plot { max-height: min(180px, 21vh); }
 .local-spectrum-plot text, .local-residual-plot text { font-size: 12px; }
 .spectrum-view[data-zoom] {
   position: fixed; inset: 3vh 3vw; z-index: 1200; display: flex; flex-direction: column;
@@ -619,9 +620,8 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .spectrum-view[data-zoom] .linked-spectrum-plots { flex: 1; min-height: 300px; align-items: stretch; }
 .spectrum-view[data-zoom] .haadf-point-view { display: flex; flex-direction: column; min-height: 0; }
 .spectrum-view[data-zoom] .haadf-point-view svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
-.spectrum-view[data-zoom] .spectrum-plot-pane { flex: 2; }
-.spectrum-view[data-zoom] .residual-pane { flex: 1; }
-.spectrum-view[data-zoom] .spectrum-plot-pane > svg { width: 100%; height: 100%; max-height: none; }
+.spectrum-view[data-zoom] .spectrum-plot-pane:not([hidden]) { flex: 1; display: flex; flex-direction: column; }
+.spectrum-view[data-zoom] .spectrum-plot-pane > svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
 #import-cached-group-label { display: flex; flex-direction: column; gap: 4px; }
 #import-cached-group-label[hidden] { display: none; }
 .haadf-point-view[hidden], .spectrum-view[data-zoom] .haadf-point-view[hidden] { display: none; }
@@ -641,6 +641,10 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
   .workflow-node-card { width: 150px; }
 }
 @media (max-width: 700px) {
+  .fit-view:not([data-zoom]) .linked-spectrum-plots { grid-template-columns: minmax(0, 1fr); }
+  .spectrum-view.fit-view:not([data-zoom]) .haadf-point-view svg { max-height: 9vh; }
+  .fit-view:not([data-zoom]) .figure-export-group { gap: 2px; }
+  .fit-view:not([data-zoom]) .figure-export-group:not([data-target="ppt"]) .fig-check-label span { display: none; }
   .workspace { padding: 5px; gap: 6px; grid-template-rows: minmax(180px, 44vh) minmax(0, 1fr); }
   .node-inspector { flex: 0 0 43%; }
   .workflow-tip, #workflow-node-count { display: none; }

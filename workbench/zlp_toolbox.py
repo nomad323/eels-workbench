@@ -5,18 +5,15 @@ calibration, fit windows and declared settings enter the fits. Existing Pearson
 and core-loss power-law blocks are intentionally not replaced.
 """
 import json
-import math
 
 import numpy as np
 
 from .block_spec import ParamSpec
 from .fit_jobs import fit_checkpoint
 from .fit_windows import resolve_windows, window_params
-from .fit_display import display_range
 from .kernels.large_arrays import empty_output, full_output, has_finite
 from .kernels.spectral import _spectrum_tiles
 from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, prepare_profile, validate_settings
-from .plotting import make_image_figure, make_spectra_figure
 
 SOURCE = "AlGaN/scripts/eels_toolbox_background.py::profile (approved pure-array extraction)"
 VERSION = "toolbox-background-array-port-v1"
@@ -27,13 +24,7 @@ TITLES = {"toolbox-pearson": "Toolbox Pearson", "exppoly2": "C·e^(ax+bx²)", "e
 
 def params_for(method):
     defaults = default_settings(method)
-    params = window_params() + [
-        ParamSpec("preview_position", "预览位置索引", kind="number", tier="light", default=0, min_val=0, step=1,
-                  description="对除 E 和显示轴(q优先)之外的轴按原顺序展平；只选择预览，不改变拟合范围。"),
-        ParamSpec("show_fit", "显示拟合诊断", kind="checkbox", tier="light", default=False),
-        ParamSpec("residual_norm", "残差色阶", kind="select", tier="light", default="asinh",
-                  options=[{"value": v, "label": v} for v in ("asinh", "linear", "symlog")]),
-    ]
+    params = window_params()
     for name, label, minimum, maximum, step in [
         ("energy_scale_mev", "能量数值尺度 (meV)", 1e-12, None, None),
         ("min_window_channels", "每窗最少通道", 1, None, 1),
@@ -202,42 +193,11 @@ def compute_background(pkt, params, _ctx, *, method):
         warnings.append("本块没有有效主拟合残差，下游暂停；请检查标尺、窗口与支持域")
     report.update(configured=True, settings=settings, energy_to_mev=factor, arrays_axes=list(pkt.axes),
                   fit_axes=[ax for ax in pkt.axes if ax != "E"], window_support=window_support,
-                  main=main, series=series_info, raw_data=pkt.data, raw_series=dict(pkt.series),
+                  main=main, series=series_info,
                   interpretation="Signed candidate residual, not proven phonon-only spectrum")
     return pkt.copy_with(data=residual, background=main["primary"]["background"], series=new_series,
                          meta={**pkt.meta, "toolbox_zlp": report, "window_editor": editor, "unavailable": not available},
                          warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"{VERSION}:{method}"])
-
-
-def _finite_mean(array, axis):
-    valid = np.isfinite(array)
-    count = valid.sum(axis=axis)
-    total = np.where(valid, array, 0.).sum(axis=axis)
-    return np.divide(total, count, out=np.full(np.shape(total), np.nan), where=count > 0)
-
-
-def _preview(pkt, array, position, *, pretrim=False):
-    if array.ndim == 1:
-        if position != 0:
-            raise ValueError("一维谱的预览位置索引只能为 0")
-        return array, None, None, ""
-    non_e = [ax for ax in pkt.axes if ax != "E"]
-    display_axis = "q" if "q" in non_e else non_e[-1]
-    leading = [a for a in non_e if a != display_axis]
-    shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in leading)
-    positions = math.prod(shape)
-    if position >= positions:
-        raise ValueError(f"预览位置索引须在 0–{positions-1}，不自动改选位置")
-    where = dict(zip(leading, np.unravel_index(position, shape)))
-    if pretrim:
-        from .kernels.nan_lines import pretrim_indices
-        where = pretrim_indices(pkt, where)
-    image = array[tuple(where.get(a, slice(None)) for a in pkt.axes)]
-    if pkt.axes.index("E") < pkt.axes.index(display_axis):
-        image = image.T
-    if pretrim and (kept := pkt.meta.get('nan_line_indices', {}).get(display_axis)) is not None:
-        image = image[kept]
-    return _finite_mean(image, axis=0), image, display_axis, f" · 位置 {position}"
 
 
 def render_background(pkt, params, _ctx):
@@ -250,31 +210,4 @@ def render_background(pkt, params, _ctx):
     metrics["主拟合"] = f"{np.count_nonzero(info['primary']['success'])}/{np.count_nonzero(info['attempted'])}"
     if pkt.meta.get("unavailable"):
         return [], metrics, "needs_review", reason
-    pos = params.get("preview_position", 0)
-    if isinstance(pos, bool) or not isinstance(pos, (float, int)) or not np.isfinite(pos) or pos < 0 or int(pos) != pos:
-        raise ValueError("预览位置必须是非负整数")
-    e = pkt.axis_values("E")
-    try:
-        curve, image, display_axis, suffix = _preview(pkt, pkt.data, int(pos))
-    except ValueError as exc:
-        if 'nan_line_indices' not in pkt.meta:
-            raise
-        return [], metrics, "needs_review", str(exc)
-    curves = pkt.series or {"有符号残差" + suffix: curve}
-    title = TITLES[report["method"]]
-    if not any(np.isfinite(values).any() for values in curves.values()):
-        return [], metrics, "needs_review", reason + "; 当前预览位置无有效残差支持，请明确选择其他位置索引"
-    figures = [make_spectra_figure(e, curves, slot_id="zlp_toolbox_residual", title=title + " · 净残差" + suffix,
-                                   e_label=pkt.axis_label("E"), e_range=display_range(pkt, params))]
-    if image is not None and np.isfinite(image).any():
-        figures.append(make_image_figure(image, slot_id="zlp_toolbox_residual_map", title=title + " · 残差图" + suffix,
-                                         x_vals=e, y_vals=pkt.axis_values(display_axis), x_label=pkt.axis_label("E"),
-                                         y_label=pkt.axis_label(display_axis), cmap="RdBu_r", norm_mode=params.get("residual_norm", "asinh")))
-    if params.get("show_fit", False):
-        raw = _preview(pkt, report["raw_data"], int(pos), pretrim=True)[0]
-        bg = _preview(pkt, pkt.background, int(pos))[0]
-        windows = [(lo / report["energy_to_mev"], hi / report["energy_to_mev"], "#3B82F6") for lo, hi in report["primary_windows_mev"]]
-        figures.append(make_spectra_figure(e, {"原始谱": raw, "主窗背景": bg},
-                                          slot_id="zlp_toolbox_fit", title=title + " · 拟合诊断" + suffix,
-                                          e_label=pkt.axis_label("E"), shaded_windows=windows, e_range=display_range(pkt, params)))
-    return figures, metrics, "needs_review" if pkt.warnings else "ok", reason
+    return [], metrics, "needs_review" if pkt.warnings else "ok", reason

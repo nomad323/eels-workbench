@@ -14,7 +14,7 @@ from workbench.kernels.nan_lines import trim_nan_lines
 from workbench.kernels.npy_io import AxisCoord
 from workbench.linked_output import EELS, HAADF, make_export
 from workbench.packet import DataPacket
-from workbench.zlp_toolbox import _preview
+from workbench.linked_output import FIT, make_export
 
 
 class NaNLineTests(unittest.TestCase):
@@ -147,9 +147,10 @@ class NaNLineTests(unittest.TestCase):
             np.testing.assert_allclose(preview['curves']['拟合谱'], source[2, 0])
             transient = engine.spectrum_preview(fit.node_id, {'y': 1, 'x': 0}, windows)
             np.testing.assert_allclose(transient['curves']['拟合谱'], preview['curves']['拟合谱'])
-            # Toolbox-style diagnostic rasters also gather on the packed grid.
-            curve, _, _, _ = _preview(result, source, 1, pretrim=True)
-            np.testing.assert_allclose(curve, source[2].mean(axis=0))
+            field = make_export(fit.block_id, result, fit.params, FIT, {'npy'}, raw=packet)
+            np.testing.assert_array_equal(field.data_arrays['data'], source[[0, 2, 3]])
+            np.testing.assert_array_equal(field.data_arrays['background'], result.background)
+            np.testing.assert_array_equal(field.data_arrays['axis_y'], result.axis_values('y'))
             pool = engine.add_child_block(fit.node_id, 'spatial_pooling', {'y_factor': 2})
             self.assertTrue(engine.cached_packets[pool.node_id].meta['unavailable'])
             self.assertIn('内部缺口', engine.cached_results[pool.node_id].status_reason)

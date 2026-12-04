@@ -257,7 +257,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
     for aliases, block_id in toolbox_aliases:
         if any(alias in compact for alias in aliases):
             nodes.append({"node_id": "n_toolbox_zlp", "parent_id": "n_root", "block_id": block_id,
-                          "params": {}, "checked_figures": {"zlp_toolbox_residual": 2}})
+                          "params": {}, "checked_figures": {"linked_residual": 2}})
             return {"schema": "eels-scratch-workflow-v1", "name": f"Agent 编排: {goal[:18]}",
                     "description": goal + "；需核对校能与默认零点左右30通道窗，必要时手动或自动调整", "nodes": nodes}
 
@@ -289,7 +289,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
                     "block_id": "pearson_background",
                     "parent_id": "n_zlp",
                     "params": {"asymmetric": True, "neg_penalty": 4.0, "left_win_lo_pct": 6.0, "left_win_hi_pct": 20.0, "right_win_lo_pct": 72.0, "right_win_hi_pct": 94.0, "weight_mode": "e2", "norm_mode": "asinh"},
-                    "checked_figures": {"pearson_envelope_fit": 2, "pearson_signed_residual_1d": 2, "pearson_residual_2d_map": 2},
+                    "checked_figures": {"linked_fit": 2, "linked_residual": 2, "pearson_residual_2d_map": 2},
                 },
             ]
         )
@@ -310,7 +310,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
                 "block_id": "powerlaw_background",
                 "parent_id": "n_adv",
                 "params": {"use_advisor_hint": True, "win_lo_pct": 32.0, "win_hi_pct": 46.0, "signal_win_pct": 18.0, "map_cmap": "inferno"},
-                "checked_figures": {"powerlaw_fit_diagnostic": 2, "powerlaw_net_element_map": 1},
+                "checked_figures": {"linked_fit": 2, "linked_residual": 1},
             },
             {
                 "node_id": "n_part",

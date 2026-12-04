@@ -26,10 +26,6 @@ def params_for_vacuum():
             {"value": "voigt", "label": "真空模板 × Voigt 卷积"}]),
         ParamSpec("template_align", "先对齐真空零峰", kind="checkbox", default=True,
                   description="在真空数据自身逐谱寻峰，非循环对齐后取有限共同支持的全域均值；不改变测量谱能轴。"),
-        ParamSpec("preview_position", "预览位置索引", kind="number", tier="light", default=0, min_val=0, step=1),
-        ParamSpec("show_fit", "显示拟合诊断", kind="checkbox", tier="light", default=False),
-        ParamSpec("residual_norm", "残差色阶", kind="select", tier="light", default="asinh",
-                  options=[{"value": v, "label": v} for v in ("asinh", "linear", "symlog")]),
     ]
     labels = dict(min_window_channels="每窗最少通道", extra_fit_channels="参数数之外最少通道", max_nfev="最大函数评估次数",
                   boundary_fraction="触边判定比例", fixed_baseline="固定额外常数底 (counts)", noise_floor_counts="WLS 噪声计数下限",
@@ -156,7 +152,7 @@ def compute_vacuum(pkt, params, ctx):
     report.update(configured=True, version="vacuum-template-wls-v1", settings=settings,
                   parameter_order=["A_counts", "shift_meV"] + (["sigma_meV", "gamma_HWHM_meV"] if mode == "voigt" else []),
                   energy_to_mev=factor, arrays_axes=list(pkt.axes), fit_axes=[ax for ax in pkt.axes if ax != "E"],
-                  main=main, series=series_info, raw_data=pkt.data, raw_series=dict(pkt.series),
+                  main=main, series=series_info,
                   template={**template_info, "node_id": ref_id, "dataset_key": params.get("vacuum_dataset_key", ""),
                             "energy_mev": te, "shape": ty, "fft": fft.info if fft else None},
                   interpretation="Signed candidate residual; finite measured-template support, no physical PSF acceptance")

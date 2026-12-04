@@ -507,6 +507,8 @@ function hiddenByLinkedPlot(node, fig) {
   if (!node.linked_figures?.length) return false;
   const hasImage = node.linked_figures.some(f => f.slot_id === 'linked_haadf');
   if (['raw_haadf','aligned_haadf_clean','stacked_image','area_image'].includes(fig.slot_id)) return hasImage;
+  if (['powerlaw_fit_diagnostic','powerlaw_net_spectrum','pearson_envelope_fit','pearson_signed_residual_1d'].includes(fig.slot_id))
+    return node.linked_figures.some(f => f.slot_id === 'linked_fit');
   return ['spatial_image','spatial_profile','raw_eq_preview','raw_local_eels','zlp_aligned_eq','zlp_aligned_spectra','area_mean_eels'].includes(fig.slot_id);
 }
 
@@ -651,7 +653,7 @@ function buildBlockCardDOM(node) {
     const slides = element("div", "export-slides-scroll");
     slides.id = "export-slides-container";
     card.appendChild(slides);
-  } else {
+  } else if (!node.spectrum_preview) {
     card.appendChild(element("p", "empty-hint", node.status_reason || "此节点暂未生成图件。请检查参数或上游数据。"));
   }
   const metrics = element("div", "metrics-bar");
@@ -995,7 +997,7 @@ async function patchNodeParam(nodeId, patch, isLight, fitAttempt = null) {
           card.querySelectorAll('.curve-preview').forEach(view => view.dispose());
           card.replaceChildren(...[editor,viewer].filter(Boolean));
           if (updated.figures.length) appendFigureControls(updated, card);
-          else card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
+          else if (!updated.spectrum_preview) card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
         }
         card.querySelectorAll(".fig-item").forEach(item => {
           const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);
@@ -1443,7 +1445,8 @@ async function downloadFigure(nodeId, slotId, target, button) {
   button.dataset.exporting = "true";
   button.disabled = true;
   const dataset = rootDatasetSignature();
-  const indices = button.closest('.spectrum-view')?.exportIndices?.();
+  const wholeFitField = target === 'data' && ['linked_fit','linked_residual'].includes(slotId);
+  const indices = !wholeFitField && button.closest('.spectrum-view')?.exportIndices?.();
   const query = indices ? '&indices=' + encodeURIComponent(JSON.stringify(indices)) : '';
   const task = ProjectStatus.begin(target === "image" ? "正在导出图片…" : "正在导出数据与说明…");
   try {

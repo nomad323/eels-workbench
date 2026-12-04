@@ -155,7 +155,7 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       const revision = node.metrics['更新版本'];
       node.figures = node.figures.map(f => ({ ...f, ...figure(f.slot_id, f.slot_id === 'row' ? node.params_values.inspect_row : revision), checked: f.checked, slide_page: f.slide_page }));
       // A row slider affects just the row preview, not the comparison figure.
-      if (Object.hasOwn(body.params, 'inspect_row')) node.figures[0] = figure('comparison');
+      if (node.figures.length && Object.hasOwn(body.params, 'inspect_row')) node.figures[0] = figure('comparison');
       if (Object.hasOwn(body.params, 'show_diff')) node.figures = body.params.show_diff ? [figure('comparison'), figure('row', node.params_values.inspect_row)] : [figure('comparison')];
       syncCart();
       result = { state };
@@ -772,29 +772,33 @@ test('toolbox fit windows are explicit and advanced solver controls stay folded 
   assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
 });
 
-test('light preview position recovers figures from an initially unsupported location without rebuilding controls', async t => {
-  const { page } = await openFixture(t, undefined, state => {
-    state.nodes[1].block_id = 'zlp_exppoly2';
-    state.nodes[1].figures = [];
-    state.nodes[1].params_schema = [{ name: 'preview_position', label: '预览位置索引', kind: 'number', tier: 'light', default: 0, min_val: 0, step: 1 }];
-    state.nodes[1].params_values.preview_position = 0;
-  });
-  await page.route('**/api/nodes/align/params', async route => {
-    const state = await page.evaluate(() => structuredClone(APP_STATE));
-    const node = state.nodes[1];
-    node.params_values.preview_position = route.request().postDataJSON().params.preview_position;
-    node.figures = node.params_values.preview_position ? [figure('zlp_toolbox_residual'), figure('zlp_toolbox_residual_map')] : [];
-    await route.fulfill({ json: { state } });
-  });
-  const input = page.getByLabel('预览位置索引', { exact: true });
-  const original = await input.elementHandle();
-  for (const value of ['1', '0', '1']) {
-    await input.fill(value); await input.press('Enter');
-    await page.waitForFunction(v => document.querySelectorAll('.fig-item').length === (v === '0' ? 0 : 2), value);
-    assert.equal(await page.evaluate(el => el.isConnected, original), true);
+test('fit exports sit directly under the live plots and are visible without scrolling', async t => {
+  for (const block of ['zlp_exppoly2', 'pearson_background', 'powerlaw_background']) {
+    const { page } = await openFixture(t, undefined, state => {
+      linkedSpectrum(state);
+      const node = state.nodes[1];
+      node.block_id = block;
+      node.figures = block === 'pearson_background' ? ['pearson_envelope_fit','pearson_signed_residual_1d'].map(s => figure(s)) :
+        block === 'powerlaw_background' ? ['powerlaw_fit_diagnostic','powerlaw_net_spectrum'].map(s => figure(s)) : [];
+    });
+    const card = page.locator('#card-align');
+    await card.locator('.haadf-marker').waitFor({state:'attached'});
+    assert.equal(await card.locator('.fig-item, .empty-hint').count(), 0);
+    for (const size of [{width:1366,height:768}, {width:1024,height:768}, {width:390,height:844}]) {
+      await page.setViewportSize(size);
+      const bottom = await card.evaluate(el => el.getBoundingClientRect().top + el.clientHeight);
+      for (const slot of ['linked_haadf','linked_fit','linked_residual']) {
+        const panel = card.locator('.linked-export[data-slot-id="'+slot+'"]');
+        const chart = await panel.locator('svg').boundingBox();
+        for (const button of await panel.locator('button').all()) {
+          const b = await button.boundingBox();
+          assert.ok(b.y >= chart.y + chart.height - 1 && b.y + b.height <= bottom &&
+            b.x >= chart.x - 1 && b.x + b.width <= chart.x + chart.width + 1, JSON.stringify({size,slot,b,chart,bottom}));
+        }
+      }
+    }
+    assert.equal(await card.evaluate(el => el.scrollTop), 0);
   }
-  assert.equal(await page.locator('.figure-options').count(), 0);
-  assert.equal(await page.locator('.fig-item > .fig-toolbar').count(), 2);
 });
 
 test('legacy JSON window arrays from a recipe display as editable numeric ranges without brackets', async t => {
@@ -1001,7 +1005,7 @@ test('figure data export flushes pending light and fit updates before requesting
   await page.evaluate(() => {
     const slider = document.querySelector('#param-align-inspect_row');
     slider.value = '20'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    document.querySelector('.fig-toolbar[data-slot-id="row"] .figure-data-download').click();
+    document.querySelector('.fig-toolbar[data-slot-id="linked_residual"] .figure-data-download').click();
   });
   await download;
   assert.equal(committed.inspect_row, 20);
@@ -1327,6 +1331,8 @@ test('nodes without figures or parameters still have usable actions and review w
 
 function linkedSpectrum(state) {
   const n = state.nodes[1]; n.block_id = 'zlp_exppoly2'; n.spectrum_preview = true;
+  n.figures = [];
+  n.linked_figures = ['linked_haadf','linked_fit','linked_residual'].map(slot_id => ({slot_id,title:slot_id}));
   n.params_schema = [{name:'primary_windows',label:'主拟合窗 (meV)',kind:'windows'}];
   n.params_values = {primary_windows:[[-60,-20],[20,60]],window_mode:'manual'};
   n.window_editor = {mode:'manual',primary:[[-60,-20],[20,60]],alternate:[],x:[-100,-99,0,99,100],y:[1,2,50,2,1]};
@@ -1492,10 +1498,10 @@ test('fit and residual use independent SVG viewports with fit windows confined t
   assert.equal(windows.length, 10);
   assert.ok(windows.every(window => window.top === frame.top && window.bottom === frame.bottom));
   const mainBox = await main.boundingBox(), residualBox = await residual.boundingBox();
-  assert.ok(mainBox.y + mainBox.height <= residualBox.y, 'Independent plots must not overlap');
+  assert.ok(mainBox.x + mainBox.width <= residualBox.x && mainBox.y === residualBox.y, 'Normal view places the spectra side by side');
   for (const x of [48, 618]) {
     const a = await svgPoint(main, x, 33), b = await svgPoint(residual, x, 33);
-    assert.ok(Math.abs(a.x - b.x) < 1, 'Both plots keep aligned energy axes');
+    assert.ok(Math.abs((a.x - mainBox.x) - (b.x - residualBox.x)) < 1, 'Both plots keep the same energy scale');
   }
   const before = await main.locator('.fit-window-boundary').first().getAttribute('x1');
   const from = await svgPoint(residual, 160, 65), to = await svgPoint(residual, 220, 65);
@@ -1781,7 +1787,7 @@ for (const scale of ['linear', 'asinh', 'log']) {
     assert.equal(await original.getAttribute('d'), originalPath, 'The model must not rescale the measured ZLP');
     assert.deepEqual(await rawTicks(), originalTicks);
 
-    for (const [name, top, height] of [['原始谱',33,257], ['拟合谱',33,257], ['残差',33,77]]) {
+    for (const [name, top, height] of [['原始谱',33,257], ['拟合谱',33,257], ['残差',33,257]]) {
       const clip = await page.locator(`[data-curve="${name}"]`).evaluate(path => {
         const match = /^url\(#(.+)\)$/.exec(path.getAttribute('clip-path') || '');
         const rect = match && document.getElementById(match[1])?.querySelector('rect');

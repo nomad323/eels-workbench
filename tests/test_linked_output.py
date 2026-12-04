@@ -9,7 +9,7 @@ from scipy.io import loadmat
 
 from workbench.figure_data_export import write_figure_data
 from workbench.kernels.npy_io import AxisCoord
-from workbench.linked_output import EELS, HAADF, make_export, slots
+from workbench.linked_output import EELS, FIT, FIT_BLOCKS, HAADF, RESIDUAL, make_export, slots
 from workbench.packet import DataPacket
 
 
@@ -39,6 +39,31 @@ class LinkedOutputTests(unittest.TestCase):
             lines=z.read('area.txt').decode().splitlines()
             np.testing.assert_array_equal(np.loadtxt(lines[start:start+n]).reshape(info['shape']),pkt.data)
             np.testing.assert_array_equal(np.load(io.BytesIO(z.read('area__axis_x.npy'))),[13,11,9,7])
+
+    def test_fit_exports_keep_selected_q_for_images_but_all_named_axes_for_data(self):
+        raw = self.pkt
+        bg = np.full_like(raw.data, 700.)
+        bg[0] = np.nan  # measured channel outside scientific model support
+        pkt = raw.copy_with(data=raw.data - bg, background=bg)
+        for block in FIT_BLOCKS:
+            self.assertEqual(set(slots(block, pkt)), {HAADF, FIT, RESIDUAL})
+            self.assertFalse(slots(block, pkt.copy_with(meta={'unavailable': True})))
+        selected = {'t': 1, 'y': 2, 'x': 3, 'q': 4}
+        index = (slice(None), 1, 2, 3, 4)
+        for slot in (FIT, RESIDUAL):
+            fig = make_export('zlp_vacuum', pkt, {}, slot, {'html','npy'}, selected, raw=raw)
+            self.assertEqual(fig.data_description['axes'], raw.axes)
+            np.testing.assert_array_equal(fig.data_arrays['axis_q'], raw.axis_values('q'))
+            if slot == FIT:
+                np.testing.assert_array_equal(fig.data_arrays['data'], raw.data)
+                self.assertIs(fig.data_arrays['background'], bg)
+                traces = {'原始谱': raw.data[index], '拟合谱': bg[index]}
+            else:
+                self.assertIs(fig.data_arrays['data'], pkt.data)
+                traces = {'有符号残差': pkt.data[index]}
+            self.assertEqual(set(fig.interactive_trace['curves']), set(traces))
+            for name, expected in traces.items():
+                np.testing.assert_allclose(np.array(fig.interactive_trace['curves'][name], float), expected, equal_nan=True)
 
     def test_haadf_image_uses_selected_frame_and_eels_image_uses_selected_position(self):
         pkt = self.pkt

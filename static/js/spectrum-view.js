@@ -21,6 +21,7 @@
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
     const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
+    box.classList.toggle('fit-view', fitView);
     const controls = el('div', 'spectrum-position-controls');
     const plots = el('div', 'linked-spectrum-plots');
     const imageBox = el('div', 'haadf-point-view');
@@ -28,7 +29,7 @@
     imageBox.appendChild(image);
     const spectrum = sv('svg', { viewBox: spectrumViewBox(360), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS、拟合谱及绝对能量拟合窗' });
     spectrum.classList.add('local-spectrum-plot');
-    const residual = sv('svg', { viewBox: spectrumViewBox(180), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS 有符号残差' });
+    const residual = sv('svg', { viewBox: spectrumViewBox(360), role: 'img', overflow: 'hidden', 'aria-label': '局部 EELS 有符号残差' });
     residual.classList.add('local-residual-plot');
     const clipPrefix = 'local-spectrum-clip-' + nextClip++;
     // Clip at the HTML panes too: no SVG paint (including during a drag or resize)
@@ -45,7 +46,8 @@
     const rawTop = 33, rawBottom = 290;
     plots.append(imageBox, spectrumBox);
     for (const fig of node.linked_figures || []) {
-      const host = fig.slot_id === 'linked_haadf' ? imageBox : spectrumBox;
+      const host = fig.slot_id === 'linked_haadf' ? imageBox : fig.slot_id === 'linked_fit' ? mainPane :
+        fig.slot_id === 'linked_residual' ? residualPane : spectrumBox;
       host.classList.add('linked-export'); host.dataset.slotId = fig.slot_id;
       host.appendChild(toolbar(fig));
     }
@@ -252,7 +254,7 @@
       spectrumBox.classList.toggle('has-residual', visible);
       if (!visible) return;
       text(residual,333,17,'局部 EELS · 有符号残差',{'font-weight':'bold',class:'plot-title'});
-      if (message) text(residual,333,80,message,{class:'residual-notice'});
+      if (message) text(residual,333,160,message,{class:'residual-notice'});
     }
     function drawSpectrum() {
       if (!data) return;
@@ -306,7 +308,7 @@
       // Keep the measured ZLP as the reference; model extrapolation must not flatten it.
       const rawValues=selected(curves['原始谱']).map(v=>transform(v));
       const rawAxis=axis(spectrum,rawValues,rawTop,rawBottom);
-      const residualAxis=residualValues.length?axis(residual,residualValues.map(v=>transform(v,true)),33,110,true):null;
+      const residualAxis=residualValues.length?axis(residual,residualValues.map(v=>transform(v,true)),rawTop,rawBottom,true):null;
       const windowLayer = sv('g', {'clip-path':`url(#${rawAxis.clipId})`});
       spectrum.appendChild(windowLayer);
       for (const [i, pair] of windows.entries()) {
@@ -345,7 +347,7 @@
       // Pointer capture still delivers moves and release over the residual. Ignore those
       // coordinates; releasing outside finishes the last edit actually made in the fit plot.
       const p = point(event, spectrum);
-      if (p.y < rawTop || p.y > rawBottom) return;
+      if (p.x < 48 || p.x > 618 || p.y < rawTop || p.y > rawBottom) return;
       if (!drag.moved && Math.abs(p.x - drag.x) < 3) return;
       drag.moved = true;
       const delta = energy(p.x) - drag.start, pair = drag.pair.slice();

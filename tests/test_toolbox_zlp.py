@@ -254,16 +254,11 @@ class ToolboxPacketTests(unittest.TestCase):
         pkt = pkt.copy_with(axes=["y", "x", "q", "E"], data=data)
         output = compute_background(pkt, params, {}, method="exppoly2")
         before = output.data.copy()
-        figures, _, _, _ = render_background(output, params, {})
-        self.assertEqual([f.slot_id for f in figures], ["zlp_toolbox_residual", "zlp_toolbox_residual_map"])
-        self.assertTrue(figures[0].png_bytes.startswith(b"\x89PNG"))
-        self.assertTrue(figures[0].svg_bytes)
-        more = render_background(output, {**params, "show_fit": True, "show_sensitivity": True, "preview_position": 3}, {})[0]
-        self.assertEqual([f.slot_id for f in more], ["zlp_toolbox_residual", "zlp_toolbox_residual_map", "zlp_toolbox_fit"])
-        self.assertNotIn("替代拟合", render_background(output, params, {})[1])
+        figures, metrics, _, _ = render_background(output, {**params, "preview_position": 99, "show_fit": True}, {})
+        self.assertEqual(figures, [])
+        self.assertEqual(metrics["主拟合"], "12/12")
+        self.assertNotIn("替代拟合", metrics)
         np.testing.assert_array_equal(output.data, before)
-        with self.assertRaisesRegex(ValueError, "预览位置索引"):
-            render_background(output, {**params, "preview_position": 99}, {})
 
     def test_empty_selected_position_is_not_drawn_as_a_zero_map_or_auto_replaced(self):
         pkt, params = packet_for()
@@ -274,9 +269,8 @@ class ToolboxPacketTests(unittest.TestCase):
         self.assertFalse(output.meta["unavailable"])
         figures, _, status, reason = render_background(output, params, {})
         self.assertEqual(figures, [])
-        self.assertEqual(status, "needs_review")
-        self.assertIn("当前预览位置无有效残差支持", reason)
-        self.assertEqual(len(render_background(output, {**params, "preview_position": 1}, {})[0]), 2)
+        self.assertNotIn("预览位置", reason)
+        self.assertEqual(status, "needs_review" if output.warnings else "ok")
 
     def test_draft_nodes_pause_downstream_resume_on_configuration_and_roundtrip_with_atomic_rollback(self):
         pkt, params = packet_for()
@@ -302,13 +296,17 @@ class ToolboxPacketTests(unittest.TestCase):
                 engine.update_node_params(block.node_id, {"primary_windows": "[[3,2]]"})
             self.assertEqual(engine.export_recipe_dict(), recipe)
             self.assertIs(engine.cached_packets[block.node_id], before)
-            result = engine.update_node_params(block.node_id, {"show_fit": True})
+            result = engine.update_node_params(block.node_id, {"display_from_fit_start": True})
             self.assertEqual(result["mode"], "light_fast")
             self.assertIs(engine.cached_packets[block.node_id], before)
             recipe = engine.export_recipe_dict()
             legacy = next(n for n in recipe["nodes"] if n["node_id"] == block.node_id)
             legacy["params"].update(alternate_windows="not a window", show_sensitivity=True)
-            engine.load_recipe_dict(recipe)
+            import copy
+            old_recipe = copy.deepcopy(recipe)
+            old_block = next(n for n in old_recipe["nodes"] if n["node_id"] == block.node_id)
+            old_block["params"].update(preview_position=999, residual_norm="asinh", show_fit=True)
+            engine.load_recipe_dict(old_recipe)
             self.assertNotIn("alternate", engine.cached_packets[block.node_id].meta["toolbox_zlp"]["main"])
             self.assertEqual(engine.export_recipe_dict(), recipe)
             self.assertFalse(list(engine.recipes_dir.iterdir()))

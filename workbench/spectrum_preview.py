@@ -173,12 +173,7 @@ def momentum_preview(pkt, requested, *, include_image=True, params=None, haadf_c
     return to_jsonable(result)
 
 
-def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None,
-                     momentum_map=False, haadf_cache=None, raw_indices=None):
-    if momentum_map and "q" in pkt.axes:
-        return momentum_preview(pkt, requested, include_image=include_image, params=params, haadf_cache=haadf_cache)
-    params = params or {}
-    indices = select_indices(pkt, requested)
+def local_display_curves(pkt, raw, indices, raw_indices, *, background):
     curves = {"原始谱": local_curve(raw, raw.data, indices if raw_indices is None else raw_indices)}
     extrapolated = np.zeros(len(pkt.axis_values("E")), bool)
     if background and pkt.background is not None and not pkt.meta.get("unavailable"):
@@ -188,6 +183,16 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
         curves["拟合谱"] = np.where(np.isfinite(curves["原始谱"]), view_bg, np.nan)
         curves["残差"] = curves["原始谱"] - curves["拟合谱"]
         extrapolated = np.isfinite(curves["拟合谱"]) & ~np.isfinite(scientific_bg)
+    return curves, extrapolated
+
+
+def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True, params=None,
+                     momentum_map=False, haadf_cache=None, raw_indices=None):
+    if momentum_map and "q" in pkt.axes:
+        return momentum_preview(pkt, requested, include_image=include_image, params=params, haadf_cache=haadf_cache)
+    params = params or {}
+    indices = select_indices(pkt, requested)
+    curves, extrapolated = local_display_curves(pkt, raw, indices, raw_indices, background=background)
     coord = pkt.coords.get("E")
     factor = 1000. if coord and coord.unit == "eV" else 1.
     # Match all shared fitting windows, which are explicitly stored in meV.
