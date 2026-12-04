@@ -342,12 +342,14 @@ class SpectrumPreviewTests(unittest.TestCase):
         from workbench.plotting import energy_display_scale
         self.assertEqual(energy_display_scale(np.array([-.1, .2]), 'eV'), (1000., 'meV'))
         self.assertEqual(energy_display_scale(np.array([400000., 600000.]), 'meV'), (.001, 'eV'))
+        self.assertEqual(energy_display_scale(np.array([510., 500.]), 'eV'), (1., 'eV'))
+        self.assertEqual(energy_display_scale(np.array([500000., 509999.]), 'meV'), (1., 'meV'))
         self.assertEqual(energy_display_scale(np.array([1., 2.]), 'ch'), (1., 'ch'))
         raw = DataPacket('calibrated', axes=['y', 'x', 'E'], data=np.ones((2, 3, 8)), haadf=np.ones((2, 3)),
                          coords={'y': AxisCoord(.5, 2., 'nm'), 'x': AxisCoord(.2, 4., 'nm'), 'E': AxisCoord(.01, 400., 'eV')})
         result = spectrum_preview(raw, raw, {}, background=False)
-        self.assertEqual(result['display']['energy_unit'], 'eV')
-        self.assertEqual(result['display']['x_factor'], .001)
+        self.assertEqual(result['display']['energy_unit'], 'meV')  # narrow span at high offset
+        self.assertEqual(result['display']['x_factor'], 1.)
         self.assertEqual(result['haadf']['x_coord'], {'scale': .2, 'offset': 4., 'unit': 'nm'})
         self.assertIn('(nm)', result['haadf']['x_label'])
 

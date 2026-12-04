@@ -51,7 +51,7 @@ window.CurvePreview = (() => {
     }
     return {root, draw};
   }
-  function create(nodeId, fig) {
+  function create(nodeId, fig, state = {}) {
     const host = html('div','curve-preview'), body = html('div','curve-body');
     const plot = html('button','curve-surface'), img = html('img','fig-img'); plot.type = 'button'; plot.append(img);
     img.draggable = false;
@@ -65,12 +65,15 @@ window.CurvePreview = (() => {
     plot.onclick = () => { if (!dialog.open) { dialog.prepend(body); dialog.showModal(); close.focus(); } };
     let drawing, request, current;
     const view = PlotViewport.attach(plot, () => frame.getBoundingClientRect(), redraw, {
-      accept: (_, fx) => {
-        const [lo,hi] = PlotViewport.limits(view.x,0,1), at = lo + fx*(hi-lo);
+      state, accept: (event, fx) => {
+        if (event.ctrlKey) return true;
+        const [a,b] = current.curve_xlim || [0,1];
+        const [lo,hi] = PlotViewport.limits(view.x,a,b), at = (lo + fx*(hi-lo) - a)/(b-a);
         return !(current.fit_bands || []).some(([a,b]) => at>=Math.min(a,b) && at<=Math.max(a,b));
       },
     });
-    body.append(plot);
+    const crop = PlotViewport.cropControl(view, fig.title);
+    body.append(plot, crop);
     function redraw() {
       const home = view.home();
       if (drawing) {
@@ -89,16 +92,19 @@ window.CurvePreview = (() => {
         drawing = chart(data, current); overlay.append(drawing.root); redraw();
       } catch (error) {
         if (ctrl === request && host.isConnected && error.name !== 'AbortError') {
-          view.restore(); showToast('未能读取曲线，保留原图：' + error.message);
+          crop.clear(); showToast('未能读取曲线，保留原图：' + error.message);
         }
       } finally { if (ctrl === request) { request = null; plot.removeAttribute('aria-busy'); } }
     }
     host.dispose = () => { request?.abort(); request = null; plot.removeAttribute('aria-busy'); };
+    function configureCrop() {
+      crop.configure(current.curve_xlim, current.curve_xlabel?.match(/\(([^()]*)\)\s*$/)?.[1] || current.curve_xlabel);
+    }
     host.update = next => {
       current = next; host.dispose(); drawing?.root.remove(); drawing = null;
       overlay.setAttribute('viewBox','0 0 ' + next.curve_layout.size.join(' '));
       ['x','y','width','height'].forEach((key,i) => frame.setAttribute(key,next.curve_layout.frame[i]));
-      img.src = next.data_url; img.alt = next.title; img.hidden = false;
+      configureCrop(); img.src = next.data_url; img.alt = next.title; img.hidden = false;
       plot.setAttribute('aria-label', `放大：${next.title}`); redraw();
     };
     host.update(fig); return host;

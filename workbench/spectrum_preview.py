@@ -197,11 +197,13 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
     factor = 1000. if coord and coord.unit == "eV" else 1.
     # Match all shared fitting windows, which are explicitly stored in meV.
     unit = "meV" if coord and coord.unit in ("meV", "eV") else coord.unit if coord else "ch"
-    x = pkt.axis_values("E") * factor
-    display_factor, display_unit = energy_display_scale(x, unit)
+    native_x = pkt.axis_values("E")
+    x = native_x * factor
+    native_factor, display_unit = energy_display_scale(native_x, coord.unit if coord else unit)
+    display_factor = native_factor / factor
     residual_label = "Counts / Intensity (a.u.)"
     if "残差" in curves:
-        curves["残差"], residual_label = apply_energy_display_weight(pkt.axis_values("E"), curves["残差"], params.get("weight_mode", "none"))
+        curves["残差"], residual_label = apply_energy_display_weight(native_x, curves["残差"], params.get("weight_mode", "none"))
     windows = pkt.meta.get("window_editor", {}).get("primary", [])
     display_lo = max(float(np.min(x)), min(a for a, _ in windows)) if params.get("display_from_fit_start") and windows else float(np.min(x))
     result = dict(indices=indices, x=x, curves=curves, energy_unit=unit,

@@ -18,6 +18,7 @@ from .kernels.large_arrays import float64_input
 from .kernels.nan_lines import SpatialGridGap, pretrim_indices, trim_nan_lines
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
+from .plotting import energy_display_scale
 from .spectrum_preview import OUTPUT_VIEWERS, supports_preview
 from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
@@ -729,6 +730,8 @@ class WorkbenchEngine:
                     if fig.curve_view:
                         obj['has_curve_view'] = True
                         obj['curve_layout'] = fig.curve_view['layout']
+                        obj['curve_xlim'] = fig.curve_view['xlim']
+                        obj['curve_xlabel'] = fig.curve_view['x_label']
                         if fig.curve_view['bands'] and any(p.name == 'primary_windows' for p in defn.params):
                             lo, hi = fig.curve_view['xlim']
                             obj['fit_bands'] = [[(a-lo)/(hi-lo), (b-lo)/(hi-lo)] for a,b,_ in fig.curve_view['bands']]
@@ -746,6 +749,13 @@ class WorkbenchEngine:
                     if obj['checked'] or obj['image_checked'] or obj['data_checked']:
                         export_items.append({**obj,'node_id':nid,'node_title':self._title(node)})
             parent = self.cached_packets.get(node.parent_id)
+            # Parameter values stay in recipe units; the UI converts only at its boundary.
+            source = parent if parent is not None else result.packet if result else None
+            energy_axis = None
+            if source is not None and 'E' in source.axes and (coord := source.coords.get('E')):
+                ends = (coord.indices[0], coord.indices[-1]) if coord.indices else (0, source.data.shape[source.axes.index('E')] - 1)
+                _, unit = energy_display_scale(coord.offset + coord.scale * np.asarray(ends), coord.unit)
+                energy_axis = dict(native=coord.unit, display=unit)
             values = dict(node.params)
             blocked = (self._descendants_of(nid) | {nid, node.parent_id}
                        if any(p["kind"] in ("node_ref", "node_refs") for p in cat["params"]) else set())
@@ -818,7 +828,7 @@ class WorkbenchEngine:
                 "is_root": defn.is_root, "is_temporary": defn.is_temporary,
                 "dataset": self._dataset_for(node, self.active_dataset).to_summary()
                            if defn.is_root and self.active_dataset else None,
-                "params_schema": schema, "params_values": to_jsonable(values),
+                "params_schema": schema, "params_values": to_jsonable(values), "energy_axis": energy_axis,
                 "spectrum_preview": bool(result and "E" in result.packet.axes and
                                          supports_preview(defn) and (node.block_id not in OUTPUT_VIEWERS or not result.packet.meta.get('unavailable'))),
                 'linked_figures': linked,

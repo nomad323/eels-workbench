@@ -379,8 +379,7 @@ def energy_display_scale(values, unit):
     finite = np.asarray(values)[np.isfinite(values)]
     if unit not in ("eV", "meV") or not finite.size:
         return 1., unit
-    ev = finite * (.001 if unit == "meV" else 1.)
-    display_unit = "eV" if np.max(np.abs(ev)) >= 1. else "meV"
+    display_unit = "eV" if np.ptp(finite) >= (10000. if unit == "meV" else 10.) else "meV"
     return (1000. if unit == "eV" and display_unit == "meV" else
             .001 if unit == "meV" and display_unit == "eV" else 1.), display_unit
 
@@ -412,7 +411,7 @@ def make_spectra_figure(
 
     ex = e[mask]
     native_unit = "meV" if "(meV)" in e_label else "eV" if "(eV)" in e_label else "ch"
-    display_factor, display_unit = energy_display_scale(ex, native_unit)
+    display_factor, display_unit = energy_display_scale(e, native_unit)
     display_label = e_label.replace(f"({native_unit})", f"({display_unit})")
     y_label = "Intensity (counts)"
     trace_curves: dict[str, list[float | None]] = {}

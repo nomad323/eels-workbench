@@ -234,7 +234,9 @@ function renderActiveNode() {
     root.textContent = "积木树为空。请选择文件并应用导入，或从“＋起点”开始。";
     return;
   }
-  const { preview, controls } = buildBlockCardDOM(node);
+  const viewSource = JSON.stringify([APP_STATE.active_dataset?.group_key, node.dataset?.group_key, node.block_id]);
+  const { preview, controls } = buildBlockCardDOM(node, sameNode && previousCard.viewSource === viewSource ? previousCard.views : {});
+  preview.viewSource = viewSource;
   root.appendChild(preview);
   inspector.appendChild(controls);
   if (sameNode && zoomedPlot) preview.querySelector(".spectrum-view")?.openZoom(zoomedPlot);
@@ -576,10 +578,11 @@ function appendFigureControls(node, card) {
     const item = element("div", "fig-item");
     item.dataset.slotId = fig.slot_id;
     item.dataset.kind = previewKind(node, fig);
+    const viewState = card.views[fig.slot_id] ??= {};
     if (item.dataset.kind === 'stitch') {
-      item.append(StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false)));
+      item.append(StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false), viewState));
     } else if (item.dataset.kind === 'curve') {
-      item.append(CurvePreview.create(node.node_id, fig));
+      item.append(CurvePreview.create(node.node_id, fig, viewState));
     } else {
       const img = element("img", "fig-img");
       img.src = fig.data_url; img.alt = fig.title; img.tabIndex = 0;
@@ -612,9 +615,9 @@ function syncFigureToolbar(item, figure) {
   });
 }
 
-function buildBlockCardDOM(node) {
+function buildBlockCardDOM(node, views = {}) {
   const card = element("article", "block-card" + (node.spectrum_preview || node.geometry_editor ? " linked-view-card" : ""));
-  card.id = `card-${node.node_id}`;
+  card.id = `card-${node.node_id}`; card.views = views;
   const shell = element("section", "inspector-shell");
   const panel = element("div", "params-panel");
   panel.setAttribute("aria-label", "当前节点参数");
@@ -633,7 +636,7 @@ function buildBlockCardDOM(node) {
   if (node.geometry_editor) card.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch,false)));
   if (node.spectrum_preview) card.appendChild(SpectrumView.create(node,
     (windows, dragging, released) => queueFitWindows(node.node_id, windows, dragging, released), fig => figureToolbar(node,fig),
-    active => pointFitPriority(node.node_id, active)));
+    active => pointFitPriority(node.node_id, active), views.spectrum ??= {}));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
@@ -642,7 +645,7 @@ function buildBlockCardDOM(node) {
     let value = node.params_values?.[spec.name] ?? spec.default;
     if (!value && node.window_editor && spec.name === "primary_windows")
       value = node.window_editor.primary;
-    (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node.node_id, spec, value));
+    (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node, spec, value));
   });
   panel.appendChild(pBox);
   if (advancedBox.childElementCount) { advanced.appendChild(advancedBox); panel.appendChild(advanced); }
@@ -679,7 +682,25 @@ function buildBlockCardDOM(node) {
   return { preview: card, controls: shell };
 }
 
-function buildParamControlDOM(nodeId, spec, value) {
+// Display units are local to the controls. Neither PATCHes nor saved recipes change units.
+function paramUnits(node, spec) {
+  const axis = node.energy_axis, name = spec.name;
+  const axisBased = ['zoom_halfwidth','half_width','override_dispersion','expected_edge_eV','manual_nudge_eV'].includes(name);
+  const mixed = node.block_id === 'zlp_toolbox_pearson' && ['initial_guess','lower_bounds','upper_bounds'].includes(name);
+  const native = axisBased ? axis?.native : mixed ? 'meV' : spec.label.match(/meV|eV/)?.[0];
+  const unit = ['meV','eV'].includes(native) && ['meV','eV'].includes(axis?.display) ? axis.display : null;
+  const factor = !unit || native === unit ? 1 : unit === 'meV' ? 1000 : .001;
+  const scale = (v,k) => k === 1 || (name === 'search_ev' && v === -1) ? v : Number((v*k).toPrecision(15));
+  return {unit, factor, mixed, show:v => scale(v,factor), store:v => scale(v,1/factor)};
+}
+
+function buildParamControlDOM(node, spec, value) {
+  const nodeId = node.node_id, units = paramUnits(node,spec);
+  if (['number','slider'].includes(spec.kind)) {
+    value = units.show(value);
+    spec = {...spec, freeNumericStep:spec.kind === 'slider' && !Number.isInteger(spec.step ?? 1)};
+    for (const key of ['min_val','max_val','step']) if (spec[key] != null) spec[key] = units.show(spec[key]);
+  }
   const row = document.createElement("div");
   const isWindows = spec.kind === "windows" || spec.name === "primary_windows";
   row.className = "param-row" + (isWindows || ["node_ref", "text", "dataset"].includes(spec.kind) ? " wide" : "");
@@ -691,7 +712,11 @@ function buildParamControlDOM(nodeId, spec, value) {
   const lbl = document.createElement("label");
   lbl.htmlFor = controlId;
   lbl.textContent = PARAM_LABELS[spec.name] || spec.label.replace(/\s*[（(][^()（）]*实时[^()（）]*[）)]/g, "");
-  lbl.title = [spec.label, spec.description].filter(Boolean).join(" · ");
+  if (units.unit) {
+    lbl.textContent = /meV|eV/.test(lbl.textContent) ? lbl.textContent.replace(/meV|eV/g,units.unit) :
+      `${lbl.textContent} (${units.mixed ? 'FWHM、中心: ' : ''}${units.unit}${spec.name === 'override_dispersion' ? '/ch' : ''})`;
+  }
+  lbl.title = [lbl.textContent, units.mixed && units.unit ? spec.description?.replaceAll('_meV','_'+units.unit) : spec.description].filter(Boolean).join(" · ");
   labelLine.appendChild(lbl);
 
   const valWrap = document.createElement("span");
@@ -714,7 +739,7 @@ function buildParamControlDOM(nodeId, spec, value) {
 
   if (isWindows) {
     row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId,
-      step: Math.abs((APP_STATE.nodes.find(n => n.node_id === nodeId)?.window_editor?.x || [0, 1]).slice(0, 2).reduce((a, b) => b - a)),
+      factor:units.factor, step:units.show(Math.abs((node.window_editor?.x || [0,1]).slice(0,2).reduce((a,b) => b-a))),
       onCommit: windows => {
         if (spec.name === "primary_windows") queueFitWindows(nodeId, windows || [], false);
         else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" }, true);
@@ -741,9 +766,9 @@ function buildParamControlDOM(nodeId, spec, value) {
     row.appendChild(choices);
     return row;
   } else if (spec.kind === "number") {
-    row.appendChild(numericControl(nodeId, spec, value, lbl.textContent));
+    row.appendChild(numericControl(nodeId, spec, value, lbl.textContent, units.store));
   } else if (spec.kind === "slider") {
-    const number = numericControl(nodeId, spec, value, `${lbl.textContent} 数值`);
+    const number = numericControl(nodeId, spec, value, `${lbl.textContent} 数值`, units.store);
     valDisplay.replaceWith(number);
     const inp = document.createElement("input");
     inp.type = "range";
@@ -762,7 +787,7 @@ function buildParamControlDOM(nodeId, spec, value) {
         clearTimeout(lightDebounceTimers[key]);
         const send = () => {
           PENDING_LIGHT_UPDATES.delete(key);
-          return patchNodeParam(nodeId, { [spec.name]: Number(inp.value) }, true);
+          return patchNodeParam(nodeId, { [spec.name]: units.store(Number(inp.value)) }, true);
         };
         PENDING_LIGHT_UPDATES.set(key, send);
         lightDebounceTimers[key] = setTimeout(send, 110);
@@ -771,7 +796,7 @@ function buildParamControlDOM(nodeId, spec, value) {
 
     inp.addEventListener("change", () => {
       if (spec.tier !== "light") {
-        patchNodeParam(nodeId, { [spec.name]: Number(inp.value) }, false);
+        patchNodeParam(nodeId, { [spec.name]: units.store(Number(inp.value)) }, false);
       }
     });
     number.addEventListener("input", () => { if (number.value !== "" && number.validity.valid) inp.value = number.value; });
@@ -831,8 +856,27 @@ function buildParamControlDOM(nodeId, spec, value) {
     const txt = document.createElement("input");
     txt.type = "text";
     txt.value = typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "");
+    // These legacy text parameters encode one physical interval (two different wire formats).
+    const comma = ['loss_window','noise_window'].includes(spec.name);
+    const physicalPair = units.factor !== 1 && (comma || ['total_ev','range_ev'].includes(spec.name));
+    function convertText(text, convert) {
+      if (units.mixed && units.factor !== 1) {
+        let vector;
+        try { vector = JSON.parse(text); } catch { return null; }
+        if (!Array.isArray(vector) || vector.length !== 4 || !vector.every(Number.isFinite)) return null;
+        return JSON.stringify([vector[0],convert(vector[1]),vector[2],convert(vector[3])]);
+      }
+      if (!physicalPair || !text.trim()) return text;
+      const pairs = comma ? [text.split(/[,，]/).map(s => s.trim() === '' ? NaN : Number(s))] : FitWindowUI.parse(text);
+      if (pairs.length !== 1 || !Array.isArray(pairs[0]) || pairs[0].length !== 2 || !pairs[0].every(Number.isFinite) || pairs[0][0]>=pairs[0][1]) return null;
+      return pairs[0].map(convert).join(comma ? ',' : '..');
+    }
+    txt.value = convertText(txt.value, units.show) ?? txt.value;
+    txt.oninput = () => txt.setCustomValidity('');
     txt.addEventListener("change", () => {
-      patchNodeParam(nodeId, { [spec.name]: txt.value }, false);
+      const stored = convertText(txt.value, units.store);
+      if (stored === null) { txt.setCustomValidity(units.mixed ? '请按参数顺序输入四个有限数值的 JSON 数组' : '请输入递增的有效能量区间'); txt.reportValidity(); return; }
+      patchNodeParam(nodeId, { [spec.name]: stored }, false);
     });
     row.appendChild(txt);
   }
@@ -840,13 +884,13 @@ function buildParamControlDOM(nodeId, spec, value) {
   return row;
 }
 
-function numericControl(nodeId, spec, value, label) {
+function numericControl(nodeId, spec, value, label, store) {
   const input = element("input", "param-number");
   input.type = "number"; input.required = true;
   if (spec.min_val != null) input.min = String(spec.min_val);
   if (spec.max_val != null) input.max = String(spec.max_val);
   // Fractional slider steps are a drag increment, not a loss of typed precision.
-  input.step = spec.kind === "slider" && !Number.isInteger(spec.step ?? 1) ? "any" : String(spec.step ?? "any");
+  input.step = spec.freeNumericStep ? "any" : String(spec.step ?? "any");
   input.value = String(value);
   input.setAttribute("aria-label", label);
   input.title = "输入后按 Enter 或移开焦点提交；输入过程中不重算";
@@ -859,7 +903,7 @@ function numericControl(nodeId, spec, value, label) {
     committed = next;
     const key = `${nodeId}_${spec.name}`;
     clearTimeout(lightDebounceTimers[key]); PENDING_LIGHT_UPDATES.delete(key);
-    patchNodeParam(nodeId, { [spec.name]: next }, spec.tier === "light");
+    patchNodeParam(nodeId, { [spec.name]: store(next) }, spec.tier === "light");
   };
   input.addEventListener("change", commit);
   input.addEventListener("keydown", event => {

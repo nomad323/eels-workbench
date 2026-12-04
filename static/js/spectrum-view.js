@@ -16,7 +16,7 @@
   const spectrumViewBox = height => `${spectrumLeft} 0 ${640 - spectrumLeft} ${height}`;
   const verticalLabel = (x, y) => ({transform:`rotate(-90 ${x} ${y})`, class:'plot-y-label'});
   const {extent, limits, ticks} = PlotViewport;
-  function create(node, onWindows, toolbar, pointPriority = () => {}) {
+  function create(node, onWindows, toolbar, pointPriority = () => {}, state = {}) {
     const box = el('section', 'spectrum-view');
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
@@ -37,10 +37,18 @@
     const mainPane = el('div', 'spectrum-plot-pane'), residualPane = el('div', 'spectrum-plot-pane residual-pane');
     mainPane.append(spectrum); residualPane.append(residual); residualPane.hidden = true;
     const frame = plot => () => plot.querySelector('.plot-frame')?.getBoundingClientRect();
+    const rawState = state.raw ??= {}, residualState = state.residual ??= {};
+    // Retain linked X gestures only while neither pane has its own crop.
+    const linkX = other => x => { if (!x.crop && !other.x.crop) Object.assign(other.x, {center:x.center, percent:x.percent}); };
     const rawView = PlotViewport.attach(spectrum, frame(spectrum), drawSpectrum, {
-      accept: e => !data?.eq_map && !e.target.closest('[data-window]'),
+      state:rawState, accept: e => !data?.eq_map && (e.ctrlKey || !e.target.closest('[data-window]')),
+      onNavigateX:linkX(residualState), onRestore:() => delete rawState.yHome,
     });
-    const residualView = PlotViewport.attach(residual, frame(residual), drawSpectrum, {x:rawView.x});
+    const residualView = PlotViewport.attach(residual, frame(residual), drawSpectrum, {
+      state:residualState, onNavigateX:linkX(rawState), onRestore:() => delete residualState.yHome,
+    });
+    const rawCrop = PlotViewport.cropControl(rawView, '原谱'), residualCrop = PlotViewport.cropControl(residualView, '残差');
+    mainPane.append(rawCrop); residualPane.append(residualCrop);
     const spectrumBox = el('div','spectrum-panel');
     spectrumBox.append(mainPane, residualPane);
     const rawTop = 33, rawBottom = 290;
@@ -186,10 +194,27 @@
       }
       syncIndices();
     }
-    function domain() {
-      const [min, max] = extent(data.x);
-      const lo = data.display?.lo ?? min, hi = data.display?.hi ?? max;
-      return hi > lo ? [lo, hi] : [min, max];
+    let measured, fromFitStart = !!node.params_values?.display_from_fit_start;
+    function prepareAxes() {
+      if (data.eq_map) { rawCrop.hidden = true; return; }
+      measured = extent(data.x);
+      const signature = JSON.stringify([measured, data.energy_unit, data.x.length]);
+      if (signature !== state.calibration) {
+        state.calibration = signature;
+        for (const view of [rawState,residualState]) {
+          Object.assign(view.x,{center:.5,percent:100,crop:null}); Object.assign(view.y,{center:.5,percent:100});
+          delete view.yHome;
+        }
+        delete state.domain;
+      }
+      // display.lo can depend on a moving fit window. Sample it only on entry or
+      // an explicit display-mode change, never as a side effect of a fit response.
+      if (!state.domain || state.fromFitStart !== fromFitStart) {
+        const lo = data.display?.lo ?? measured[0], hi = data.display?.hi ?? measured[1];
+        state.domain = hi > lo ? [lo,hi] : measured; state.fromFitStart = fromFitStart;
+      }
+      const config = data.display || {};
+      for (const crop of [rawCrop,residualCrop]) crop.configure(measured, config.energy_unit || data.energy_unit, config.x_factor ?? 1, state.domain);
     }
     function drawMomentumMap() {
       const h = data.eq_map, left = 72, top = 33, width = 480, height = 257;
@@ -262,25 +287,35 @@
       spectrum.classList.toggle('local-eq-map', !!data.eq_map);
       spectrum.setAttribute('aria-label', data.eq_map ? '局部 E–q 强度图' : '局部 EELS、拟合谱及绝对能量拟合窗');
       if (data.eq_map) { resetResidualPane(false); drawMomentumMap(); return; }
-      const [baseLo,baseHi] = domain();
+      const [baseLo,baseHi] = state.domain;
       if (!(baseHi > baseLo)) { resetResidualPane(fitView, '有效能量通道不足，无法显示残差。'); return; }
-      const x = data.x, [lo, hi] = limits(rawView.x,baseLo,baseHi), px = e => 48 + (e - lo) / (hi - lo) * 570;
+      const x = data.x;
       const config = data.display || {}, factor = config.x_factor ?? 1, unit = config.energy_unit || data.energy_unit;
       const scale = config.scale || 'linear', curves = data.curves;
       const transform = (value, isResidual = false) => scale === 'asinh' ? Math.asinh(value) : scale === 'log' && !isResidual ? value > 0 ? Math.log10(value) : NaN : value;
-      const selected = values => (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=baseLo&&x[i]<=baseHi);
-      const residualValues = selected(curves['残差']), hasFit = curves['拟合谱']?.some(Number.isFinite);
+      const selected = (values, view) => {
+        const [a,b] = view.x.crop || state.domain;
+        return (values || []).filter((v,i)=>Number.isFinite(v)&&x[i]>=a&&x[i]<=b);
+      };
+      const residualValues = selected(curves['残差'], residualView), hasFit = curves['拟合谱']?.some(Number.isFinite);
       resetResidualPane(fitView || Object.hasOwn(curves, '残差'), residualValues.length ? '' :
         curves['残差'] ? '当前位置和显示能区内没有有效残差。' : '暂无拟合残差，请查看下方拟合状态。');
       const title = draftWindows !== null ? previewPending ? '局部 EELS · 正在预拟合（未更新下游）' : '局部 EELS · 临时预拟合（未更新下游）' :
         hasFit ? '局部 EELS · 原谱 / 拟合' : '局部 EELS · 原谱';
       text(spectrum,333,17,title,{'font-weight':'bold',class:'plot-title'});
       const axis = (target, values, top, bottom, isResidual=false) => {
+        const view = isResidual ? residualState : rawState;
+        const [lo,hi] = limits(view.x,baseLo,baseHi), px = e => 48 + (e-lo)/(hi-lo)*570;
         let [low,high] = extent(values);
         if(low>high){low=0;high=1;}
         if(scale!=='log' || isResidual){low=Math.min(0,low);high=Math.max(0,high);}
         const padding=(high-low || Math.abs(high) || 1)*.05;low-=padding;high+=padding;
-        [low, high] = limits(isResidual ? residualView.y : rawView.y, low, high);
+        if (fitView) {
+          const key = JSON.stringify([scale, data.indices, view.x.crop, state.domain]);
+          if (values.some(Number.isFinite) && view.yHome?.key !== key) view.yHome = {key, bounds:[low,high]};
+          if (view.yHome?.key === key) [low,high] = view.yHome.bounds;
+        }
+        [low, high] = limits(view.y, low, high);
         const py=value=>bottom-(transform(value,isResidual)-low)/(high-low)*(bottom-top);
         for(const value of ticks(low,high)){
           const y=bottom-(value-low)/(high-low)*(bottom-top);
@@ -302,13 +337,15 @@
         clip.appendChild(sv('rect', {x:48, y:top, width:570, height:bottom-top}));
         defs.appendChild(clip); target.appendChild(defs);
         text(target,333,bottom+35,config.x_label || `能量损失 ΔE (${unit})`,{class:'plot-x-label'});
-        return {py, clipId, target, top, entries:[]};
+        return {px, py, lo, hi, clipId, target, top, entries:[]};
       };
       // Independent SVGs and clips isolate fit overlays from signed residuals.
       // Keep the measured ZLP as the reference; model extrapolation must not flatten it.
-      const rawValues=selected(curves['原始谱']).map(v=>transform(v));
+      const rawValues=selected(curves['原始谱'],rawView).map(v=>transform(v));
       const rawAxis=axis(spectrum,rawValues,rawTop,rawBottom);
-      const residualAxis=residualValues.length?axis(residual,residualValues.map(v=>transform(v,true)),rawTop,rawBottom,true):null;
+      const {px,lo,hi} = rawAxis;
+      const residualAxis=residualPane.hidden?null:axis(residual,residualValues.map(v=>transform(v,true)),rawTop,rawBottom,true);
+      const notice = residual.querySelector('.residual-notice'); if (notice) residual.append(notice);
       const windowLayer = sv('g', {'clip-path':`url(#${rawAxis.clipId})`});
       spectrum.appendChild(windowLayer);
       for (const [i, pair] of windows.entries()) {
@@ -319,8 +356,8 @@
           // Keep a generous invisible drag target around the thin, exact boundary.
           windowLayer.appendChild(sv('rect',{
             x:boundaryX-4,y:rawTop,width:8,height:rawBottom-rawTop,class:'fit-window-handle','data-window':i,'data-side':side,
-            fill:'transparent',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${data.energy_unit})`,
-            'aria-valuemin':lo,'aria-valuemax':hi,'aria-valuenow':pair[side]}));
+            fill:'transparent',tabindex:0,role:'slider','aria-label':`拟合区间 ${i+1} ${side?'终点':'起点'} (${unit})`,
+            'aria-valuemin':lo*factor,'aria-valuemax':hi*factor,'aria-valuenow':pair[side]*factor}));
           windowLayer.appendChild(sv('line',{x1:boundaryX,x2:boundaryX,y1:rawTop,y2:rawBottom,class:'fit-window-boundary',
             stroke:'#2563eb','stroke-width':1,'vector-effect':'non-scaling-stroke','pointer-events':'none'}));
         }
@@ -328,10 +365,10 @@
       }
       const extrapolated = data.extrapolated?.some(Boolean);
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
-        if(!Object.hasOwn(curves,name) || (name==='残差' && !residualAxis) || (name==='拟合谱' && !hasFit))continue;
+        if(!Object.hasOwn(curves,name) || (name==='残差' && !residualValues.length) || (name==='拟合谱' && !hasFit))continue;
         const isResidual=name==='残差', plot=isResidual?residualAxis:rawAxis;let d='',previous=false;
         curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?plot.py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i]);
-          if(good)d+=`${previous?'L':'M'}${px(x[i])},${y} `;previous=good;});
+          if(good)d+=`${previous?'L':'M'}${plot.px(x[i])},${y} `;previous=good;});
         const dash = name === '拟合谱' ? '6 3' : 'none';
         plot.target.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':dash,'pointer-events':'none','data-curve':name,'clip-path':`url(#${plot.clipId})`}));
         const label = extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' :
@@ -341,7 +378,7 @@
       drawLegend(rawAxis);
       if (residualAxis) drawLegend(residualAxis);
     }
-    function energy(plotX) { const [lo,hi]=limits(rawView.x,...domain());return Math.max(lo,Math.min(hi,lo+(plotX-48)/570*(hi-lo))); }
+    function energy(plotX) { const [lo,hi]=limits(rawView.x,...state.domain);return Math.max(lo,Math.min(hi,lo+(plotX-48)/570*(hi-lo))); }
     function changeWindow(event) {
       if (!drag) return;
       // Pointer capture still delivers moves and release over the residual. Ignore those
@@ -360,9 +397,12 @@
     }
     spectrum.addEventListener('pointerdown', event => {
       const target = event.target.closest('[data-window]'); if (!target || event.button !== 0 || event.ctrlKey || !event.isPrimary) return;
-      event.preventDefault(); document.activeElement?.blur();
-      const index = Number(target.dataset.window), {x} = point(event, spectrum);
-      drag = { index, side: target.dataset.side, start: energy(x), x, pair: windows[index].slice(), moved: false };
+      event.preventDefault(); spectrum.focus({preventScroll:true});
+      const {x} = point(event, spectrum), start = energy(x);
+      // Narrow bands can be completely covered by their boundary hit targets.
+      const inside = event.shiftKey ? windows.findIndex(([a,b]) => a <= start && start <= b) : -1;
+      const index = inside >= 0 ? inside : Number(target.dataset.window);
+      drag = { index, side: event.shiftKey ? 'move' : target.dataset.side, start, x, pair: windows[index].slice(), moved: false };
       spectrum.setPointerCapture(event.pointerId);
     });
     spectrum.addEventListener('pointermove', event => { if (drag) changeWindow(event); });
@@ -391,7 +431,7 @@
         data = next; previewPending = draftWindows !== requestedDraft;
         // Keep a newer pointer position while an older request was in flight.
         if (!pointDrag && !pointPending) { indices = { ...next.indices }; positions.set(positionKey, { ...indices }); }
-        drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
+        prepareAxes(); drawImage(); drawControls(); drawSpectrum(); status.textContent = next.note + ' · ' + Object.entries(next.indices).map(([a, v]) => `${a}=${v}`).join(', ') +
           (draftWindows !== null ? ' · 当前仅为局部预览；松开拟合窗即更新整份数据。' : '');
       } catch (error) {
         if (error.name !== 'AbortError' && serial === sequence && box.isConnected) {
@@ -411,7 +451,7 @@
       if (!timer && !controller && box.isConnected) scheduleTrace(70);
     }
     function reload(delay = 0) { clearTimeout(timer); pointPending = false; ++sequence; scheduleTrace(delay); }
-    box.updateNode = (updated, keepWindows = false) => { if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary); reload(); };
+    box.updateNode = (updated, keepWindows = false) => { fromFitStart = !!updated.params_values?.display_from_fit_start; if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary); reload(); };
     box.setWindows = values => { windows = clone(values); drawSpectrum(); };
     box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reloadPoint(); };
     box.clearPreviewWindows = () => { draftWindows = null; reload(); };

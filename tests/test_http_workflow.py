@@ -116,7 +116,10 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertEqual(series['label'], desc['label'])
                 np.testing.assert_array_equal(np.array(series['y'], dtype=float), fig.data_arrays[desc['display']])
             self.assertEqual(curve['xlim'], fig.curve_view['xlim'])
-            layout = next(f['curve_layout'] for f in figures if f['slot_id'] == slot)
+            card = next(f for f in figures if f['slot_id'] == slot)
+            self.assertEqual(card['curve_xlim'], curve['xlim'])
+            self.assertEqual(card['curve_xlabel'], curve['x_label'])
+            layout = card['curve_layout']
             self.assertEqual(layout, curve['layout'])
             w,h = layout['size']
             l,t,pw,ph = layout['frame']

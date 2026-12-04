@@ -1357,7 +1357,9 @@ test('axis navigation pans from outside fit bands and zooms around the pointer w
   assert.equal(await page.locator('.axis-controls, .axis-drag').count(),0);
   const band = await svgPoint(main,219,137); // inside [-60,-20]
   await dragFrom(page,band,22,0,true);
-  assert.equal(Number(await handle.getAttribute('x')),homeX,'Ctrl inside the band must neither zoom nor edit');
+  assert.notEqual(Number(await handle.getAttribute('x')),homeX,'Ctrl inside the band must zoom');
+  assert.equal(await handle.getAttribute('aria-valuenow'),'-60');
+  await main.press('Space'); assert.equal(Number(await handle.getAttribute('x')),homeX);
   const start = await svgPoint(main,333,137); // between the two editable bands
   await dragFrom(page,start,30,-10);
   assert.ok(Number(await handle.getAttribute('x')) > homeX);
@@ -1378,7 +1380,7 @@ test('axis navigation pans from outside fit bands and zooms around the pointer w
 
 test('axis navigation locks the dominant direction and keeps the pointer anchor, preserving original export', async t => {
   const {page,requests} = await openFixture(t, undefined, state => Object.assign(state.nodes[1].figures[1],
-    {has_curve_view:true,curve_layout:{size:[800,500],frame:[99,35,656,390]},fit_bands:[[.32,.67]]}));
+    {has_curve_view:true,curve_layout:{size:[800,500],frame:[99,35,656,390]},curve_xlim:[3,0],curve_xlabel:'ΔE (meV)',fit_bands:[[.32,.67]]}));
   const item = page.locator('.fig-item[data-slot-id="row"]'), chart = item.locator('.curve-chart'), ink = chart.locator('svg');
   let loads = 0;
   await page.route('**/figures/row/curve', route => { loads++; return route.fulfill({json:{
@@ -1389,7 +1391,7 @@ test('axis navigation locks the dominant direction and keeps the pointer anchor,
   const frame = chart.locator('.plot-frame'); await chart.scrollIntoViewIfNeeded();
   const b = await frame.boundingBox();
   const at = (fx,fy) => ({x:b.x+b.width*fx,y:b.y+b.height*fy});
-  await dragFrom(page,at(.5,.2),18,0,true); // shaded fit interval on the PNG
+  await dragFrom(page,at(.5,.2),18,0); // unmodified pan remains excluded inside a shaded fit interval
   assert.equal(loads,0); assert.equal(await item.locator('dialog[open]').count(),0);
   const p = at(.18,.73), viewBox = async () => (await ink.getAttribute('viewBox')).split(' ').map(Number);
   await dragFrom(page,p,40,16,true); await ink.waitFor({state:'attached'});
@@ -1421,7 +1423,90 @@ test('axis navigation locks the dominant direction and keeps the pointer anchor,
   await item.locator('.figure-image-download').click();
   assert.equal(new URL((await download).url()).search,'?format=png');
   assert.equal(await item.locator('img').getAttribute('src'),home);
+  const crop = item.locator('.plot-crop input'), prior = await viewBox();
+  await crop.first().fill('4'); await crop.first().press('Enter'); assert.deepEqual(await viewBox(),prior,'invalid crop keeps last view');
+  await crop.first().fill('1'); await crop.last().fill('2'); await crop.last().press('Enter');
+  const cropped = await viewBox(); assert.ok(Math.abs(cropped[2]-1/3)<1e-10,'absolute crop on a descending axis');
+  await dragFrom(page,at(.5,.2),18,0,true); assert.ok((await viewBox())[2]<cropped[2],'Ctrl zooms even on a shaded band');
+  await item.locator('.curve-surface').press('Space'); assert.deepEqual(await viewBox(),cropped);
+  assert.equal(await item.locator('dialog[open]').count(),0);
   assert.equal(loads,1); assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+});
+
+test('independent residual crop, narrow Shift handle and fit refresh preserve absolute axes after Ctrl zoom', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    const n = state.nodes[1]; n.window_editor.primary = n.params_values.primary_windows = [[-40,-39.9]];
+    n.params_values.display_from_fit_start = true;
+  });
+  const raw = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  await raw.locator('.plot-frame').waitFor(); await raw.press('Enter');
+  const handle = raw.locator('[data-side="1"]');
+  const xTicks = plot => plot.locator('.plot-x-tick').allTextContents();
+  const yTicks = plot => plot.locator('.plot-y-tick').allTextContents();
+  const crop = page.locator('.residual-pane .plot-crop input');
+  const rawTicks = await xTicks(raw);
+  await crop.first().fill('10'); await crop.last().fill('50'); await crop.last().press('Enter');
+  assert.deepEqual(await xTicks(raw),rawTicks); assert.notDeepEqual(await xTicks(residual),rawTicks);
+  const cropped = await xTicks(residual);
+  const pointer = async () => svgPoint(raw, Number(await handle.getAttribute('x'))+4,133);
+  await dragFrom(page,await pointer(),30,0,true);
+  assert.equal(await handle.getAttribute('aria-valuenow'),'-39.9'); assert.deepEqual(await xTicks(residual),cropped);
+  const x = await xTicks(raw), y = await yTicks(residual);
+  assert.notDeepEqual(x,rawTicks);
+  let serial = 0;
+  await page.route('**/api/nodes/align/spectrum', route => {
+    const axis = Array.from({length:201},(_,i)=>i-100);
+    return route.fulfill({json:{x:axis, indices:{y:18,x:24}, axes:[{name:'y',size:36},{name:'x',size:48}],
+      haadf:{data_url:figure('haadf').data_url,width:48,height:36,x_axis:'x',y_axis:'y'}, energy_unit:'meV', display:{lo:-30, hi:100},
+      note:`new fit ${++serial}`, curves:{'原始谱':axis.map(Math.abs),'拟合谱':axis,'残差':axis.map(v=>v*1e4)}}});
+  });
+  const applied = page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
+  const start = await pointer();
+  await page.keyboard.down('Shift'); await dragFrom(page,start,25,0); await page.keyboard.up('Shift');
+  const [[a,b]] = (await applied).postDataJSON().params.primary_windows;
+  assert.ok(a>-40 && Math.abs(b-a-.1)<1e-5,'Shift on the boundary moves both edges by the same energy');
+  await page.waitForFunction(()=>document.querySelector('.spectrum-status').textContent.includes('new fit') && !document.querySelector('.plot-title').textContent.includes('预拟合'));
+  assert.deepEqual(await xTicks(raw),x); assert.deepEqual(await yTicks(residual),y);
+  const moved = await pointer(); assert.ok(Math.abs(moved.x-start.x-25)<1.5,'fit boundary stays under the pointer in the zoomed coordinates');
+  await page.evaluate(()=>renderActiveNode()); await handle.waitFor();
+  assert.deepEqual(await xTicks(raw),x); assert.deepEqual(await xTicks(residual),cropped);
+  await dragFrom(page,await svgPoint(residual,300,130),22,0,true); assert.notDeepEqual(await xTicks(residual),cropped);
+  await residual.press('Space'); assert.deepEqual(await xTicks(residual),cropped); assert.deepEqual(await xTicks(raw),x);
+  assert.deepEqual(await crop.evaluateAll(ns=>ns.map(n=>n.value)),['10','50']);
+});
+
+test('narrow calibrated spectrum shows numeric slider and absolute interval in meV while PATCH stays in eV', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    const n = state.nodes[1]; n.energy_axis = {native:'eV',display:'meV'};
+    n.params_schema = [{name:'zoom_halfwidth',label:'显示半宽',kind:'slider',min_val:.1,max_val:1,step:.1,default:.5},
+      {name:'range_ev',label:'能窗 eV（起点..终点）',kind:'text',default:'-0.02..0.015'}];
+  });
+  const number = page.getByLabel('显示半宽 (meV) 数值'); assert.equal(await number.inputValue(),'500');
+  const range = page.getByLabel('能窗 meV（起点..终点）'); assert.equal(await range.inputValue(),'-20..15');
+  const patch = () => page.waitForRequest(r=>r.method()==='PATCH' && r.url().endsWith('/params'));
+  let req = patch(); await number.fill('622'); await number.press('Enter');
+  assert.equal((await req).postDataJSON().params.zoom_halfwidth,.622);
+  await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.zoom_halfwidth===.622);
+  req = patch(); await range.fill('-15..12'); await range.press('Tab');
+  assert.equal((await req).postDataJSON().params.range_ev,'-0.015..0.012');
+});
+
+test('wide-spectrum windows and energy parameters round trip displayed eV to recipe meV', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state); const n = state.nodes[1]; n.energy_axis = {native:'meV',display:'eV'};
+    n.params_schema.push({name:'energy_scale_mev',label:'能量数值尺度 (meV)',kind:'number',default:100});
+  });
+  const scale = page.getByLabel('能量数值尺度 (eV)',{exact:true});
+  assert.equal(await scale.inputValue(),'0.1');
+  const param = () => page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
+  let request = param(); await scale.fill('.25'); await scale.press('Enter');
+  assert.equal((await request).postDataJSON().params.energy_scale_mev,250);
+  await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.energy_scale_mev===250);
+  const start = page.getByLabel('主拟合窗 (eV) 第1段起点'); assert.equal(await start.inputValue(),'-0.06');
+  await start.fill('-.064'); await start.press('Enter'); await start.press('ArrowUp');
+  request = param(); await page.evaluate(()=>flushFitWindows('align'));
+  assert.deepEqual((await request).postDataJSON().params.primary_windows,[[-63,-20],[20,60]]);
 });
 
 async function assertScientificYTicksClear(plot) {

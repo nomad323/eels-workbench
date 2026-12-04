@@ -12,11 +12,13 @@
     return String(value).split(/[,，;；\n]+/).filter(Boolean).map(item => { const m = item.match(re); return m ? [Number(m[1]), Number(m[2])] : [null, null]; });
   }
   const format = windows => (windows || []).map(([lo, hi]) => `${lo}–${hi}`).join(', ');
-  function intervals({ value, label, id, onCommit, step = 1 }) {
+  function intervals({ value, label, id, onCommit, step = 1, factor = 1 }) {
     const box = text('div', 'interval-control'); box.id = id;
     box.setAttribute('role', 'group'); box.setAttribute('aria-label', label);
     const rows = text('div', 'interval-rows'); box.appendChild(rows);
-    let committed = JSON.stringify(parse(value));
+    const scale = (v,k) => v == null || k === 1 ? v : Number((v*k).toPrecision(15));
+    const displayed = v => parse(v).map(pair => pair.map(n => scale(n,factor)));
+    let committed = JSON.stringify(displayed(value));
     function submit() {
       const inputs = Array.from(rows.querySelectorAll('.interval-pair'));
       const values = [];
@@ -28,7 +30,7 @@
         pair.classList.remove('is-invalid'); values.push([Number(lo.value), Number(hi.value)]);
       }
       const key = JSON.stringify(values);
-      if (key !== committed) { committed = key; onCommit(values.length ? values : ''); }
+      if (key !== committed) { committed = key; onCommit(values.length ? values.map(pair => pair.map(n => scale(n,1/factor))) : ''); }
     }
     function add(pair = [null, null]) {
       const item = text('div', 'interval-pair');
@@ -53,13 +55,13 @@
       item.appendChild(remove); rows.appendChild(item);
     }
     box.setValues = values => {
-      const parsed = parse(values), current = [...rows.querySelectorAll('.interval-pair')];
+      const parsed = displayed(values), current = [...rows.querySelectorAll('.interval-pair')];
       if (box.contains(document.activeElement)) return; // preserve typed drafts, focus and key-repeat
       if (current.length !== parsed.length) { rows.replaceChildren(); parsed.forEach(add); }
       else current.forEach((row, i) => row.querySelectorAll('input').forEach((input, side) => { input.value = parsed[i][side]; }));
       committed = JSON.stringify(parsed);
     };
-    const initial = parse(value); initial.forEach(add);
+    const initial = displayed(value); initial.forEach(add);
     const addButton = text('button', 'btn interval-add', '＋ 区间'); addButton.type = 'button';
     addButton.onclick = () => { add(); rows.lastChild.querySelector('input').focus(); };
     box.appendChild(addButton);

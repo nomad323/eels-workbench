@@ -231,6 +231,10 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .stitch-editor:active { cursor: grabbing; }
 .curve-preview, .curve-body, .curve-surface { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
 .curve-surface { position: relative; touch-action: none; user-select: none; width: 100%; min-height: 60px; background: white; border: none; padding: 0; cursor: zoom-in; }
+.plot-crop { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 3px; font-size: 11px; padding: 2px; }
+.plot-crop[hidden] { display: none; }
+.plot-crop input { width: 6em; max-width: 26%; min-width: 0; }
+.plot-crop button { background: transparent; border: none; cursor: pointer; }
 .curve-surface[aria-busy] { cursor: progress; }
 .curve-chart { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; font-size: 13px; text-anchor: middle; }
 .axis-pan-area { cursor: grab; }
@@ -621,6 +625,8 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .spectrum-view[data-zoom] .haadf-point-view { display: flex; flex-direction: column; min-height: 0; }
 .spectrum-view[data-zoom] .haadf-point-view svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
 .spectrum-view[data-zoom] .spectrum-plot-pane:not([hidden]) { flex: 1; display: flex; flex-direction: column; }
+/* Isolate enlarged panes at compositing time too: a fit-layer repaint must not rerasterize the residual. */
+.spectrum-view[data-zoom] .residual-pane { transform: translateZ(0); }
 .spectrum-view[data-zoom] .spectrum-plot-pane > svg { flex: 1; width: 100%; height: 0; min-height: 0; max-height: none; }
 #import-cached-group-label { display: flex; flex-direction: column; gap: 4px; }
 #import-cached-group-label[hidden] { display: none; }
