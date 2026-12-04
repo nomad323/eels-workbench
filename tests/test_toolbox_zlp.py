@@ -52,11 +52,11 @@ def synthetic(method):
 
 
 def packet_for(method="exppoly2", units="meV"):
-    e, y, _, primary, alternate = synthetic(method)
+    e, y, _, primary, _ = synthetic(method)
     factor = .001 if units == "eV" else 1.
     packet = DataPacket(sample_id="synthetic_zlp", axes=["E"], data=y.copy(), coords={"E": AxisCoord(factor, e[0] * factor, units)})
     params = {p.name: p.default for p in params_for(method)}
-    params.update(primary_windows=json.dumps(primary), alternate_windows=json.dumps(alternate))
+    params.update(primary_windows=json.dumps(primary))
     return packet, params
 
 
@@ -133,7 +133,8 @@ class ToolboxPacketTests(unittest.TestCase):
             block = BLOCK_REGISTRY[bid]
             self.assertEqual(block.category, "zlp")
             self.assertEqual(block.default_params()["primary_windows"], "")
-            self.assertEqual(block.default_params()["alternate_windows"], "")
+            self.assertNotIn("alternate_windows", block.default_params())
+            self.assertNotIn("show_sensitivity", block.default_params())
             names = {p.name for p in block.params}
             self.assertTrue({"energy_scale_mev", "min_window_channels", "extra_fit_channels"} <= names)
             self.assertTrue(any(p.advanced for p in block.params))
@@ -177,27 +178,28 @@ class ToolboxPacketTests(unittest.TestCase):
                 np.testing.assert_allclose(out.data, data - out.background, equal_nan=True)
                 main = out.meta["toolbox_zlp"]["main"]
                 self.assertEqual(main["primary"]["parameters"].shape, shape + (3,))
-                self.assertEqual(main["alternate"]["background"].shape, data.shape)
+                self.assertNotIn("alternate", main)
                 self.assertEqual(main["primary"]["fit_mask"].shape, data.shape)
                 self.assertEqual(int(main["attempted"].sum()), int(np.isfinite(cube).any(axis=-1).sum()))
-                np.testing.assert_allclose(main["window_delta"], main["alternate"]["background"] - out.background, equal_nan=True)
+                self.assertNotIn("window_delta", main)
 
-    def test_only_identical_windows_reuse_the_per_spectrum_fit(self):
+    def test_retired_windows_are_ignored_without_extra_fits_or_diagnostics(self):
         pkt, params = packet_for()
         pkt = pkt.copy_with(axes=['E', 'q'], data=np.stack([pkt.data, -pkt.data], axis=-1))
-        for alternate, calls in [('', 2), (params['primary_windows'], 2), (params['alternate_windows'], 4)]:
+        baseline = compute_background(pkt, params, {}, method='exppoly2')
+        for alternate in ('', params['primary_windows'], json.dumps(ALTERNATE), 'not a window'):
             with self.subTest(alternate=alternate), patch.object(toolbox_background, '_fit_prepared', wraps=toolbox_background._fit_prepared) as fit:
-                out = compute_background(pkt, {**params, 'alternate_windows': alternate}, {}, method='exppoly2')
-                self.assertEqual(fit.call_count, calls)
+                out = compute_background(pkt, {**params, 'alternate_windows': alternate, 'show_sensitivity': True}, {}, method='exppoly2')
+                self.assertEqual(fit.call_count, 2)
                 info = out.meta['toolbox_zlp']
-                self.assertEqual(info['independent_alternate'], bool(alternate))
-                if calls == 2:
-                    first, second = (info['main'][k] for k in ('primary', 'alternate'))
-                    np.testing.assert_array_equal(first['success'], [True, False])
-                    for key in first:
-                        np.testing.assert_array_equal(first[key], second[key])
-                    self.assertFalse(np.shares_memory(first['background'], second['background']))
-                    self.assertTrue(np.isnan(info['main']['window_delta'][:, 1]).all())
+                for key in ('independent_alternate', 'alternate_windows_mev'):
+                    self.assertNotIn(key, info)
+                for key in ('alternate', 'window_delta'):
+                    self.assertNotIn(key, info['main'])
+                self.assertNotIn('alternate', out.meta['window_editor'])
+                np.testing.assert_array_equal(info['main']['primary']['success'], [True, False])
+                np.testing.assert_allclose(out.data, baseline.data, equal_nan=True)
+                self.assertEqual(out.warnings, baseline.warnings)
 
     def test_ev_and_mev_and_reversed_energy_coordinates_give_equivalent_results(self):
         pkt, params = packet_for()
@@ -233,19 +235,17 @@ class ToolboxPacketTests(unittest.TestCase):
         np.testing.assert_array_equal(pkt.series["area 1"], curves["area 1"])
         self.assertIsNot(out.series["area 1"], curves["area 1"])
 
-    def test_alternate_failure_and_partial_support_preserve_diagnostics_and_signed_output(self):
+    def test_primary_failure_and_partial_support_preserve_diagnostics_and_signed_output(self):
         pkt, params = packet_for()
-        out = compute_background(pkt, {**params, "alternate_windows": "[[500, 600]]"}, {}, method="exppoly2")
+        out = compute_background(pkt, {**params, "primary_windows": "[[-500, -30], [60, 145]]"}, {}, method="exppoly2")
         report = out.meta["toolbox_zlp"]
         self.assertTrue(report["main"]["primary"]["success"])
-        self.assertFalse(report["main"]["alternate"]["success"])
-        self.assertTrue(np.isnan(report["main"]["window_delta"]).all())
-        self.assertTrue(any("替代拟合" in w for w in out.warnings))
         self.assertTrue(any("未被测量能区完整覆盖" in w for w in out.warnings))
         self.assertLess(np.nanmin(out.data), 0)
         failed = compute_background(pkt.copy_with(data=np.zeros_like(pkt.data)), params, {}, method="exppoly2")
         self.assertTrue(failed.meta["unavailable"])
         self.assertTrue(np.isnan(failed.background).all())
+        self.assertTrue(any("主拟合" in w for w in failed.warnings))
         self.assertEqual(render_background(failed, params, {})[0], [])
 
     def test_render_is_result_first_supports_four_dimensions_and_never_changes_science(self):
@@ -259,7 +259,8 @@ class ToolboxPacketTests(unittest.TestCase):
         self.assertTrue(figures[0].png_bytes.startswith(b"\x89PNG"))
         self.assertTrue(figures[0].svg_bytes)
         more = render_background(output, {**params, "show_fit": True, "show_sensitivity": True, "preview_position": 3}, {})[0]
-        self.assertEqual(len(more), 4)
+        self.assertEqual([f.slot_id for f in more], ["zlp_toolbox_residual", "zlp_toolbox_residual_map", "zlp_toolbox_fit"])
+        self.assertNotIn("替代拟合", render_background(output, params, {})[1])
         np.testing.assert_array_equal(output.data, before)
         with self.assertRaisesRegex(ValueError, "预览位置索引"):
             render_background(output, {**params, "preview_position": 99}, {})
@@ -293,8 +294,7 @@ class ToolboxPacketTests(unittest.TestCase):
             self.assertTrue(engine.cached_packets[child.node_id].meta["unavailable"])
             engine.update_node_params(block.node_id, {"primary_windows": params["primary_windows"]})
             self.assertFalse(engine.cached_packets[block.node_id].meta["unavailable"])
-            self.assertFalse(engine.cached_packets[block.node_id].meta["toolbox_zlp"]["independent_alternate"])
-            engine.update_node_params(block.node_id, {"alternate_windows": params["alternate_windows"]})
+            self.assertNotIn("alternate_windows", engine.nodes[block.node_id].params)
             self.assertFalse(engine.cached_packets[child.node_id].meta["unavailable"])
             recipe = engine.export_recipe_dict()
             before = engine.cached_packets[block.node_id]
@@ -302,11 +302,14 @@ class ToolboxPacketTests(unittest.TestCase):
                 engine.update_node_params(block.node_id, {"primary_windows": "[[3,2]]"})
             self.assertEqual(engine.export_recipe_dict(), recipe)
             self.assertIs(engine.cached_packets[block.node_id], before)
-            result = engine.update_node_params(block.node_id, {"show_sensitivity": True})
+            result = engine.update_node_params(block.node_id, {"show_fit": True})
             self.assertEqual(result["mode"], "light_fast")
             self.assertIs(engine.cached_packets[block.node_id], before)
             recipe = engine.export_recipe_dict()
+            legacy = next(n for n in recipe["nodes"] if n["node_id"] == block.node_id)
+            legacy["params"].update(alternate_windows="not a window", show_sensitivity=True)
             engine.load_recipe_dict(recipe)
+            self.assertNotIn("alternate", engine.cached_packets[block.node_id].meta["toolbox_zlp"]["main"])
             self.assertEqual(engine.export_recipe_dict(), recipe)
             self.assertFalse(list(engine.recipes_dir.iterdir()))
 

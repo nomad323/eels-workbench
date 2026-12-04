@@ -63,8 +63,6 @@ def window_params():
             {"value": "auto", "label": "自动：积分谱差分避峰"}]),
         ParamSpec("primary_windows", "主拟合窗 (meV)", kind="windows", default="",
                   description="可增删多段起点/终点；也兼容旧配方的 JSON 区间。修改即转为手动。"),
-        ParamSpec("alternate_windows", "替代拟合窗 (meV)", kind="windows", default="",
-                  description="可选；未指定时不声称有独立窗口敏感性检查。"),
         ParamSpec("default_half_channels", "零点单侧默认通道数", kind="number", default=30, min_val=1, step=1, advanced=True),
         ParamSpec("auto_smooth_channels", "自动差分平滑通道 (奇数)", kind="number", default=9, min_val=5, step=2, advanced=True),
         ParamSpec("auto_peak_sigma", "自动避峰噪声倍数", kind="number", default=4., min_val=.1, advanced=True),
@@ -106,12 +104,11 @@ def resolve_windows(pkt, params, *, positive_only=False):
     e, factor = energy_mev(pkt)
     y = pooled_spectrum(pkt)
     primary = parse_windows(params.get("primary_windows"), "主拟合窗")
-    alternate = parse_windows(params.get("alternate_windows"), "替代拟合窗")
     mode = params.get("window_mode", "manual")  # absent key = explicit legacy semantics
     if mode not in ("split", "default", "manual", "auto", "legacy"):
         raise ValueError("未知选窗方式")
     notes = []
-    editor = dict(x=e, y=y, mode=mode, primary=primary or [], alternate=alternate or [],
+    editor = dict(x=e, y=y, mode=mode, primary=primary or [],
                   y_label="有效通道积分均值 (counts)", energy_unit="meV", physical_acceptance=False)
     # Explicit old windows remain authoritative even when new defaults are merged.
     if primary is not None:
@@ -121,7 +118,7 @@ def resolve_windows(pkt, params, *, positive_only=False):
         step = float(np.median(abs(np.diff(e))))
         if not e.min() <= 0 <= e.max():
             editor["reason"] = "测量能区不含标尺零点；请在积分谱上手动选窗，不自动移动零点"
-            return None, None, editor, [editor["reason"]]
+            return None, editor, [editor["reason"]]
         bounds = [step if positive_only else -width * step, width * step]
         primary = [bounds]
         if mode == "split":
@@ -180,7 +177,7 @@ def resolve_windows(pkt, params, *, positive_only=False):
             notes.append("自动选窗仅为积分谱避峰候选，不保证无峰或每条局部谱有支持；请在积分谱复核")
             if not primary:
                 editor["reason"] = "自动候选无足够连续支持；请手动选择区间"
-                return None, None, editor, notes + [editor["reason"]]
+                return None, editor, notes + [editor["reason"]]
     if mode == "legacy":
         span = float(e[-1] - e[0])
         primary = [[float(e[0] + params.get(a, da) / 100 * span), float(e[0] + params.get(b, db) / 100 * span)]
@@ -188,6 +185,6 @@ def resolve_windows(pkt, params, *, positive_only=False):
         primary = [sorted(pair) for pair in primary]
     if primary is None:
         editor["reason"] = "请在积分谱选取或填写至少一段主拟合区间"
-        return None, None, editor, [editor["reason"]]
-    editor.update(mode=mode, primary=primary, alternate=alternate or [], independent_alternate=alternate is not None)
-    return primary, alternate, editor, notes
+        return None, editor, [editor["reason"]]
+    editor.update(mode=mode, primary=primary)
+    return primary, editor, notes

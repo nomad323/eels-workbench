@@ -69,9 +69,6 @@
     const panel = text('details', 'fit-window-editor'); panel.open = editor.mode === 'manual' || editor.mode === 'auto'; panel.dataset.mode = editor.mode;
     panel.appendChild(text('summary', '', '积分谱选窗 · ' + (format(editor.primary) || '待选择') + ' meV'));
     panel.appendChild(text('p', 'window-help', '点击起点、终点可连续选多段；使用后才重算。主谱为有限支持均值，局部缺测仍会报告。'));
-    const choice = document.createElement('select'); choice.setAttribute('aria-label', '图选区间用途');
-    choice.add(new Option('主拟合区间', 'primary_windows')); choice.add(new Option('替代拟合区间', 'alternate_windows'));
-    panel.appendChild(choice);
     const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 280 142'); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '积分谱选窗图');
     svg.classList.add('window-pick-plot');
@@ -110,7 +107,7 @@
       else { const pair = [start, value].sort((a, b) => a - b); if (pair[1] > pair[0]) { windows.push(pair); selectionRects.push(rect(...pair, '#bbf7d080')); } start = null; pending.textContent = format(windows) + ' meV'; }
     });
     const clear = text('button', 'btn', '重选'); clear.type = 'button'; clear.onclick = () => { start = null; windows = []; selectionRects.forEach(r => r.remove()); selectionRects = []; pending.textContent = '尚未选择新范围'; };
-    const apply = text('button', 'btn', '使用所选区间'); apply.type = 'button'; apply.onclick = () => { if (windows.length && start === null) onCommit(choice.value, windows); };
+    const apply = text('button', 'btn', '使用所选区间'); apply.type = 'button'; apply.onclick = () => { if (windows.length && start === null) onCommit('primary_windows', windows); };
     panel.append(clear, apply); return panel;
   }
   root.FitWindowUI = { parse, format, intervals, picker };

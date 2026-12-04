@@ -4,7 +4,6 @@ No project imports or filesystem reads. Only explicit upstream arrays, named E
 calibration, fit windows and declared settings enter the fits. Existing Pearson
 and core-loss power-law blocks are intentionally not replaced.
 """
-from copy import deepcopy
 import json
 import math
 
@@ -12,9 +11,9 @@ import numpy as np
 
 from .block_spec import ParamSpec
 from .fit_jobs import fit_checkpoint
-from .fit_windows import parse_windows, resolve_windows, window_params
+from .fit_windows import resolve_windows, window_params
 from .fit_display import display_range
-from .kernels.large_arrays import copy_output, empty_output, full_output, has_finite
+from .kernels.large_arrays import empty_output, full_output, has_finite
 from .kernels.spectral import _spectrum_tiles
 from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, prepare_profile, validate_settings
 from .plotting import make_image_figure, make_spectra_figure
@@ -32,7 +31,6 @@ def params_for(method):
         ParamSpec("preview_position", "预览位置索引", kind="number", tier="light", default=0, min_val=0, step=1,
                   description="对除 E 和显示轴(q优先)之外的轴按原顺序展平；只选择预览，不改变拟合范围。"),
         ParamSpec("show_fit", "显示拟合诊断", kind="checkbox", tier="light", default=False),
-        ParamSpec("show_sensitivity", "显示窗口敏感性", kind="checkbox", tier="light", default=False),
         ParamSpec("residual_norm", "残差色阶", kind="select", tier="light", default="asinh",
                   options=[{"value": v, "label": v} for v in ("asinh", "linear", "symlog")]),
     ]
@@ -79,102 +77,89 @@ def _settings(method, params):
     return validate_settings(method, settings)
 
 
-def _fit_spectra(spectra, e, primary, alternate, method, settings, prepare_fn=None, npars=None):
+def _fit_spectra(spectra, e, primary, method, settings, prepare_fn=None, npars=None):
     """Last-axis batch wrapper. No pooling of model shapes between positions."""
     shape, length = spectra.shape[:-1], spectra.shape[-1]
     rows = spectra.size // length
+    bg = full_output((rows, length), np.nan)
+    support = full_output(bg.shape, False, bool)
+    pars = np.full((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
     attempted = np.zeros(rows, bool)
-    fits = []
-    for windows in (primary, alternate):
+    success = np.zeros(rows, bool); boundary = success.copy()
+    r2 = np.full(rows, np.nan); mse = r2.copy()
+    channels = np.zeros(rows, int)
+    window_counts = np.zeros((rows, len(primary)), int)
+    reasons, numerical_warnings = ["no measured support"] * rows, set()
+    prepared = prepare_profile(e, primary, method, settings) if prepare_fn is None else None
+    fit = prepared.fit if prepared else prepare_fn(primary)
+    start = 0
+    for tile in _spectrum_tiles(spectra.shape):
         fit_checkpoint()
-        if fits and windows == primary:
-            # Same data, model, settings and ordered windows: a second solve is
-            # not an independent sensitivity test. Preserve both diagnostic
-            # records (including failures) without aliasing writable arrays.
-            fits.append({k: copy_output(v, v.dtype) if isinstance(v, np.ndarray) else deepcopy(v)
-                         for k, v in fits[0].items()})
-            continue
-        bg = full_output((rows, length), np.nan)
-        support = full_output(bg.shape, False, bool)
-        pars = np.full((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
-        success = np.zeros(rows, bool); boundary = success.copy()
-        r2 = np.full(rows, np.nan); mse = r2.copy()
-        channels = np.zeros(rows, int)
-        window_counts = np.zeros((rows, len(windows)), int)
-        reasons, numerical_warnings = ["no measured support"] * rows, set()
-        prepared = prepare_profile(e, windows, method, settings) if prepare_fn is None else None
-        fit = prepared.fit if prepared else prepare_fn(windows)
-        start = 0
-        for tile in _spectrum_tiles(spectra.shape):
-            flat = np.asarray(spectra[tile], dtype=np.float64).reshape(-1, length)
-            sl = slice(start, start + len(flat))
-            if not fits:
-                attempted[sl] = np.isfinite(flat).any(axis=1)
-            batch = prepared.common_polynomial(flat) if prepared else None
-            if batch is not None:
-                ids, backgrounds, parameters, scores, r_squared = batch
-                ids = ids + start
-                bg[ids], pars[ids], mse[ids], r2[ids] = backgrounds, parameters, scores, r_squared
-                success[ids], support[ids] = True, prepared.use
-                channels[ids], window_counts[ids] = prepared.use.sum(), prepared.window_counts
-                for i in ids:
-                    reasons[i] = ""
-            for j in np.flatnonzero(attempted[sl] & ~success[sl]):
-                fit_checkpoint()
-                i = start + j
-                result = fit(flat[j])
-                reasons[i] = result["reason"]
-                numerical_warnings.update(result["warnings"])
-                window_counts[i] = result["window_channels"]
-                support[i] = result["fit_mask"]
-                if result["success"]:
-                    bg[i], pars[i] = result["background"], result["parameters"]
-                    success[i], boundary[i] = True, result["boundary"]
-                    r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
-            start = sl.stop
-        fits.append(dict(background=bg.reshape(spectra.shape), background_valid=np.isfinite(bg, out=empty_output(bg.shape, bool)).reshape(spectra.shape),
-                         parameters=pars.reshape(shape + (pars.shape[-1],)), success=success.reshape(shape),
-                         boundary=boundary.reshape(shape), r2=r2.reshape(shape), mse=mse.reshape(shape),
-                         fit_channels=channels.reshape(shape), fit_mask=support.reshape(spectra.shape),
-                         window_channels=window_counts.reshape(shape + (len(windows),)),
-                         failure_reason=np.array(reasons).reshape(shape), numerical_warnings=sorted(numerical_warnings)))
+        flat = np.asarray(spectra[tile], dtype=np.float64).reshape(-1, length)
+        sl = slice(start, start + len(flat))
+        attempted[sl] = np.isfinite(flat).any(axis=1)
+        batch = prepared.common_polynomial(flat) if prepared else None
+        if batch is not None:
+            ids, backgrounds, parameters, scores, r_squared = batch
+            ids = ids + start
+            bg[ids], pars[ids], mse[ids], r2[ids] = backgrounds, parameters, scores, r_squared
+            success[ids], support[ids] = True, prepared.use
+            channels[ids], window_counts[ids] = prepared.use.sum(), prepared.window_counts
+            for i in ids:
+                reasons[i] = ""
+        for j in np.flatnonzero(attempted[sl] & ~success[sl]):
+            fit_checkpoint()
+            i = start + j
+            result = fit(flat[j])
+            reasons[i] = result["reason"]
+            numerical_warnings.update(result["warnings"])
+            window_counts[i] = result["window_channels"]
+            support[i] = result["fit_mask"]
+            if result["success"]:
+                bg[i], pars[i] = result["background"], result["parameters"]
+                success[i], boundary[i] = True, result["boundary"]
+                r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
+        start = sl.stop
+    primary_fit = dict(background=bg.reshape(spectra.shape),
+                       background_valid=np.isfinite(bg, out=empty_output(bg.shape, bool)).reshape(spectra.shape),
+                       parameters=pars.reshape(shape + (pars.shape[-1],)), success=success.reshape(shape),
+                       boundary=boundary.reshape(shape), r2=r2.reshape(shape), mse=mse.reshape(shape),
+                       fit_channels=channels.reshape(shape), fit_mask=support.reshape(spectra.shape),
+                       window_channels=window_counts.reshape(shape + (len(primary),)),
+                       failure_reason=np.array(reasons).reshape(shape), numerical_warnings=sorted(numerical_warnings))
     with np.errstate(over="ignore", invalid="ignore"):
-        residual = np.subtract(spectra, fits[0]['background'], out=empty_output(spectra.shape))
-        delta = np.subtract(fits[1]['background'], fits[0]['background'], out=empty_output(spectra.shape))
+        residual = np.subtract(spectra, primary_fit["background"], out=empty_output(spectra.shape))
     overflow = False
     for tile in _spectrum_tiles(spectra.shape):
-        for difference in (residual[tile], delta[tile]):
-            infinite = np.isinf(difference)
-            overflow |= bool(infinite.any())
-            difference[infinite] = np.nan
-    return residual, dict(primary=fits[0], alternate=fits[1], attempted=attempted.reshape(shape),
-                          window_delta=delta, nonfinite_difference=overflow)
+        difference = residual[tile]
+        infinite = np.isinf(difference)
+        overflow |= bool(infinite.any())
+        difference[infinite] = np.nan
+    return residual, dict(primary=primary_fit, attempted=attempted.reshape(shape), nonfinite_difference=overflow)
 
 
 def _diagnostic_warnings(info, label):
     warnings = []
-    for kind, title in (("primary", "主拟合"), ("alternate", "替代拟合")):
-        fit = info[kind]
-        failed = int(np.count_nonzero(info["attempted"] & ~fit["success"]))
-        bounded = int(np.count_nonzero(fit["boundary"]))
-        if failed:
-            warnings.append(f"{label}{title}: {failed} 条谱失败，背景/残差支持域保留 NaN")
-        if bounded:
-            warnings.append(f"{label}{title}: {bounded} 条谱参数触边，需复核")
-        warnings.extend(f"{label}{title}数值警告: {w}" for w in fit["numerical_warnings"])
+    fit = info["primary"]
+    failed = int(np.count_nonzero(info["attempted"] & ~fit["success"]))
+    bounded = int(np.count_nonzero(fit["boundary"]))
+    if failed:
+        warnings.append(f"{label}主拟合: {failed} 条谱失败，背景/残差支持域保留 NaN")
+    if bounded:
+        warnings.append(f"{label}主拟合: {bounded} 条谱参数触边，需复核")
+    warnings.extend(f"{label}主拟合数值警告: {w}" for w in fit["numerical_warnings"])
     if info["nonfinite_difference"]:
-        warnings.append(f"{label}残差或窗口差值非有限，已标记为 NaN")
+        warnings.append(f"{label}残差非有限，已标记为 NaN")
     return warnings
 
 
 def compute_background(pkt, params, _ctx, *, method):
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不作为背景拟合输入")
-    primary, alternate, editor, selection_warnings = resolve_windows(pkt, params, positive_only=method == "power")
+    primary, editor, selection_warnings = resolve_windows(pkt, params, positive_only=method == "power")
     report = dict(version=VERSION, source=SOURCE, method=method, configured=False,
                   parameter_order=PARAMETERS[method], physical_acceptance=False,
-                  primary_windows_mev=primary, alternate_windows_mev=alternate)
-    report["independent_alternate"] = alternate is not None
+                  primary_windows_mev=primary)
     if primary is None:
         reason = editor.get("reason", "请选取主拟合区间")
         return pkt.copy_with(meta={**pkt.meta, "toolbox_zlp": report, "window_editor": editor, "unavailable": True},
@@ -188,45 +173,37 @@ def compute_background(pkt, params, _ctx, *, method):
     e = pkt.axis_values("E") * factor
     if len(e) < 2 or not np.isfinite(e).all() or not (np.all(np.diff(e) > 0) or np.all(np.diff(e) < 0)):
         raise ValueError("能轴须有限且严格单调，不能猜测或重置零点")
-    alternate = alternate or primary
-    if method == "power" and any(lo <= 0 for lo, hi in primary + alternate):
+    if method == "power" and any(lo <= 0 for lo, hi in primary):
         raise ValueError("ZLP Power 的拟合窗必须完全位于 E > 0")
     settings = _settings(method, params)
     axis = pkt.axes.index("E")
     moved = np.moveaxis(np.asarray(pkt.data, dtype=np.float64), axis, -1)
-    residual, main = _fit_spectra(moved, e, primary, alternate, method, settings)
+    residual, main = _fit_spectra(moved, e, primary, method, settings)
     residual = np.moveaxis(residual, -1, axis)
-    for kind in ("primary", "alternate"):
-        for key in ("background", "background_valid", "fit_mask"):
-            main[kind][key] = np.moveaxis(main[kind][key], -1, axis)
-    main["window_delta"] = np.moveaxis(main["window_delta"], -1, axis)
+    for key in ("background", "background_valid", "fit_mask"):
+        main["primary"][key] = np.moveaxis(main["primary"][key], -1, axis)
     new_series, series_info = {}, {}
     warnings = list(pkt.warnings) + selection_warnings + _diagnostic_warnings(main, "数据 · ")
     for label, curve in pkt.series.items():
         curve = np.asarray(curve, dtype=np.float64)
         if curve.shape != e.shape:
             raise ValueError(f"附带谱 {label} 与 E 轴长度不匹配，不能保留未扣除旧谱")
-        new_series[label], series_info[label] = _fit_spectra(curve, e, primary, alternate, method, settings)
+        new_series[label], series_info[label] = _fit_spectra(curve, e, primary, method, settings)
         warnings += _diagnostic_warnings(series_info[label], f"{label} · ")
     window_support = []
-    for kind, windows in (("primary", primary), ("alternate", alternate)):
-        for lo, hi in windows:
-            within = float(e.min()) <= lo < hi <= float(e.max())
-            window_support.append(dict(kind=kind, window_mev=[lo, hi], fully_measured=within,
-                                       grid_channels=int(np.count_nonzero((e > lo) & (e < hi)))))
-            if not within:
-                warnings.append(f"{kind} 窗 {lo:g}–{hi:g} meV 未被测量能区完整覆盖，需复核")
-    if not report["independent_alternate"]:
-        warnings.append("未指定独立替代窗；当前没有独立窗口敏感性证据")
-    elif primary == alternate:
-        warnings.append("主/替代窗完全相同；零差值不能作为窗口稳健性的证据")
+    for lo, hi in primary:
+        within = float(e.min()) <= lo < hi <= float(e.max())
+        window_support.append(dict(kind="primary", window_mev=[lo, hi], fully_measured=within,
+                                   grid_channels=int(np.count_nonzero((e > lo) & (e < hi)))))
+        if not within:
+            warnings.append(f"主拟合窗 {lo:g}–{hi:g} meV 未被测量能区完整覆盖，需复核")
     available = has_finite(residual) or any(np.isfinite(curve).any() for curve in new_series.values())
     if not available:
         warnings.append("本块没有有效主拟合残差，下游暂停；请检查标尺、窗口与支持域")
     report.update(configured=True, settings=settings, energy_to_mev=factor, arrays_axes=list(pkt.axes),
                   fit_axes=[ax for ax in pkt.axes if ax != "E"], window_support=window_support,
                   main=main, series=series_info, raw_data=pkt.data, raw_series=dict(pkt.series),
-                  interpretation="Signed candidate residual, not proven phonon-only spectrum; alternate-window delta is sensitivity, not uncertainty")
+                  interpretation="Signed candidate residual, not proven phonon-only spectrum")
     return pkt.copy_with(data=residual, background=main["primary"]["background"], series=new_series,
                          meta={**pkt.meta, "toolbox_zlp": report, "window_editor": editor, "unavailable": not available},
                          warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"{VERSION}:{method}"])
@@ -270,10 +247,7 @@ def render_background(pkt, params, _ctx):
     if not report["configured"]:
         return [], metrics, "needs_review", reason
     info = report["main"]
-    for kind, label in (("primary", "主拟合"), ("alternate", "替代拟合")):
-        metrics[label] = f"{np.count_nonzero(info[kind]['success'])}/{np.count_nonzero(info['attempted'])}"
-    if not report.get("independent_alternate", True):
-        metrics["替代拟合"] = "未指定独立窗口"
+    metrics["主拟合"] = f"{np.count_nonzero(info['primary']['success'])}/{np.count_nonzero(info['attempted'])}"
     if pkt.meta.get("unavailable"):
         return [], metrics, "needs_review", reason
     pos = params.get("preview_position", 0)
@@ -299,13 +273,8 @@ def render_background(pkt, params, _ctx):
     if params.get("show_fit", False):
         raw = _preview(pkt, report["raw_data"], int(pos), pretrim=True)[0]
         bg = _preview(pkt, pkt.background, int(pos))[0]
-        alt = _preview(pkt, info["alternate"]["background"], int(pos), pretrim=True)[0]
         windows = [(lo / report["energy_to_mev"], hi / report["energy_to_mev"], "#3B82F6") for lo, hi in report["primary_windows_mev"]]
-        figures.append(make_spectra_figure(e, {"原始谱": raw, "主窗背景": bg, **({"替代窗背景": alt} if report.get("independent_alternate", True) else {})},
+        figures.append(make_spectra_figure(e, {"原始谱": raw, "主窗背景": bg},
                                           slot_id="zlp_toolbox_fit", title=title + " · 拟合诊断" + suffix,
                                           e_label=pkt.axis_label("E"), shaded_windows=windows, e_range=display_range(pkt, params)))
-    if params.get("show_sensitivity", False) and report.get("independent_alternate", True):
-        delta = _preview(pkt, info["window_delta"], int(pos), pretrim=True)[0]
-        figures.append(make_spectra_figure(e, {"替代背景 − 主背景 (非误差条)": delta}, slot_id="zlp_toolbox_window_delta",
-                                          title=title + " · 窗口敏感性" + suffix, e_label=pkt.axis_label("E"), e_range=display_range(pkt, params)))
     return figures, metrics, "needs_review" if pkt.warnings else "ok", reason

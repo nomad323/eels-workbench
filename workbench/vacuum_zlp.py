@@ -28,7 +28,6 @@ def params_for_vacuum():
                   description="在真空数据自身逐谱寻峰，非循环对齐后取有限共同支持的全域均值；不改变测量谱能轴。"),
         ParamSpec("preview_position", "预览位置索引", kind="number", tier="light", default=0, min_val=0, step=1),
         ParamSpec("show_fit", "显示拟合诊断", kind="checkbox", tier="light", default=False),
-        ParamSpec("show_sensitivity", "显示窗口敏感性", kind="checkbox", tier="light", default=False),
         ParamSpec("residual_norm", "残差色阶", kind="select", tier="light", default="asinh",
                   options=[{"value": v, "label": v} for v in ("asinh", "linear", "symlog")]),
     ]
@@ -115,14 +114,14 @@ def prepare_template(pkt, params):
 def compute_vacuum(pkt, params, ctx):
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不参与背景扣除")
-    primary, alternate, editor, notes = resolve_windows(pkt, params)
+    primary, editor, notes = resolve_windows(pkt, params)
     mode = params.get("vacuum_mode", "direct")
     if mode not in ("direct", "voigt"):
         raise ValueError("未知真空模型")
     ref_id = params.get("ref_node_id")
     reference = ctx.get("node_packets", {}).get(ref_id) if ref_id else ctx.get("vacuum_packet")
     report = dict(configured=False, method="vacuum-" + mode, source=SOURCE, physical_acceptance=False,
-                  primary_windows_mev=primary, alternate_windows_mev=alternate, independent_alternate=alternate is not None)
+                  primary_windows_mev=primary)
     if primary is None or reference is None:
         reason = editor.get("reason") if primary is None else "请导入真空零峰，或选择独立真空处理分支；绑定参考不用于拟合"
         reason = reason or "请在积分谱选择主拟合区间"
@@ -136,17 +135,15 @@ def compute_vacuum(pkt, params, ctx):
     npars = 4 if mode == "voigt" else 2
     axis = pkt.axes.index("E")
     moved = np.moveaxis(pkt.data, axis, -1)
-    residual, main = _fit_spectra(moved, e, primary, alternate or primary, "vacuum", settings, prepare, npars)
-    for kind in ("primary", "alternate"):
-        for key in ("background", "background_valid", "fit_mask"):
-            main[kind][key] = np.moveaxis(main[kind][key], -1, axis)
-    main["window_delta"] = np.moveaxis(main["window_delta"], -1, axis)
+    residual, main = _fit_spectra(moved, e, primary, "vacuum", settings, prepare, npars)
+    for key in ("background", "background_valid", "fit_mask"):
+        main["primary"][key] = np.moveaxis(main["primary"][key], -1, axis)
     series, series_info = {}, {}
     warnings = list(pkt.warnings) + notes + _diagnostic_warnings(main, "数据 · ")
     for name, curve in pkt.series.items():
         if np.shape(curve) != e.shape:
             raise ValueError("附带谱与能轴不匹配，不能保留未扣除旧谱")
-        series[name], series_info[name] = _fit_spectra(curve, e, primary, alternate or primary, "vacuum", settings, prepare, npars)
+        series[name], series_info[name] = _fit_spectra(curve, e, primary, "vacuum", settings, prepare, npars)
         warnings += _diagnostic_warnings(series_info[name], name + " · ")
     if fft:
         warnings.append("Voigt 使用端点延伸的 padded 周期 FFT；未知模板外贡献及 padding 敏感性未被物理验证，不当作额外实测真空")
@@ -154,8 +151,6 @@ def compute_vacuum(pkt, params, ctx):
         warnings.append("真空采用所选输入的全域均值模板，未自动验证与样品相同 q/照明；可先在独立分支裁切/积分")
     if template_info["failed_peak_rows"]:
         warnings.append(f"真空有 {template_info['failed_peak_rows']} 条寻峰失败，已排除并保留诊断")
-    if alternate is None:
-        warnings.append("未指定独立替代窗；不能以零差值声称窗口稳健")
     warnings.append("真空额外常数底为明确固定值，非拟合自由常数，也不代表已测暗电流；净谱不自动视为声子")
     available = has_finite(residual)
     report.update(configured=True, version="vacuum-template-wls-v1", settings=settings,

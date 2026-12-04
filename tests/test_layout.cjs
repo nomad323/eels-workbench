@@ -739,13 +739,14 @@ test('toolbox fit windows are explicit and advanced solver controls stay folded 
   const { page, requests } = await openFixture(t, undefined, state => {
     state.nodes[1].block_id = 'zlp_exppoly2';
     state.nodes[1].title = 'ExpPoly 2';
-    state.nodes[1].params_values = { primary_windows: '', alternate_windows: '', max_nfev: 1000 };
+    state.nodes[1].params_values = { primary_windows: '', alternate_windows: 'legacy', show_sensitivity: true, max_nfev: 1000 };
     state.nodes[1].params_schema = [
       { name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'text', tier: 'heavy', default: '' },
-      { name: 'alternate_windows', label: '替代拟合窗 (meV)', kind: 'text', tier: 'heavy', default: '' },
       { name: 'max_nfev', label: '最大函数评估次数', kind: 'number', tier: 'heavy', default: 1000, min_val: 1, step: 1, advanced: true },
     ];
   });
+  assert.equal(await page.getByRole('group', { name: '替代拟合窗 (meV)', exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('显示窗口敏感性', { exact: true }).count(), 0);
   assert.equal(await page.locator('.advanced-params[open]').count(), 0);
   assert.equal(await page.getByLabel('最大函数评估次数', { exact: true }).isVisible(), false);
   assert.equal(await page.locator('.btn-icon-del').isVisible(), true);
@@ -810,8 +811,7 @@ test('background inspector has numeric windows but no mini images; plots remain 
   const { page } = await openFixture(t, undefined, state => {
     linkedSpectrum(state);
     const node = state.nodes[1];
-    node.params_schema.push({name:'alternate_windows',label:'替代拟合窗 (meV)',kind:'windows'});
-    node.params_values.alternate_windows='';
+    node.params_values.alternate_windows='legacy';
     node.window_editor.first_derivative=[1,2,0,-2,-1];
   });
   await page.locator('[data-curve="原始谱"]').waitFor();
@@ -819,12 +819,7 @@ test('background inspector has numeric windows but no mini images; plots remain 
   assert.equal(await page.locator('.fit-window-editor, .window-pick-plot').count(),0);
   assert.equal(await page.locator('.local-spectrum-plot').count(),1);
   assert.equal(await page.getByRole('group',{name:'主拟合窗 (meV)',exact:true}).locator('input').count(),4);
-  const alternate=page.getByRole('group',{name:'替代拟合窗 (meV)',exact:true});
-  await alternate.getByRole('button',{name:'＋ 区间'}).click();
-  await alternate.locator('input').nth(0).fill('40');
-  await alternate.locator('input').nth(1).fill('70');
-  await alternate.locator('input').nth(1).press('Enter');
-  await page.waitForFunction(()=>APP_STATE.nodes[1].params_values.alternate_windows?.[0]?.[0]===40);
+  assert.equal(await page.getByRole('group',{name:'替代拟合窗 (meV)',exact:true}).count(),0);
   assert.equal(await page.locator('#node-inspector svg').count(),0);
 });
 
@@ -841,7 +836,7 @@ test('default and automatic selection explicitly clear manual overrides; invalid
   await page.getByLabel('选窗方式', { exact: true }).selectOption('default');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'default');
   assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.primary_windows), '');
-  assert.equal(await page.evaluate(() => APP_STATE.nodes[1].params_values.alternate_windows), '');
+  assert.deepEqual(await page.evaluate(() => APP_STATE.nodes[1].params_values.alternate_windows), [[-25,25]]);
   await page.getByLabel('选窗方式', { exact: true }).selectOption('auto');
   await page.waitForFunction(() => APP_STATE.nodes[1].params_values.window_mode === 'auto');
 });

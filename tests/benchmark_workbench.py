@@ -38,7 +38,7 @@ def setup(case):
         data = y * rng.uniform(.7, 1.3, (n, 1)) * rng.uniform(.995, 1.005, (n, len(e)))
         data[::83, 30] = np.nan
         settings = default_settings(method)
-        return lambda: _fit_spectra(data, e, windows, windows, method, settings)
+        return lambda: _fit_spectra(data, e, windows, method, settings)
     if case.startswith('vacuum-'):
         mode = case.removeprefix('vacuum-')
         e = np.arange(-1024., 1024.)
@@ -59,7 +59,7 @@ def setup(case):
             callback = lambda w: prepare_vacuum(e, w, **kwargs)
         else:
             callback = lambda x, y, w: fit_vacuum(x, y, w, **kwargs)
-        return lambda: _fit_spectra(data, e, windows, windows, 'vacuum', DEFAULTS, callback, 4 if fft else 2)
+        return lambda: _fit_spectra(data, e, windows, 'vacuum', DEFAULTS, callback, 4 if fft else 2)
     if case == 'preview':
         def preview():
             with tempfile.TemporaryDirectory() as directory:

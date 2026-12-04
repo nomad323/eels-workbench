@@ -1000,13 +1000,16 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertTrue(view["unavailable"])
         self.assertEqual(view["figures"], [])
         self.assertTrue(any(p["advanced"] for p in view["params_schema"]))
+        names = {p["name"] for p in view["params_schema"]}
+        self.assertNotIn("alternate_windows", names)
+        self.assertNotIn("show_sensitivity", names)
         configured = self.request(f"/api/nodes/{zlp}/params", {"params": {
             "primary_windows": "[[408000,430000],[540000,550000]]",
             "alternate_windows": "[[600000,610000]]"}}, method="PATCH")["state"]
         view = next(n for n in configured["nodes"] if n["node_id"] == zlp)
         self.assertFalse(view["unavailable"])
-        self.assertEqual(view["status"], "needs_review")  # deliberately unsupported alternate window
-        self.assertIn("替代拟合", view["status_reason"])
+        self.assertNotIn("替代", view["status_reason"])  # retired recipe fields cannot trigger a second fit
+        self.assertNotIn("替代拟合", view["metrics"])
         self.assertEqual(view["figures"][0]["slot_id"], "zlp_toolbox_residual")
         self.request("/api/nodes", {"parent_id": zlp, "block_id": "export_sink",
                                    "params": {"formats": ["pptx", "png", "svg", "html"],
@@ -1015,7 +1018,7 @@ class WorkflowHTTPTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(archive)) as zf:
             for extension in (".pptx", ".png", ".svg", ".html"):
                 self.assertTrue(any(name.endswith(extension) for name in zf.namelist()))
-            self.assertIn("替代拟合", zf.read("outputs.json").decode())
+            self.assertNotIn("替代拟合", zf.read("outputs.json").decode())
             recipe = json.loads(zf.read("pipeline.workflow.json"))
             node = next(n for n in recipe["nodes"] if n["node_id"] == zlp)
             self.assertEqual(node["block_id"], "zlp_exppoly2")

@@ -30,9 +30,9 @@ class PerformanceKernelTests(unittest.TestCase):
                 data = rows.reshape(9, 32, -1).transpose(1, 0, 2)[::-1, :, ::-1]
                 energy = e[::-1]
                 settings = default_settings(method)
-                actual_net, actual = _fit_spectra(data, energy, primary, alternate, method, settings)
-                for label, windows in (('primary', primary), ('alternate', alternate)):
-                    fit = actual[label]
+                for windows in (primary, alternate):
+                    actual_net, actual = _fit_spectra(data, energy, windows, method, settings)
+                    fit = actual['primary']
                     for index in np.ndindex(data.shape[:-1]):
                         y = data[index]
                         if not np.isfinite(y).any():
@@ -48,7 +48,7 @@ class PerformanceKernelTests(unittest.TestCase):
                                 np.testing.assert_allclose(fit[key][index], expected[key], rtol=2e-10, atol=1e-10, equal_nan=True)
                         else:
                             self.assertTrue(np.isnan(fit['background'][index]).all())
-                np.testing.assert_allclose(actual_net, np.where(np.isfinite(data), data - actual['primary']['background'], np.nan))
+                    np.testing.assert_allclose(actual_net, np.where(np.isfinite(data), data - actual['primary']['background'], np.nan))
 
     def test_rank_warning_follows_scalar_polynomial_path(self):
         e = np.linspace(1e6, 1e6 + 1e-5, 40)
@@ -56,7 +56,7 @@ class PerformanceKernelTests(unittest.TestCase):
         windows = [[e[0] - 1, e[-1] + 1]]
         with np.errstate(all='ignore'):
             expected = fit_profile(e, y, windows, 'exppoly4')
-            _, actual = _fit_spectra(np.stack((y, y)), e, windows, windows, 'exppoly4', {})
+            _, actual = _fit_spectra(np.stack((y, y)), e, windows, 'exppoly4', {})
         self.assertTrue(expected['warnings'])
         self.assertEqual(actual['primary']['numerical_warnings'], sorted(set(expected['warnings'])))
         np.testing.assert_array_equal(actual['primary']['fit_mask'][0], expected['fit_mask'])

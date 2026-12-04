@@ -240,7 +240,7 @@ class WorkbenchEngine:
         if override_params:
             params.update(deepcopy(override_params))
             if block_id in ("powerlaw_background", "pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum") and "window_mode" not in override_params:
-                if "primary_windows" in override_params or "alternate_windows" in override_params:
+                if "primary_windows" in override_params:
                     params["window_mode"] = "manual"
                 elif block_id in ("pearson_background", "powerlaw_background") and any("win_" in k or k == "use_advisor_hint" for k in override_params):
                     params["window_mode"] = "legacy"

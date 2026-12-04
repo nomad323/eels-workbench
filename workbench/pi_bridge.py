@@ -259,7 +259,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
             nodes.append({"node_id": "n_toolbox_zlp", "parent_id": "n_root", "block_id": block_id,
                           "params": {}, "checked_figures": {"zlp_toolbox_residual": 2}})
             return {"schema": "eels-scratch-workflow-v1", "name": f"Agent 编排: {goal[:18]}",
-                    "description": goal + "；需核对校能与默认零点左右30通道窗，必要时手动或自动调整；替代窗可选", "nodes": nodes}
+                    "description": goal + "；需核对校能与默认零点左右30通道窗，必要时手动或自动调整", "nodes": nodes}
 
     last_spatial = "n_root"
     if active_modality != "EELS Image" or "对齐" in g or "align" in g:

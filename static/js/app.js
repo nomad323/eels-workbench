@@ -638,8 +638,8 @@ function buildBlockCardDOM(node) {
   const advancedBox = element("div", "params-box");
   (node.params_schema || []).filter(spec => spec.kind !== "hidden").forEach(spec => {
     let value = node.params_values?.[spec.name] ?? spec.default;
-    if (!value && node.window_editor && ["primary_windows", "alternate_windows"].includes(spec.name))
-      value = node.window_editor[spec.name === "primary_windows" ? "primary" : "alternate"];
+    if (!value && node.window_editor && spec.name === "primary_windows")
+      value = node.window_editor.primary;
     (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node.node_id, spec, value));
   });
   panel.appendChild(pBox);
@@ -679,7 +679,7 @@ function buildBlockCardDOM(node) {
 
 function buildParamControlDOM(nodeId, spec, value) {
   const row = document.createElement("div");
-  const isWindows = spec.kind === "windows" || ["primary_windows", "alternate_windows"].includes(spec.name);
+  const isWindows = spec.kind === "windows" || spec.name === "primary_windows";
   row.className = "param-row" + (isWindows || ["node_ref", "text", "dataset"].includes(spec.kind) ? " wide" : "");
 
   const labelLine = document.createElement("div");
@@ -786,7 +786,7 @@ function buildParamControlDOM(nodeId, spec, value) {
     sel.addEventListener("change", () => {
       const patch = { [spec.name]: sel.value };
       if (spec.name === "window_mode" && ["split", "default", "auto"].includes(sel.value)) {
-        patch.primary_windows = ""; patch.alternate_windows = "";
+        patch.primary_windows = "";
         // A queued manual draft would otherwise switch the mode back two seconds later.
         cancelFitWindows(nodeId);
       }
@@ -880,8 +880,7 @@ function syncFitWindowState(nodeId, updated) {
   if (updated.window_editor && !keepWindows) {
     const mode = document.getElementById(`param-${nodeId}-window_mode`);
     if (mode?.tagName === "SELECT") mode.value = updated.params_values.window_mode;
-    for (const [name, field] of [["primary_windows", "primary"], ["alternate_windows", "alternate"]])
-      document.getElementById(`param-${nodeId}-${name}`)?.setValues(updated.window_editor[field] || []);
+    document.getElementById(`param-${nodeId}-primary_windows`)?.setValues(updated.window_editor.primary || []);
   }
 }
 

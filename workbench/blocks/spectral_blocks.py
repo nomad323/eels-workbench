@@ -33,7 +33,7 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
         e_mev, factor = energy_mev(pkt)
         if primary is None and params.get("window_mode") == "manual":
             reason = "请添加至少一个绝对能量拟合区间"
-            editor = dict(x=e_mev, y=pooled_spectrum(pkt), mode="manual", primary=[], alternate=[], energy_unit="meV")
+            editor = dict(x=e_mev, y=pooled_spectrum(pkt), mode="manual", primary=[], energy_unit="meV")
             return pkt.copy_with(background=None, series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor},
                                  warnings=pkt.warnings + [reason])
         if primary is None:
@@ -80,7 +80,7 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     factor = 1000. if pkt.coords.get("E") and pkt.coords["E"].unit == "eV" else 1.
     coord = pkt.coords.get("E")
     meta["window_editor"] = dict(x=e_vals * factor, y=raw_mean, mode="manual",
-                                 primary=primary if absolute else [[lo_e * factor, hi_e * factor]], alternate=[],
+                                 primary=primary if absolute else [[lo_e * factor, hi_e * factor]],
                                  energy_unit="meV" if coord and coord.unit in ("eV", "meV") else "ch")
     warnings = list(pkt.warnings)
     meta["unavailable"] = not has_finite(net)
@@ -234,10 +234,10 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     w2_lo = float(e_vals[0] + float(params.get("right_win_lo_pct", 68.0)) / 100.0 * span)
     w2_hi = float(e_vals[0] + float(params.get("right_win_hi_pct", 92.0)) / 100.0 * span)
     windows = [(w1_lo, max(w1_lo + 1e-6, w1_hi)), (w2_lo, max(w2_lo + 1e-6, w2_hi))]
-    editor, notes, alternate = None, [], None
+    editor, notes = None, []
     if params.get("window_mode", "legacy") != "legacy":
         from ..fit_windows import resolve_windows
-        primary, alternate, editor, notes = resolve_windows(pkt, params)
+        primary, editor, notes = resolve_windows(pkt, params)
         if primary is None:
             reason = editor.get("reason", "请在积分谱选择主拟合区间")
             return pkt.copy_with(series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor}, warnings=pkt.warnings + [reason])
@@ -272,20 +272,8 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
         series[name] = curve - _scale_pearson_background(np.asarray(curve), bg_1d, fit_mask)
 
     meta = dict(pkt.meta)
-    if alternate is not None:
-        alternate_native = [(lo / factor, hi / factor) for lo, hi in alternate]
-        try:
-            alt_bg, _, alt_info = fit_pearson_background_1d(e_vals, y_pool, alternate_native, asymmetric=asymmetric, neg_penalty=neg_penalty)
-            if not alt_info.get("converged"):
-                notes.append("替代 Pearson 求解未收敛，需复核")
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
-            alt_bg, alt_info = np.full_like(e_vals, np.nan), {"failure": str(exc)}
-            notes.append("替代 Pearson 拟合失败，敏感性保留 NaN: " + str(exc))
-        meta.update(pearson_alternate_bg_1d=alt_bg, pearson_alternate_info=alt_info,
-                    pearson_window_delta_1d=alt_bg - bg_1d)
-    else:
-        for key in ("pearson_alternate_bg_1d", "pearson_alternate_info", "pearson_window_delta_1d"):
-            meta.pop(key, None)
+    for key in ("pearson_alternate_bg_1d", "pearson_alternate_info", "pearson_window_delta_1d"):
+        meta.pop(key, None)  # Do not propagate retired diagnostics from an upstream packet.
     meta.update(
         pearson_windows=windows,
         pearson_raw_1d=y_pool,
@@ -319,8 +307,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     figs = [
         make_spectra_figure(
             e_vals,
-            {"原始谱": raw_1d, "Pearson VII 弹性包络": bg_1d,
-             **({"替代窗背景": pkt.meta["pearson_alternate_bg_1d"]} if "pearson_alternate_bg_1d" in pkt.meta else {})},
+            {"原始谱": raw_1d, "Pearson VII 弹性包络": bg_1d},
             slot_id="pearson_envelope_fit",
             title=f"Pearson VII 弹性尾包络拟合 ({pkt.sample_id})",
             e_range=display_range(pkt, params),
@@ -359,9 +346,6 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
             )
         )
 
-    if params.get("show_sensitivity") and "pearson_window_delta_1d" in pkt.meta:
-        figs.append(make_spectra_figure(e_vals, {"替代背景 − 主背景 (非误差条)": pkt.meta["pearson_window_delta_1d"]},
-                    slot_id="pearson_window_sensitivity", title="Pearson 窗口敏感性", e_label=pkt.axis_label("E")))
     metrics = {
         "求解器收敛": "是" if info.get("converged") else info.get("stop_reason", ""),
         "拟合半高宽": f"{info.get('fwhm_left', 0.0):.3g}",
@@ -379,7 +363,6 @@ register_block(
         produces_desc="保留有符号残差谱/谱像，显示加权与科学数据严格分离",
         requires_all_axes=["E"],
         params=window_params() + [
-            ParamSpec("show_sensitivity", "显示窗口敏感性", kind="checkbox", tier="light", default=False),
             ParamSpec("asymmetric", "启用左右非对称展宽 (Asymmetric)", kind="checkbox", tier="heavy", default=True),
             ParamSpec("neg_penalty", "过拟合穿模惩罚权重", kind="slider", tier="heavy", default=4.0, min_val=1.0, max_val=10.0, step=0.5),
             ParamSpec("left_win_lo_pct", "旧左侧拟合窗起点 (%)", kind="slider", tier="heavy", default=6.0, min_val=0.0, max_val=40.0, step=1.0, advanced=True),

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -15,9 +16,10 @@ from workbench.blocks import load_builtin_blocks
 from workbench.blocks.geometry_blocks import _compute_haadf_align, _compute_zlp_align
 from workbench.engine import WorkbenchEngine
 from workbench.fit_windows import parse_windows, resolve_windows
+from workbench.kernels.fitting_kk import fit_pearson_background_1d
 from workbench.kernels.npy_io import AxisCoord, parse_sidecar_calibrations, scan_synchronized_directory
 from workbench.kernels.spatial import sample_spatial
-from workbench.kernels.vacuum_background import VacuumFFT, fit_vacuum, strict_interp
+from workbench.kernels.vacuum_background import VacuumFFT, fit_vacuum, prepare_vacuum, strict_interp
 from workbench.packet import DataPacket
 from workbench.reference_align import bind_reference
 from workbench.vacuum_zlp import DEFAULTS, compute_vacuum, prepare_template
@@ -199,9 +201,8 @@ class WindowSelectionTests(unittest.TestCase):
         pkt = packet(e, np.full_like(e, 100.))
         for candidate in (pkt, pkt.copy_with(data=pkt.data[::-1], coords={"E": AxisCoord(-2, 200, "meV")}),
                           pkt.copy_with(coords={"E": AxisCoord(.002, -.2, "eV")})):
-            primary, alt, editor, notes = resolve_windows(candidate, {"window_mode": "default"})
+            primary, editor, notes = resolve_windows(candidate, {"window_mode": "default"})
             self.assertEqual(primary, [[-60., 60.]])
-            self.assertIsNone(alt)
             self.assertEqual(editor["primary"], primary)
         positive = resolve_windows(pkt, {"window_mode": "default"}, positive_only=True)[0]
         self.assertEqual(positive, [[2., 60.]])
@@ -224,7 +225,7 @@ class WindowSelectionTests(unittest.TestCase):
         a = np.tile(y, (4, 1)) + rng.normal(0, 3, (4, len(e)))
         a[0, 110:115] = np.nan
         pkt = packet(e, a, ["x", "E"]); before = a.copy()
-        primary, _, editor, notes = resolve_windows(pkt, {"window_mode": "auto", "auto_smooth_channels": 7, "auto_peak_sigma": 3.})
+        primary, editor, notes = resolve_windows(pkt, {"window_mode": "auto", "auto_smooth_channels": 7, "auto_peak_sigma": 3.})
         self.assertTrue(primary)
         self.assertTrue(any(editor["excluded"][(e >= 18) & (e <= 22)]))
         self.assertFalse(editor["excluded"][e == 0].any())
@@ -241,7 +242,7 @@ class WindowSelectionTests(unittest.TestCase):
         params = {p.name: p.default for p in params_for("exppoly2")}
         output = compute_background(pkt, params, {}, method="exppoly2")
         self.assertEqual(output.meta["toolbox_zlp"]["primary_windows_mev"], [[-30., 0.], [0., 30.]])
-        self.assertFalse(output.meta["toolbox_zlp"]["independent_alternate"])
+        self.assertNotIn("alternate", output.meta["toolbox_zlp"]["main"])
         self.assertTrue(np.isnan(output.data[abs(e) > 30]).all())
         legacy = compute_background(pkt, {**params, "primary_windows": "-80..-40,40..80"}, {}, method="exppoly2")
         self.assertEqual(legacy.meta["toolbox_zlp"]["primary_windows_mev"], [[-80., -40.], [40., 80.]])
@@ -249,18 +250,30 @@ class WindowSelectionTests(unittest.TestCase):
         self.assertTrue(draft.meta["unavailable"])
         self.assertEqual(render_background(draft, params, {})[0], [])
 
+    def test_all_zero_peak_blocks_expose_only_primary_window_controls(self):
+        for block_id in ("pearson_background", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3",
+                         "zlp_exppoly4", "zlp_power", "zlp_exp2", "zlp_vacuum"):
+            with self.subTest(block_id=block_id):
+                names = {p.name for p in BLOCK_REGISTRY[block_id].params}
+                self.assertIn("primary_windows", names)
+                self.assertNotIn("alternate_windows", names)
+                self.assertNotIn("show_sensitivity", names)
+
     def test_pooled_pearson_supports_named_nonlast_energy_and_independent_series(self):
         from workbench.blocks.spectral_blocks import _compute_pearson_bg, _render_pearson_bg
         e = np.arange(-100., 101.)
         shape = 50 + 5000 * (1 + (e / 5) ** 2) ** -2
         pkt = packet(e, np.stack([shape, shape * 2], axis=1), ["E", "x"], series={"region": shape * 3})
         params = BLOCK_REGISTRY["pearson_background"].default_params()
-        params.update(primary_windows="-30..-10,10..30", alternate_windows="-35..-12,12..35")
-        out = _compute_pearson_bg(pkt, params, {})
+        params.update(primary_windows="-30..-10,10..30")
+        with patch("workbench.blocks.spectral_blocks.fit_pearson_background_1d", wraps=fit_pearson_background_1d) as fit:
+            out = _compute_pearson_bg(pkt, {**params, "alternate_windows": "invalid", "show_sensitivity": True}, {})
+        self.assertEqual(fit.call_count, 1)
         self.assertEqual(out.data.shape, pkt.data.shape)
         self.assertEqual(out.series["region"].shape, e.shape)
         self.assertFalse(np.array_equal(out.series["region"], pkt.series["region"]))
-        self.assertIn("pearson_window_delta_1d", out.meta)
+        self.assertNotIn("pearson_window_delta_1d", out.meta)
+        self.assertNotIn("alternate", out.meta["window_editor"])
         self.assertEqual(_render_pearson_bg(out, params, {})[0][-1].slot_id, "pearson_residual_2d_map")
 
 
@@ -330,14 +343,17 @@ class VacuumBackgroundTests(unittest.TestCase):
                      series={"region": shape * 16000})
         params = BLOCK_REGISTRY["zlp_vacuum"].default_params()
         params["show_fit"] = True
-        out = compute_vacuum(pkt, params, {"vacuum_packet": reference})
+        params.update(alternate_windows="invalid", show_sensitivity=True)
+        with patch("workbench.vacuum_zlp.prepare_vacuum", wraps=prepare_vacuum) as prepare:
+            out = compute_vacuum(pkt, params, {"vacuum_packet": reference})
+        self.assertEqual(prepare.call_count, 2)  # main batch and independent companion spectrum only
         self.assertEqual(out.data.shape, pkt.data.shape)
         np.testing.assert_allclose(out.data, 0, atol=1e-6)
         np.testing.assert_allclose(out.series["region"], 0, atol=1e-6)
         np.testing.assert_array_equal(reference.data, shape * 10000)
         self.assertFalse(out.meta["toolbox_zlp"]["physical_acceptance"])
         self.assertEqual(out.meta["toolbox_zlp"]["settings"]["fixed_baseline"], 0.)
-        self.assertFalse(out.meta["toolbox_zlp"]["independent_alternate"])
+        self.assertNotIn("alternate", out.meta["toolbox_zlp"]["main"])
         figures = render_background(out, params, {})[0]
         self.assertTrue(figures[0].png_bytes.startswith(b"\x89PNG"))
         self.assertIn("zlp_toolbox_fit", [f.slot_id for f in figures])
