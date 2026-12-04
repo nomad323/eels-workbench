@@ -642,6 +642,14 @@ def api_export_settings(settings: dict[str, str]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/nodes/{node_id}/figures/{slot_id}/curve")
+def api_figure_curve(node_id: str, slot_id: str):
+    try:
+        return engine.figure_curve_preview(node_id, slot_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="没有可调坐标的曲线图") from exc
+
+
 @app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
 def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indices: str | None = None) -> Response:
     path = None

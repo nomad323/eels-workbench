@@ -8,10 +8,15 @@ window.StitchEditor = (() => {
   function create(state, commit) {
     const {primary:a, second:b} = state, left = 64, right = 625, top = 36, bottom = 224;
     const root = svg('svg', {viewBox:'0 0 640 265', class:'stitch-editor', tabindex:0, role:'group',
-      'aria-label':'手动拼谱：横拖移动第二路能量，向上拖动增大倍率；也可在参数栏精调。Esc 取消本次拖动。'});
-    const lo = Math.min(a.x[0], b.x[0]+state.shift), hi = Math.max(a.x.at(-1), b.x.at(-1)+state.shift);
+      'aria-label':`手动拼谱：拖橙色谱线或绿柄编辑，拖空白处平移。${PlotViewport.zoomHint}。Esc 取消拼谱编辑。`});
+    const homeLo = Math.min(a.x[0], b.x[0]+state.shift), homeHi = Math.max(a.x.at(-1), b.x.at(-1)+state.shift);
     const values = [...a.y.filter(Number.isFinite), ...b.y.filter(Number.isFinite).map(v=>v*state.gain)];
-    const ymin = Math.min(0,...values), ymax = Math.max(0,...values);
+    const [min,max] = PlotViewport.extent(values);
+    const homeMin = Math.min(0,min), homeMax = Math.max(0,max);
+    let lo, hi, ymin, ymax;
+    const frame = svg('rect',{x:left,y:top,width:right-left,height:bottom-top,fill:'transparent',class:'axis-pan-area'});
+    const editTarget = e => !e.ctrlKey && e.target.closest('[data-stitch-edit]');
+    const view = PlotViewport.attach(root, () => frame.getBoundingClientRect(), draw, {accept:e => !editTarget(e)});
     const px = x => left + (x-lo)/(hi-lo)*(right-left);
     const py = y => bottom - (y-ymin)/(ymax-ymin || 1)*(bottom-top);
     const short = n => Number(n.toPrecision(4));
@@ -20,12 +25,10 @@ window.StitchEditor = (() => {
     const overlap = () => [Math.max(a.x[0],b.x[0]+shift), Math.min(a.x.at(-1),b.x.at(-1)+shift)];
     const legend = svg('text',{x:left,y:19,'font-size':13});
     root.append(svg('rect',{width:640,height:265,fill:'transparent'}), legend, svg('path',{d:`M${left} ${top}V${bottom}H${right}`,fill:'none',stroke:'#555'}));
-    for (const [x,y,txt] of [[left,bottom+18,short(lo)], [right-34,bottom+18,short(hi)],
-         [280,257,'能量损失 (eV)'],[4,top+4,short(ymax || (ymin===0 ? 1 : 0))],[4,bottom,short(ymin)]]) {
-      root.append(svg('text',{x,y,'font-size':12},txt));
-    }
+    const labels = [[left,bottom+18], [right-34,bottom+18], [4,top+4], [4,bottom]].map(([x,y]) => svg('text',{x,y,'font-size':12}));
+    root.append(...labels, svg('text',{x:280,y:257,'font-size':12},'能量损失 (eV)'));
     const plot = svg('svg',{x:left,y:top,width:right-left,height:bottom-top,viewBox:`${left} ${top} ${right-left} ${bottom-top}`});
-    root.append(plot);
+    root.append(frame,plot);
     function path(s, dx, k) {
       let pen = 'M', d = '';
       for (let i=0;i<s.x.length;i++) {
@@ -35,22 +38,29 @@ window.StitchEditor = (() => {
       return d;
     }
     const ref = svg('path',{fill:'none',stroke:'#c2410c','stroke-width':2});
-    plot.append(svg('path',{d:path(a,0,1),fill:'none',stroke:'#1d4ed8','stroke-width':2}), ref);
-    const seam = svg('g',{'class':'stitch-seam',cursor:'ew-resize'});
+    const primary = svg('path',{fill:'none',stroke:'#1d4ed8','stroke-width':2});
+    const hit = svg('path',{'data-stitch-edit':'reference', fill:'none', stroke:'transparent','stroke-width':10,
+      'vector-effect':'non-scaling-stroke', 'pointer-events':'stroke',cursor:'move'});
+    plot.append(primary, ref, hit);
+    const seam = svg('g',{'class':'stitch-seam',cursor:'ew-resize','data-stitch-edit':'seam'});
     seam.append(svg('title',{},'左右拖动绿色手柄设置接缝'),
       svg('path',{d:`M0 ${top}V${bottom}`,stroke:'#15803d','stroke-dasharray':'4 4'}),
       svg('circle',{cx:0,cy:top+7,r:8,fill:'#15803d'}));
     plot.append(seam);
     function draw() {
+      [lo,hi] = PlotViewport.limits(view.x,homeLo,homeHi === homeLo ? homeLo + 1 : homeHi);
+      [ymin,ymax] = PlotViewport.limits(view.y,homeMin,homeMax === homeMin ? homeMin + 1 : homeMax);
+      [lo,hi,ymax,ymin].forEach((v,i) => labels[i].textContent = short(v));
+      primary.setAttribute('d',path(a,0,1));
       const [l,h]=overlap();
       seam.style.display = h>l ? '' : 'none';
       seam.setAttribute('transform',`translate(${px(l+(h-l)*pct/100)},0)`);
-      ref.setAttribute('d',path(b,shift,gain));
+      const d = path(b,shift,gain); ref.setAttribute('d',d); hit.setAttribute('d',d);
       legend.textContent = `主谱（蓝） / 第二路（橙）：横拖 ΔE=${short(shift)} eV，上拖放大 ×${short(gain)} · 绿柄=接缝`;
     }
     function point(e) { return new DOMPoint(e.clientX, e.clientY).matrixTransform(root.getScreenCTM().inverse()); }
     root.addEventListener('pointerdown', e=>{
-      if (e.button!==0 || drag) return;
+      if (e.button!==0 || !e.isPrimary || drag || !editTarget(e)) return;
       e.preventDefault(); root.focus({preventScroll:true}); root.setPointerCapture(e.pointerId); drag = {id:e.pointerId, p:point(e), seam:seam.contains(e.target)};
     });
     function move(e) {

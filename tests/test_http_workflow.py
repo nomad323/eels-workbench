@@ -98,6 +98,37 @@ class WorkflowHTTPTests(unittest.TestCase):
         finally:
             self.request('/api/recipes/load', {'recipe':original})
 
+    def test_curve_view_serves_display_series_without_changing_exports(self):
+        original = self.engine.export_recipe_dict()
+        try:
+            result = self.request('/api/recipes/load', {'recipe': {'nodes': [
+                {'node_id':'source','parent_id':None,'block_id':'ingest_synchronized'},
+                {'node_id':'nav','parent_id':'source','block_id':'haadf_row_align'}]}})
+            figures = next(n for n in result['state']['nodes'] if n['node_id']=='nav')['figures']
+            slot = next(f['slot_id'] for f in figures if f.get('has_curve_view'))
+            fig = next(f for f in self.engine.cached_results['nav'].figures if f.slot_id == slot)
+            url = f'/api/nodes/nav/figures/{slot}'
+            recipe = self.engine.export_recipe_dict()
+            curve = self.request(url + '/curve')
+            np.testing.assert_array_equal(curve['x'], fig.data_arrays['display_x'])
+            for series, desc in zip(curve['series'], fig.data_description['curves'], strict=True):
+                self.assertEqual(series['label'], desc['label'])
+                np.testing.assert_array_equal(np.array(series['y'], dtype=float), fig.data_arrays[desc['display']])
+            self.assertEqual(curve['xlim'], fig.curve_view['xlim'])
+            layout = next(f['curve_layout'] for f in figures if f['slot_id'] == slot)
+            self.assertEqual(layout, curve['layout'])
+            w,h = layout['size']
+            l,t,pw,ph = layout['frame']
+            self.assertTrue(0 < l < l+pw <= w and 0 < t < t+ph <= h)
+            image_slot = next(f['slot_id'] for f in figures if not f.get('has_curve_view'))
+            with self.assertRaises(HTTPError) as error:
+                self.request(f'/api/nodes/nav/figures/{image_slot}/curve')
+            self.assertEqual(error.exception.code, 404); error.exception.close()
+            self.assertEqual(self.request(url + '/export?format=png', binary=True), fig.png_bytes)
+            self.assertEqual(recipe, self.engine.export_recipe_dict())
+        finally:
+            self.request('/api/recipes/load', {'recipe':original})
+
     def test_global_export_settings_independent_checks_and_single_images_over_http(self):
         recipe = self.engine.export_recipe_dict()
         try:

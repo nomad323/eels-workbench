@@ -402,6 +402,19 @@ class WorkbenchEngine:
             return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'],
                     'image':raster_view(image,cmap='magma')['data_url'],'shape':list(image.shape)}
 
+    def figure_curve_preview(self, node_id, slot_id):
+        with self._lock:
+            fig = next((f for f in self.cached_results[node_id].figures if f.slot_id == slot_id), None)
+            if not fig or not fig.curve_view:
+                raise KeyError(slot_id)
+        # Cached figures are replaced, not edited, on recompute. Only send the
+        # plotted 1D series, never the parent field or rounded HTML-report trace.
+        view = dict(fig.curve_view)
+        styles = view.pop("styles")
+        return to_jsonable({**view, "x": fig.data_arrays["display_x"],
+                            "series": [{**style, "label": c["label"], "y": fig.data_arrays[c["display"]]}
+                                       for c, style in zip(fig.data_description["curves"], styles)]})
+
     def spectrum_preview(self, node_id, indices=None, primary_windows=None):
         from .spectrum_preview import local_curve, select_indices, spectrum_preview, supports_preview
         with self._lock:
@@ -624,6 +637,12 @@ class WorkbenchEngine:
                            "data_export_available": bool(fig.data_arrays),
                            "image_checked": "image" in node.checked_exports.get(fig.slot_id, []),
                            "data_checked": "data" in node.checked_exports.get(fig.slot_id, [])}
+                    if fig.curve_view:
+                        obj['has_curve_view'] = True
+                        obj['curve_layout'] = fig.curve_view['layout']
+                        if fig.curve_view['bands'] and any(p.name == 'primary_windows' for p in defn.params):
+                            lo, hi = fig.curve_view['xlim']
+                            obj['fit_bands'] = [[(a-lo)/(hi-lo), (b-lo)/(hi-lo)] for a,b,_ in fig.curve_view['bands']]
                     figures.append(obj)
                     if obj["checked"] or obj["image_checked"] or obj["data_checked"]:
                         export_items.append({**obj, "node_id": nid, "node_title": self._title(node)})

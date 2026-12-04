@@ -229,6 +229,20 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .figures-list { flex: 1; display: flex; min-width: 0; min-height: 0; padding: 6px; gap: 8px; overflow: auto; }
 .stitch-editor { flex: 1; width: 100%; height: 0; min-height: 80px; touch-action: none; cursor: grab; }
 .stitch-editor:active { cursor: grabbing; }
+.curve-preview, .curve-body, .curve-surface { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+.curve-surface { position: relative; touch-action: none; user-select: none; width: 100%; min-height: 60px; background: white; border: none; padding: 0; cursor: zoom-in; }
+.curve-surface[aria-busy] { cursor: progress; }
+.curve-chart { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; font-size: 13px; text-anchor: middle; }
+.axis-pan-area { cursor: grab; }
+.axis-pan-area:active, .curve-chart:active { cursor: grabbing; }
+.local-spectrum-plot, .local-residual-plot, .stitch-editor { user-select: none; }
+.curve-chart g > path:not([data-curve]) { stroke: #e4e4e7; fill: none; }
+.curve-legend { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 1px 8px; font-size: 11px; overflow: auto; max-height: 4em; }
+.curve-legend span { background: #fffd; }
+.curve-legend span::before { content: ''; display: inline-block; width: 1em; margin-right: .3em; vertical-align: middle; border-top: 2px var(--curve-line) var(--curve-color); }
+.curve-dialog[open] { display: flex; flex-direction: column; width: 92vw; height: 88vh; padding: 12px; margin: auto; border: 1px solid var(--border-light); border-radius: 8px; }
+.curve-dialog::backdrop { background: #18181baa; }
+.curve-dialog > .btn { align-self: flex-end; }
 .fig-item { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .fig-img { flex: 1; width: 100%; height: 0; min-width: 0; min-height: 60px; object-fit: contain; cursor: zoom-in; }
 .node-inspector {

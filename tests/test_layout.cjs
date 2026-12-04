@@ -17,6 +17,8 @@ const assets = {
   '/static/js/stitch-editor.js': 'static/js/stitch-editor.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
   '/static/js/fit-windows.js': 'static/js/fit-windows.js',
+  '/static/js/plot-viewport.js': 'static/js/plot-viewport.js',
+  '/static/js/curve-preview.js': 'static/js/curve-preview.js',
   '/static/js/spectrum-view.js': 'static/js/spectrum-view.js',
   '/static/js/import-ui.js': 'static/js/import-ui.js',
 };
@@ -200,17 +202,25 @@ test('manual stitch previews while dragging and commits one signed shift / posit
     n.stitch_editor = {primary:{x:[0,1,2],y:[1,2,1]},second:{x:[3,4,5],y:[3,1,4]},shift:0,gain:1};
   });
   const editor = page.locator('.stitch-editor');
-  const {x,y,width,height} = await editor.boundingBox();
-  const ref = editor.locator('path[stroke="#c2410c"]'), before = await ref.getAttribute('d');
+  const ref = editor.locator('path[stroke="#c2410c"]'), home = await ref.getAttribute('d');
   const patches = () => requests.filter(([,url]) => url.endsWith('/params'));
-  await page.mouse.move(x+width*.55,y+height*.55); await page.mouse.down();
-  await page.mouse.move(x+width*.48,y+height*.42);
+  const at = await svgPoint(editor,210,116);
+  await dragFrom(page,at,-12,8);
+  assert.notEqual(await ref.getAttribute('d'),home);
+  await dragFrom(page,at,20,0,true);
+  const before = await ref.getAttribute('d');
+  const point = await ref.evaluate(p => {
+    const v = p.getPointAtLength(p.getTotalLength()*.35).matrixTransform(p.getScreenCTM()); return {x:v.x,y:v.y};
+  });
+  assert.equal(patches().length,0);
+  await page.mouse.move(point.x,point.y); await page.mouse.down();
+  await page.mouse.move(point.x-18,point.y-10);
   assert.notEqual(await ref.getAttribute('d'),before);
   assert.equal(patches().length,0);
   await page.keyboard.press('Escape'); await page.mouse.up();
   assert.equal(await ref.getAttribute('d'),before);
   assert.equal(patches().length,0);
-  await page.mouse.down(); await page.mouse.move(x+width*.41,y+height*.34);
+  await page.mouse.move(point.x,point.y); await page.mouse.down(); await page.mouse.move(point.x-28,point.y-18);
   const updated=page.waitForResponse(r=>r.url().endsWith('/params'));
   await page.mouse.up(); const patch = (await updated).request().postDataJSON().params;
   assert.equal(patches().length,1);
@@ -1286,6 +1296,88 @@ async function svgPoint(locator, x, y) {
     const transformed = point.matrixTransform(svg.getScreenCTM()); return {x:transformed.x,y:transformed.y}; }, {x,y});
 }
 
+async function dragFrom(page, {x,y}, dx, dy, ctrl = false) {
+  if (ctrl) await page.keyboard.down('Control');
+  await page.mouse.move(x,y); await page.mouse.down(); await page.mouse.move(x+dx,y+dy,{steps:4}); await page.mouse.up();
+  if (ctrl) await page.keyboard.up('Control');
+}
+
+test('axis navigation pans from outside fit bands and zooms around the pointer without editing windows', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  const main = page.locator('.local-spectrum-plot'); await main.locator('.plot-frame').waitFor(); await main.press('Enter');
+  const handle = main.locator('[data-window="0"][data-side="0"]'), homeX = Number(await handle.getAttribute('x'));
+  const lower = page.locator('.local-residual-plot'), residual = lower.locator('[data-curve="残差"]');
+  const calls = requests.length;
+  assert.equal(await page.locator('.axis-controls, .axis-drag').count(),0);
+  const band = await svgPoint(main,219,137); // inside [-60,-20]
+  await dragFrom(page,band,22,0,true);
+  assert.equal(Number(await handle.getAttribute('x')),homeX,'Ctrl inside the band must neither zoom nor edit');
+  const start = await svgPoint(main,333,137); // between the two editable bands
+  await dragFrom(page,start,30,-10);
+  assert.ok(Number(await handle.getAttribute('x')) > homeX);
+  assert.equal(await handle.getAttribute('aria-valuenow'),'-60');
+  const ticks = plot => plot.locator('.plot-y-tick').allTextContents();
+  const residualY = await ticks(lower), mainY = await ticks(main), before = await residual.getAttribute('d');
+  const anchor = await svgPoint(main,333,137);
+  await dragFrom(page,anchor,45,10,true);
+  assert.notEqual(await residual.getAttribute('d'),before,'both curves share the X axis');
+  assert.deepEqual(await ticks(lower),residualY,'residual Y remains independent');
+  assert.deepEqual(await ticks(main),mainY,'horizontal zoom must leave the main Y axis alone');
+  const horizontal = await residual.getAttribute('d');
+  await dragFrom(page,anchor,-5,-60,true);
+  assert.notDeepEqual(await ticks(main),mainY,'vertical zoom changes the main Y axis');
+  assert.equal(await residual.getAttribute('d'),horizontal,'vertical zoom must not change shared X or residual Y');
+  assert.equal(requests.length,calls);
+});
+
+test('axis navigation locks the dominant direction and keeps the pointer anchor, preserving original export', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => Object.assign(state.nodes[1].figures[1],
+    {has_curve_view:true,curve_layout:{size:[800,500],frame:[99,35,656,390]},fit_bands:[[.32,.67]]}));
+  const item = page.locator('.fig-item[data-slot-id="row"]'), chart = item.locator('.curve-chart'), ink = chart.locator('svg');
+  let loads = 0;
+  await page.route('**/figures/row/curve', route => { loads++; return route.fulfill({json:{
+    xlim:[3,0],ylim:[1,100],log_y:true,x_label:'ΔE (meV)',y_label:'counts',bands:[[1,2,'#aabbcc']],
+    x:[3,2,1,0],series:[{label:'实测',color:'blue',dashed:false,y:[2,null,3,8]}],
+  }}); });
+  const home = await item.locator('img').getAttribute('src');
+  const frame = chart.locator('.plot-frame'); await chart.scrollIntoViewIfNeeded();
+  const b = await frame.boundingBox();
+  const at = (fx,fy) => ({x:b.x+b.width*fx,y:b.y+b.height*fy});
+  await dragFrom(page,at(.5,.2),18,0,true); // shaded fit interval on the PNG
+  assert.equal(loads,0); assert.equal(await item.locator('dialog[open]').count(),0);
+  const p = at(.18,.73), viewBox = async () => (await ink.getAttribute('viewBox')).split(' ').map(Number);
+  await dragFrom(page,p,40,16,true); await ink.waitFor({state:'attached'});
+  const z = await viewBox();
+  assert.ok(z[2]<1 && z[1]===0 && z[3]===1,'mostly right drag zooms only X');
+  assert.ok(Math.abs((.18-z[0])/z[2]-.18)*b.width<1 && Math.abs((.73-z[1])/z[3]-.73)*b.height<1,'off-center anchor stays put');
+  assert.deepEqual(await frame.boundingBox(),b,'same plot rectangle before and after the first drag');
+  assert.equal(await item.locator('dialog[open]').count(),0,'release is not a click to enlarge');
+  assert.equal((await ink.locator('path').getAttribute('d')).match(/M/g).length,2,'NaN breaks the line');
+  await dragFrom(page,p,-25,0,true);
+  const left = await viewBox();
+  assert.ok(left[2]>z[2] && left[1]===0 && left[3]===1,'left drag zooms out only X');
+  await page.keyboard.down('Control');
+  await page.mouse.move(p.x,p.y); await page.mouse.down();
+  await page.mouse.move(p.x+2,p.y-18); // select Y, then travel farther sideways
+  await page.mouse.move(p.x+50,p.y-25); await page.mouse.up(); await page.keyboard.up('Control');
+  const up = await viewBox();
+  assert.ok(up[3]<1 && up[0]===left[0] && up[2]===left[2],'up locks Y even when the gesture turns');
+  assert.ok(Math.abs((.73-up[1])/up[3]-.73)*b.height<1,'vertical zoom keeps the off-center pointer anchor');
+  await dragFrom(page,p,3,17,true);
+  const down = await viewBox();
+  assert.ok(down[3]>up[3] && down[0]===up[0] && down[2]===up[2],'down drag zooms out only Y');
+  await chart.click(); await item.locator('dialog[open]').waitFor();
+  const panStart = await svgPoint(chart,180,130), beforePan = await viewBox();
+  await dragFrom(page,panStart,-25,20); assert.notDeepEqual(await viewBox(),beforePan);
+  await page.keyboard.press('Escape');
+  await page.route('**/figures/row/export?*', route => route.fulfill({body:'original PNG fixture'}));
+  const download = page.waitForRequest(r=>r.url().includes('/row/export?'));
+  await item.locator('.figure-image-download').click();
+  assert.equal(new URL((await download).url()).search,'?format=png');
+  assert.equal(await item.locator('img').getAttribute('src'),home);
+  assert.equal(loads,1); assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+});
+
 async function assertScientificYTicksClear(plot) {
   const { name, canvasLeft, labelLeft, labelRight, ticks } = await plot.evaluate(svg => {
     const label = svg.querySelector('.plot-y-label').getBoundingClientRect();
@@ -1356,7 +1448,9 @@ test('fit and residual use independent SVG viewports with fit windows confined t
   const from = await svgPoint(residual, 160, 65), to = await svgPoint(residual, 220, 65);
   await page.mouse.move(from.x, from.y); await page.mouse.down();
   await page.mouse.move(to.x, to.y, {steps:6}); await page.mouse.up();
-  assert.equal(await main.locator('.fit-window-boundary').first().getAttribute('x1'), before);
+  const after = Number(await main.locator('.fit-window-boundary').first().getAttribute('x1'));
+  assert.ok(Math.abs(after-Number(before)-60)<3,'panning the residual moves the shared X axis');
+  assert.equal(await main.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow'),'-60');
   assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
 });
 
@@ -1602,7 +1696,7 @@ for (const scale of ['linear', 'asinh', 'log']) {
     page.on('request', request => { if (request.url().includes('/api/')) requests.push(request.method()); });
     t.after(() => assert.deepEqual(errors, []));
     await page.route('**/spectrum-fixture', route => route.fulfill({contentType:'text/html',
-      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/spectrum-view.js"></script>'}));
+      body:'<!doctype html><meta charset="utf-8"><script src="/static/js/plot-viewport.js"></script><script src="/static/js/spectrum-view.js"></script>'}));
     const x = Array.from({length:9}, (_, i) => i - 4);
     const raw = [null, 0, -10, 20, 1000, 20, -10, 0, null];
     let fit = raw.map(v => v === null ? null : v * .8);
@@ -1654,6 +1748,7 @@ test('q-axis import shows one calibrated E-q map linked to HAADF, never q-indexe
   const map = page.getByRole('img', {name:'局部 E–q 强度图'});
   await map.locator('.eq-map-raster').waitFor();
   assert.equal(await page.locator('.local-eq-map').count(), 1);
+  assert.equal(await page.locator('.spectrum-view .axis-controls:visible').count(), 0);
   assert.equal(await page.locator('[data-curve], .fit-window-band').count(), 0);
   assert.equal(await page.locator('.spectrum-position-controls input[data-axis="q"]').count(), 0);
   assert.equal(await page.locator('.spectrum-position-controls input').count(), 2);

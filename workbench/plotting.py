@@ -56,6 +56,9 @@ class RenderedFigure:
     data_arrays: dict[str, np.ndarray] = field(default_factory=dict, repr=False)
     data_description: dict[str, Any] = field(default_factory=dict)
 
+    # Home axes/styles for on-demand browser navigation, not export settings.
+    curve_view: dict[str, Any] | None = field(default=None, repr=False)
+
     _preview_source: bytes | None = field(default=None, init=False, repr=False, compare=False)
     _preview_url: str = field(default="", init=False, repr=False, compare=False)
 
@@ -440,6 +443,18 @@ def make_spectra_figure(
         "curves": trace_curves,
     }
     rendered = _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle, interactive_trace=interactive)
+    if _export_slots.get() is None:
+        # Same viewBox and axes frame as the original PNG, including tight_layout.
+        # Keeping this small geometry in the card avoids a jump on its first drag.
+        width, height = fig.get_size_inches() * 110
+        box = ax.get_position()
+        rendered.curve_view = {
+            "layout": {"size": [width, height], "frame": [box.x0*width, (1-box.y1)*height, box.width*width, box.height*height]},
+            "xlim": list(ax.get_xlim()), "ylim": list(ax.get_ylim()), "log_y": log_y,
+            "x_label": display_label, "y_label": y_label,
+            "bands": [[a * display_factor, b * display_factor, color] for a, b, color in shaded_windows or ()],
+            "styles": [{"color": line.get_color(), "dashed": line.is_dashed()} for line in ax.lines[:len(curves)]],
+        }
     description = {
         "kind": "spectrum_1d", "x_label": e_label,
         "display_x_label": display_label, "display_y_label": y_label,

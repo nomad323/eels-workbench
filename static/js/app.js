@@ -211,7 +211,7 @@ function renderActiveNode() {
   const node = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID);
   const storage = document.getElementById("control-storage");
   storage.appendChild(document.getElementById("dataset-controls"));
-  previousCard?.querySelectorAll('.spectrum-view,.geometry-editor').forEach(view => view.dispose?.());
+  previousCard?.querySelectorAll('.spectrum-view,.geometry-editor,.curve-preview').forEach(view => view.dispose?.());
   root.replaceChildren();
   inspector.replaceChildren(document.getElementById("project-status"));
   if (!node) {
@@ -541,6 +541,11 @@ function figureToolbar(node, fig) {
   return toolbar;
 }
 
+function previewKind(node, fig) {
+  if (fig.slot_id === 'stitch_inputs' && node.stitch_editor) return 'stitch';
+  return fig.curve_layout ? 'curve' : 'image';
+}
+
 function appendFigureControls(node, card) {
   const list = element("div", "figures-list multi-figures");
   list.setAttribute("aria-label", "节点图件与逐图导出（非临时局部预览）");
@@ -556,13 +561,19 @@ function appendFigureControls(node, card) {
     }
     const item = element("div", "fig-item");
     item.dataset.slotId = fig.slot_id;
-    const img = element("img", "fig-img");
-    img.src = fig.data_url; img.alt = fig.title; img.tabIndex = 0;
-    img.addEventListener("click", () => openLightbox(img.src, img.alt, img));
-    img.addEventListener("keydown", event => { if (event.key === "Enter") openLightbox(img.src, img.alt, img); });
-    const toolbar = figureToolbar(node, fig);
-    const manualStitch = fig.slot_id === 'stitch_inputs' && node.stitch_editor;
-    item.append(manualStitch ? StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false)) : img, toolbar);
+    item.dataset.kind = previewKind(node, fig);
+    if (item.dataset.kind === 'stitch') {
+      item.append(StitchEditor.create(node.stitch_editor, patch => patchNodeParam(node.node_id, patch, false)));
+    } else if (item.dataset.kind === 'curve') {
+      item.append(CurvePreview.create(node.node_id, fig));
+    } else {
+      const img = element("img", "fig-img");
+      img.src = fig.data_url; img.alt = fig.title; img.tabIndex = 0;
+      img.addEventListener("click", () => openLightbox(img.src, img.alt, img));
+      img.addEventListener("keydown", event => { if (event.key === "Enter") openLightbox(img.src, img.alt, img); });
+      item.append(img);
+    }
+    item.append(figureToolbar(node, fig));
     list.appendChild(item);
   });
   if (list.childElementCount) card.appendChild(list);
@@ -932,11 +943,13 @@ async function patchNodeParam(nodeId, patch, isLight) {
       const card = document.getElementById(`card-${nodeId}`);
       const panel = document.querySelector("#node-inspector .params-panel");
       if (updated && card) {
-        const oldSlots = Array.from(card.querySelectorAll(".fig-item")).map(item => item.dataset.slotId);
-        if (JSON.stringify(oldSlots) !== JSON.stringify(updated.figures.filter(f=>!hiddenByLinkedPlot(updated,f)).map(f => f.slot_id))) {
+        const oldSlots = Array.from(card.querySelectorAll(".fig-item"), item => [item.dataset.slotId, item.dataset.kind]);
+        const nextSlots = updated.figures.filter(f => !hiddenByLinkedPlot(updated,f)).map(f => [f.slot_id, previewKind(updated,f)]);
+        if (JSON.stringify(oldSlots) !== JSON.stringify(nextSlots)) {
           // Only replace figure widgets: keep parameters, focus, description and scroll intact.
           const viewer = card.querySelector(".spectrum-view");
           const editor = card.querySelector('.geometry-editor');
+          card.querySelectorAll('.curve-preview').forEach(view => view.dispose());
           card.replaceChildren(...[editor,viewer].filter(Boolean));
           if (updated.figures.length) appendFigureControls(updated, card);
           else card.appendChild(element("p", "empty-hint", updated.status_reason || "此位置暂未生成有效图件。"));
@@ -945,7 +958,9 @@ async function patchNodeParam(nodeId, patch, isLight) {
           const figure = updated.figures.find(f => f.slot_id === item.dataset.slotId);
           if (!figure) return;
           const img = item.querySelector(".fig-img");
-          if (img) { img.src = figure.data_url; img.alt = figure.title; }
+          const curve = item.querySelector('.curve-preview');
+          if (curve) curve.update(figure);
+          else if (img) { img.src = figure.data_url; img.alt = figure.title; }
           syncFigureToolbar(item, figure);
         });
         syncFitWindowState(nodeId, updated);
@@ -1415,7 +1430,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.fonts.ready.then(scheduleTreeLayout);
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
-    if (document.getElementById("delete-dialog").open || document.getElementById("block-info-dialog").open) return; // native dialog handles Escape/focus
+    if (document.querySelector('dialog[open]')) return; // native dialog handles Escape/focus
     if (document.getElementById("lightbox-modal").classList.contains("open")) closeLightbox();
     else ["drawer-modal", "smith-modal"].forEach(id => document.getElementById(id).classList.remove("open"));
     document.querySelector(".agent-composer").open = false;
