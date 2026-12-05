@@ -40,8 +40,13 @@ def _format_runs(runs, fmt):
             for run in runs]
 
 
-def build_workflow_exports(engine, datasets, *, destination=None, published_run=None):
+def build_workflow_exports(engine, datasets, *, destination=None, published_run=None, priority=()):
     """Freeze settings/checks; legacy explicit terminal configurations remain readable."""
+    if engine.manual_execution:
+        if published_run is not None:
+            raise ValueError('单向流程不能事后导出；请在 Play 执行过程中导出')
+        from .forward_export import deliver
+        return deliver(engine, datasets, destination, priority)
     engine = engine.snapshot()
     if engine.active_dataset is None:
         raise ValueError("请先导入数据")

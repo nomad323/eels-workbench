@@ -26,6 +26,9 @@ let PENDING_DELETE = null;
 let API_WRITE_QUEUE = Promise.resolve();
 let TREE_SIGNATURE = "";
 let TREE_LAYOUT_FRAME = 0;
+let TREE_FLOW_NODE = null;
+const CURRENT_DASH = 8, CURRENT_GAP = 7, CURRENT_PITCH = CURRENT_DASH + CURRENT_GAP;
+const edgeKey = (from, to) => JSON.stringify([from, to]);
 
 // Presentation aliases only: IDs, parameters and saved workflows stay unchanged.
 const BLOCK_LABELS = {
@@ -254,6 +257,7 @@ function comparisonInputs(node) {
     const upstream = new Set(producers.flatMap(n => comparisonInputs(n)));
     return producers.filter(n => !upstream.has(n.node_id)).map(n => n.node_id);
   }
+  if (node.input_ids) return node.input_ids;
   return [...new Set([node.parent_id, ...(node.params_values?.ref_node_ids || []), node.params_values?.ref_node_id].filter(Boolean))];
 }
 
@@ -261,7 +265,7 @@ function renderScratchTree(nodes) {
   const root = document.getElementById("tree-canvas-root");
   // Parameters/figures do not change the tree. Keep DOM, focus, scroll and animations.
   const signature = JSON.stringify(nodes.map(n => [n.node_id, n.parent_id, n.block_id, n.title, n.color,
-    n.dataset?.group_key, comparisonInputs(n)]));
+    n.dataset?.group_key, n.checkpoint, comparisonInputs(n)]));
   if (signature === TREE_SIGNATURE && root.firstChild) {
     const byId = new Map(nodes.map(n => [n.node_id, n]));
     root.querySelectorAll(".workflow-node").forEach(button => {
@@ -272,12 +276,17 @@ function renderScratchTree(nodes) {
       if (active) button.setAttribute("aria-current", "step");
       else button.removeAttribute("aria-current");
     });
+    root.querySelectorAll(".workflow-edge").forEach(edge => syncEdgeStatus(edge, byId.get(edge.dataset.to)));
     return;
   }
   TREE_SIGNATURE = signature;
   const scroll = [root.scrollLeft, root.scrollTop];
   document.getElementById("workflow-node-count").textContent = `${nodes.length} 步`;
-  root.replaceChildren(buildWorkflowCanvas(nodes));
+  const canvas = buildWorkflowCanvas(nodes);
+  // Keep the live paths until layout can match them to the new graph (e.g. newly created area ports).
+  const currentLinks = root.querySelector(".input-links:has(.edge-current)");
+  if (currentLinks) canvas.prepend(currentLinks);
+  root.replaceChildren(canvas);
   root.scrollLeft = scroll[0]; root.scrollTop = scroll[1];
   scheduleTreeLayout();
 }
@@ -391,10 +400,15 @@ function layoutWorkflow(canvas = document.querySelector("#tree-canvas-root .tree
 }
 
 function drawInputLinks(canvas, rects, nodes, width, height, inputsFor, readOnly) {
-  canvas.querySelector(".input-links")?.remove();
+  const oldSvg = canvas.querySelector(".input-links"), currents = new Map();
+  oldSvg?.querySelectorAll(".edge-current").forEach(pulse => {
+    const { from, to } = pulse.parentElement.dataset;
+    currents.set(edgeKey(from, to), pulse);
+  });
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.classList.add("input-links");
   svg.setAttribute("width", String(width)); svg.setAttribute("height", String(height));
+  canvas.prepend(svg);
   nodes.forEach(node => {
     const dest = rects.get(node.node_id);
     if (!dest) return;
@@ -407,6 +421,8 @@ function drawInputLinks(canvas, rects, nodes, width, height, inputsFor, readOnly
       const { d, a, b } = WorkflowLayout.connector(from, dest, floating);
       const group = document.createElementNS(svg.namespaceURI, "g");
       group.classList.add("workflow-edge", collector ? "collection" : edge.kind);
+      group.dataset.from = edge.id;
+      group.dataset.to = node.node_id;
       if (collector) group.classList.add("collector");
       if (collector && nodes.get(edge.id)?.unavailable) group.classList.add("is-paused");
       if (floating) group.classList.add("comparison-link");
@@ -420,9 +436,20 @@ function drawInputLinks(canvas, rects, nodes, width, height, inputsFor, readOnly
       const source = nodes.get(edge.id);
       const connection = `${source ? blockLabel(source) : edge.id} → ${blockLabel(node)}`;
       const title = document.createElementNS(svg.namespaceURI, "title");
+      group.prepend(title, line);
+      svg.appendChild(group);
+      if (!readOnly) {
+        const pulse = currents.get(edgeKey(edge.id, node.node_id));
+        if (pulse) {
+          pulse.setAttribute("d", d);
+          // Reuse the animated path so a layout update does not reset the current phase.
+          line.after(pulse);
+        }
+        syncEdgeStatus(group, node);
+      }
       if (collector || readOnly) {
         title.textContent = readOnly ? connection : "终点图件收集线：不合并科学数据；处理步骤请在源块后追加";
-        group.prepend(title, line); svg.appendChild(group); return;
+        return;
       }
       const hit = document.createElementNS(svg.namespaceURI, "path");
       hit.setAttribute("d", d); hit.classList.add("edge-hit");
@@ -440,17 +467,84 @@ function drawInputLinks(canvas, rects, nodes, width, height, inputsFor, readOnly
       hit.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); insert(); }
       });
-      group.prepend(title, line);
-      group.appendChild(hit); svg.appendChild(group);
+      group.appendChild(hit);
     });
   });
-  canvas.prepend(svg);
+  oldSvg?.querySelectorAll(".edge-current").forEach(removeEdgeCurrent); // Unmatched old links.
+  oldSvg?.remove();
+}
+
+function syncEdgeStatus(group, node) {
+  const consumed = !!node.consumed?.includes(group.dataset.from);
+  group.classList.toggle("is-consumed", consumed);
+  group.classList.toggle("is-unread", !consumed);
+  syncEdgeCurrent(group);
+}
+
+function setTreeFlow(nodeId) {
+  const previous = TREE_FLOW_NODE;
+  if (previous === nodeId) return;
+  TREE_FLOW_NODE = nodeId;
+  document.querySelectorAll("#tree-canvas-root .workflow-edge").forEach(edge => {
+    if (edge.dataset.to === previous || edge.dataset.to === nodeId) syncEdgeCurrent(edge);
+  });
+}
+
+function syncEdgeCurrent(group) {
+  const pulse = group.querySelector(".edge-current");
+  const flowing = pulse?.classList.contains("is-flowing");
+  if (group.dataset.to !== TREE_FLOW_NODE) {
+    if (flowing) finishEdgeCurrent(pulse);
+    return;
+  }
+  if (flowing) return;
+  if (pulse) removeEdgeCurrent(pulse);
+  const line = group.querySelector(".edge-line"), current = line.cloneNode(false);
+  current.setAttribute("class", "edge-current is-flowing");
+  current.setAttribute("aria-hidden", "true");
+  line.after(current);
+  const speed = Math.max(.18, current.getTotalLength() / 420);
+  current.style.setProperty("--current-dashes", `${CURRENT_DASH} ${CURRENT_GAP}`);
+  current.animate([{strokeDashoffset:"0px"}, {strokeDashoffset:`${-CURRENT_PITCH}px`}], {
+    duration: CURRENT_PITCH / speed,
+    iterations: Infinity,
+  });
+}
+
+function removeEdgeCurrent(pulse) {
+  pulse.getAnimations().forEach(animation => animation.cancel());
+  pulse.remove();
+}
+
+function finishEdgeCurrent(pulse) {
+  const loop = pulse.getAnimations()[0];
+  if (!loop || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    removeEdgeCurrent(pulse); return;
+  }
+  const phase = (loop.effect.getComputedTiming().progress ?? 0) * CURRENT_PITCH;
+  const cycle = loop.effect.getTiming().duration;
+  const length = pulse.getTotalLength(), end = length + 2;
+  // Keep the current phase and omit dashes upstream of the source. The long
+  // closing gap prevents the pattern wrapping around as the last dashes exit.
+  const offset = phase > CURRENT_GAP ? CURRENT_PITCH - phase : -phase;
+  loop.cancel();
+  if (end + offset <= 0) { pulse.remove(); return; }
+  const spans = Math.ceil(length / CURRENT_PITCH);
+  pulse.classList.remove("is-flowing");
+  pulse.style.strokeDasharray = `${`${CURRENT_DASH} ${CURRENT_GAP} `.repeat(spans)}${CURRENT_DASH} ${end + 2 * CURRENT_PITCH}`;
+  const drain = pulse.animate([{strokeDashoffset:`${offset}px`}, {strokeDashoffset:`${-end}px`}], {
+    duration: (end + offset) / CURRENT_PITCH * cycle,
+    fill: "forwards",
+  });
+  drain.onfinish = () => removeEdgeCurrent(pulse);
 }
 
 function syncTreeStatus(button, node) {
   // Staging a field on blur must not replace the tree button being clicked.
   button.title = `${node.title} · ${node.node_id}${node.status_reason ? " · " + node.status_reason : ""}`;
-  const label = ({pending:"待执行", blocked:"暂不可执行", needs_review:"⚠ 需复核"})[node.status] || (node.is_temporary ? "临时块" : "");
+  button.parentElement.classList.toggle("is-released", !!node.released);
+  button.parentElement.classList.toggle("is-running", !!node.running);
+  const label = node.running ? "执行中" : node.released ? "已释放" : ({pending:"待执行", blocked:"暂不可执行", needs_review:"⚠ 需复核"})[node.status] || (node.is_temporary ? "临时块" : "");
   let badge = button.querySelector(".node-status");
   if (button.isConnected && label !== (badge?.textContent || "")) scheduleTreeLayout();
   if (label) {
@@ -474,6 +568,11 @@ function buildBranchDOM(node, context) {
   const title = document.createElement("strong");
   title.textContent = blockLabel(node);
   button.appendChild(title);
+  if (node.checkpoint) {
+    const flag = element("span", "checkpoint-flag", "⚑");
+    flag.setAttribute("aria-label", "存档点"); flag.title = node.pinned ? "存档点（已生效）" : "存档点";
+    button.appendChild(flag);
+  }
   if (node.is_root && node.dataset?.eels_file) {
     const source = element("span", "workflow-node-detail", `${node.dataset.acq_mode} #${node.dataset.acq_id}`);
     source.title = node.dataset.eels_file;
@@ -535,9 +634,22 @@ function hiddenByLinkedPlot(node, fig) {
   if (['raw_haadf','aligned_haadf_clean','stacked_image','area_image'].includes(fig.slot_id)) return hasImage;
   if (['powerlaw_fit_diagnostic','powerlaw_net_spectrum','pearson_envelope_fit','pearson_signed_residual_1d'].includes(fig.slot_id))
     return node.linked_figures.some(f => f.slot_id === 'linked_fit');
+  if (fig.slot_id === 'integrated_2d_profile') return !(fig.checked || fig.image_checked || fig.data_checked);
   return ['spatial_image','spatial_profile','raw_eq_preview','raw_local_eels','zlp_aligned_eq','zlp_aligned_spectra','area_mean_eels'].includes(fig.slot_id);
 }
 
+function byteSize(n) {
+  if (!Number.isFinite(n)) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0; while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + units[i];
+}
+function sizeText(fig, target) {
+  const settings = APP_STATE?.export_settings || {};
+  if (target === "image") return byteSize(fig[(settings.image_format || "png") + "_bytes"]);
+  const txt = settings.data_format === "txt";
+  return (txt ? "≤约 " : "原始 ") + byteSize(txt && fig.values != null ? 26 * fig.values : fig.data_bytes);
+}
 function figureToolbar(node, fig) {
   const toolbar = element("div", "fig-toolbar");
   toolbar.dataset.slotId = fig.slot_id;
@@ -551,17 +663,19 @@ function figureToolbar(node, fig) {
     check.disabled = target === "data" && fig.data_export_available === false;
     const caption = target === "image" ? "图片" : target === "data" ? "数据" : "PPT";
     check.setAttribute("aria-label", `${fig.title} 末尾导出${caption}`);
-    label.title = "勾选加入终点自动导出；仅 Play 时执行";
+    label.title = "保存为流程设置；Play 在本步完成时导出，PPT 使用当步生成的图片";
     label.append(check, element("span", "", caption));
     group.appendChild(label);
     if (target !== "ppt") {
       const button = element("button", `btn figure-${target}-download`, `导出${caption}`);
       button.type = "button";
-      button.disabled = check.disabled;
+      button.disabled = check.disabled || node.can_export === false;
       button.setAttribute("aria-label", `${fig.title} 即时导出${caption}`);
       button.title = "立即下载此节点图件；不改变流程勾选。格式在积木树工具栏统一设置";
       button.onclick = () => downloadFigure(node.node_id, fig.slot_id, target, button);
-      group.appendChild(button);
+      const size = element("small", "export-size", sizeText(fig,target));
+      size.title = target === "data" ? "未压缩数值量（TXT 为估算，不含说明/文件头）；ZIP 实际大小取决于内容" : "所选格式的编码字节数";
+      group.append(button,size);
     } else {
       const page = element("input", "figure-page");
       page.type = "number"; page.min = "1"; page.step = "1"; page.value = String(fig.slide_page || 1);
@@ -596,6 +710,12 @@ function appendFigureControls(node, card, gallery) {
   const legacy = element('details','legacy-figure-controls');
   legacy.appendChild(element('summary','','已有静态图件的导出选择'));
   (node.figures || []).forEach(fig => {
+    if (fig.historical) {
+      const group = element("div", "linked-export historical-output", fig.title);
+      group.dataset.slotId = fig.slot_id;
+      group.append(figureToolbar(node,fig)); gallery.append(group);
+      return;
+    }
     if (hiddenByLinkedPlot(node,fig)) {
       if (fig.checked || fig.image_checked || fig.data_checked) {
         const controls = element('div','linked-export'); controls.dataset.slotId=fig.slot_id;
@@ -638,7 +758,10 @@ function syncFigureToolbar(item, figure) {
   if (document.activeElement !== page) page.value = String(figure.slide_page || 1);
   toolbar.querySelectorAll("button").forEach(button => {
     const isData = button.classList.contains("figure-data-download");
-    button.disabled = button.dataset.exporting === "true" || (isData && figure.data_export_available === false);
+    const node = APP_STATE.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+    const size = button.parentElement.querySelector(".export-size");
+    if (size && (isData || figure.png_bytes != null)) size.textContent = sizeText(figure,isData ? "data" : "image");
+    button.disabled = button.dataset.exporting === "true" || node?.can_export === false || (isData && figure.data_export_available === false);
     button.setAttribute("aria-label", `${figure.title} 即时导出${isData ? "数据" : "图片"}`);
   });
 }
@@ -679,6 +802,12 @@ function buildBlockCardDOM(node, views = {}) {
     (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node, spec, value));
   });
   panel.appendChild(pBox);
+  if (["auto_partition","eels_image_partition"].includes(node.block_id) && node.params_values?.omitted_areas?.length) {
+    const restore = element("button", "btn", "恢复已移除的区域端口：" + node.params_values.omitted_areas.join("、"));
+    restore.title = "不改变分区数；重新执行分区后生成空端口（不恢复已删除的下游）";
+    restore.onclick = () => patchNodeParam(node.node_id,{omitted_areas:[]});
+    panel.append(restore);
+  }
   if (advancedBox.childElementCount) { advanced.appendChild(advancedBox); panel.appendChild(advanced); }
   if (node.block_id === "export_sink") {
     const slides = element("div", "export-slides-scroll");
@@ -706,18 +835,18 @@ function buildBlockCardDOM(node, views = {}) {
   }
   const run = element("button", "btn btn-execute", "▶");
   run.type = "button";
-  run.setAttribute("aria-label", "补算所需上游，执行当前积木并刷新已执行过的下游");
+  run.setAttribute("aria-label", "补算所需上游，只执行到当前积木");
   run.disabled = !!node.execution_blocker;
   run.title = node.execution_blocker || run.getAttribute("aria-label");
   run.onclick = async () => {
     run.disabled = true;
     try {
-      const res = await apiFetch(`/api/nodes/${encodeURIComponent(node.node_id)}/execute`,
-        {method:"POST", statusText:"正在执行积木并更新下游…"});
-      applyState(res.state, ACTIVE_NODE_ID);
+      const res = await followExecution(`/api/nodes/${encodeURIComponent(node.node_id)}/execute`, node.pinned ? null : node.node_id);
+      applyState(res.state, node.node_id);
       const skipped = Object.keys(res.update.skipped).length;
-      showToast(`已执行 ${res.update.recomputed_nodes.length} 个积木` + (skipped ? `；${skipped} 个未执行，原因见积木状态` : ""));
+      showToast(res.update.resumed_checkpoint ? '已从存档输出开始，未重算上游。' : `已执行 ${res.update.recomputed_nodes.length} 个积木` + (skipped ? `；${skipped} 个未执行，原因见积木状态` : ""));
     } catch (err) {
+      try { applyState((await apiFetch("/api/workflow/state")).state, node.node_id); } catch (_) {}
       showToast("执行失败：" + err.message, 4000);
       if (run.isConnected) run.disabled = !!APP_STATE.nodes.find(n => n.node_id === node.node_id)?.execution_blocker;
     }
@@ -963,7 +1092,7 @@ async function patchNodeParam(nodeId, patch) {
     // Keep focus, sliders, and published plots mounted while staging ordinary edits.
     if (active.node_id === nodeId && (!mounted?.isConnected ||
         previous.geometry_editor !== active.geometry_editor || JSON.stringify(previous.params_schema) !== JSON.stringify(active.params_schema) ||
-        active.geometry_editor || active.stitch_editor || 'vacuum_dataset_key' in patch ||
+        active.geometry_editor || active.stitch_editor || 'omitted_areas' in patch || 'vacuum_dataset_key' in patch ||
         ('window_mode' in patch && patch.window_mode !== "manual"))) {
       renderActiveNode();
     } else {
@@ -971,7 +1100,7 @@ async function patchNodeParam(nodeId, patch) {
       if (reason) { reason.textContent = active.status_reason; reason.hidden = active.status === "ok" || !active.status_reason; }
       const run = document.querySelector(".btn-execute");
       if (run) { run.disabled = !!active.execution_blocker; run.title = active.execution_blocker || run.getAttribute("aria-label"); }
-      syncTreeActions();
+      syncTreeActions(); syncVisibleFigureControls();
     }
     return true;
   } catch (err) {
@@ -1012,7 +1141,7 @@ function deletionScope(nodeId) {
 
 function canReplaceNode(node) {
   return !!node && (node.can_replace ?? (!!node.parent_id && !node.is_root &&
-    !["auto_partition", "partition_area", "export_sink"].includes(node.block_id)));
+    !["auto_partition", "eels_image_partition", "partition_area", "export_sink"].includes(node.block_id)));
 }
 
 function replaceSelectedNode() {
@@ -1023,6 +1152,12 @@ function replaceSelectedNode() {
 
 function syncTreeActions() {
   const node = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+  const release = document.getElementById("btn-release");
+  release.hidden = !node?.can_release || !!node.running;
+  release.disabled = release.hidden;
+  const checkpoint = document.getElementById("btn-checkpoint");
+  checkpoint.textContent = node?.checkpoint ? "解除存档" : "设为存档点";
+  checkpoint.disabled = !node || node.is_endpoint || (!node.checkpoint && (!node.shape?.length || node.pending || node.unavailable));
   const replace = document.getElementById("btn-replace-selected");
   replace.disabled = !canReplaceNode(node);
   replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；参数重置，不自动执行";
@@ -1433,7 +1568,8 @@ async function updateExportSettings() {
   try {
     const result = await apiFetch("/api/export/settings", {method:"PATCH",body:JSON.stringify(settings)});
     APP_STATE = result.state;
-    renderExportSettings();
+    renderExportSettings(); syncVisibleFigureControls();
+    document.querySelector(".spectrum-view")?.dispatchEvent(new Event("measure-export"));
     renderExportSlides(APP_STATE.export_cart || []);
   } catch (error) { renderExportSettings(); showToast("导出设置失败: " + error.message); }
   finally { controls.forEach(control => { control.disabled = false; }); }
@@ -1458,7 +1594,7 @@ async function downloadFigure(nodeId, slotId, target, button) {
     task.end(target === "image" ? "已生成图片。" : "已生成数据与说明。");
     showToast(target === "image" ? "已导出图片，不改变流程勾选。" : "已导出数据与说明，不改变流程勾选。", 3500);
   } catch (error) { task.end(error.message, true); showToast("导出失败: " + error.message, 4500); }
-  finally { delete button.dataset.exporting; button.disabled = false; }
+  finally { delete button.dataset.exporting; button.disabled = APP_STATE.nodes.find(n => n.node_id === nodeId)?.can_export === false; }
 }
 
 async function downloadWorkflowImage(event) {
@@ -1494,6 +1630,46 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+// Poll a small immutable progress projection only during an explicit run. Never read live arrays.
+async function followExecution(url, requestedNode = null) {
+  const base = APP_STATE, workspace = document.querySelector(".workspace");
+  const priority = [...document.querySelectorAll("#tree-canvas-root .workflow-node")]
+    .map(b => [b.getBoundingClientRect().y, b.dataset.nodeId]).sort((a,b) => a[0]-b[0]).map(a=>a[1]);
+  workspace.inert = true;
+  const controller = new AbortController();
+  let timer, previous;
+  async function poll() {
+    try {
+      const response = await fetch("/api/workflow/progress", {signal:controller.signal});
+      const {progress} = await response.json();
+      if (progress && !controller.signal.aborted && JSON.stringify(progress) !== previous) {
+        previous = JSON.stringify(progress);
+        const nodes = progress.nodes.map(n => {
+          const saved = base.nodes.find(b => b.node_id === n.node_id) || {};
+          return {...saved,...n, running:n.node_id === progress.current, spectrum_preview:false,
+            geometry_editor:false, figures:[], linked_figures:[], can_export:false,
+            status_reason:n.node_id === progress.current ? "正在执行：" + blockLabel(n) : "", status:"running"};
+        });
+        setTreeFlow(progress.current);
+        applyState({...base,nodes,export_cart:[]},progress.current);
+        document.getElementById("card-"+progress.current)?.closest(".figure-stage")?.setAttribute("aria-busy","true");
+        document.querySelector("#tree-canvas-root .is-running")?.scrollIntoView({block:"nearest",inline:"nearest"});
+      }
+    } catch (_) { /* progress must not interrupt computation */ }
+    if (!controller.signal.aborted) timer = setTimeout(poll,160);
+  }
+  timer = setTimeout(poll,80);
+  try {
+    // Manual clicks start the input effect immediately; polling takes over if an upstream block is replayed.
+    setTreeFlow(requestedNode);
+    return await apiFetch(url, {method:"POST", body:JSON.stringify({priority}), allowZip:true,statusText:"正在执行流程…"});
+  } finally {
+    controller.abort(); clearTimeout(timer); workspace.inert = false;
+    setTreeFlow(null);
+    document.querySelector(".figure-stage").removeAttribute("aria-busy");
+  }
+}
+
 /* --- Event Bindings --- */
 document.addEventListener("DOMContentLoaded", () => {
   bootstrap(bindRecipeLibrary());
@@ -1522,6 +1698,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   ImportUI.init({ api: apiFetch, state: applyState, status: ProjectStatus.set });
   document.getElementById("btn-close-block-info").onclick = () => document.getElementById("block-info-dialog").close();
+  document.getElementById("btn-release").onclick = async event => {
+    const nid = ACTIVE_NODE_ID, button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await flushExportUpdates();
+      const res = await apiFetch(`/api/nodes/${encodeURIComponent(nid)}/release`, {method:"POST"});
+      applyState(res.state, ACTIVE_NODE_ID);
+      showToast("已释放当前块的结果；保留导出勾选和 PPT 页码。");
+    } catch (e) { showToast(e.message,4000); syncTreeActions(); }
+  };
+  document.getElementById("btn-checkpoint").onclick = async () => {
+    const n = APP_STATE.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+    if (!n.checkpoint && !confirm("固定此块输出并封存上游路径？已释放的导入起点须解除存档并重新上传后才能恢复。")) return;
+    try {
+      const res = await apiFetch(`/api/nodes/${encodeURIComponent(n.node_id)}/checkpoint?enabled=${!n.checkpoint}`, {method:"PUT"});
+      applyState(res.state,n.node_id);
+    } catch (e) { showToast(e.message,4000); }
+  };
   document.getElementById("btn-replace-selected").onclick = replaceSelectedNode;
   document.getElementById("btn-delete-selected").onclick = () => deleteNode(ACTIVE_NODE_ID);
   document.getElementById("btn-clear-tree").onclick = clearTree;
@@ -1565,14 +1759,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const task = ProjectStatus.begin("正在执行整棵积木树…");
     try {
       await flushExportUpdates();
-      const result = await apiFetch("/api/play", {method:"POST", allowZip:true, statusText:"正在执行整棵积木树…"});
+      const result = await followExecution("/api/play");
       let message;
       if (result instanceof Blob) {
         downloadBlob(result, "EELS_Outputs.zip");
-        applyState((await apiFetch("/api/workflow/state")).state, ACTIVE_NODE_ID);
+        const state = (await apiFetch("/api/workflow/state")).state;
+        applyState(state, state.export_node || ACTIVE_NODE_ID);
         message = "整树执行完成，已生成导出包；跳过项和警告见 outputs.json。";
       } else {
-        applyState(result.state, ACTIVE_NODE_ID);
+        applyState(result.state, result.state.export_node || ACTIVE_NODE_ID);
         message = `全局 Play：已执行 ${result.update.recomputed_nodes.length} 个，跳过 ${Object.keys(result.update.skipped).length} 个；无终点，不导出。`;
       }
       task.end(message); showToast(message, 4500);

@@ -111,7 +111,7 @@ def trim_nan_lines(pkt, block_id, ctx):
         if 'zlp_binding' in meta:
             binding = meta['zlp_binding']
             meta['zlp_binding'] = {**binding, 'reference_zero_eV': cut(binding['reference_zero_eV'], non_e)}
-    if block_id == 'partition_area':
+    if block_id == 'partition_area' and 'area_mask' in meta:
         meta['area_mask'] = cut(meta['area_mask'], non_e)
     if block_id == 'spectrum_normalize':
         meta['normalization_factor'] = cut(meta['normalization_factor'], non_e)

@@ -20,7 +20,7 @@
     const box = el('section', 'spectrum-view');
     // The layout belongs to the node, not to the success of an individual position/fit.
     const fitView = Boolean(node.window_editor || node.params_schema?.some(p => p.name === 'primary_windows'));
-    const outputView = ['haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'].includes(node.block_id);
+    const outputView = !fitView && !node.is_root;
     const controls = el('div', 'spectrum-position-controls');
     const header = el('div', 'spectrum-header');
     const plots = el('div', 'linked-spectrum-plots');
@@ -106,16 +106,28 @@
       const p = target.createSVGPoint(); p.x = event.clientX; p.y = event.clientY;
       return p.matrixTransform(target.getScreenCTM().inverse());
     }
+    const axisValue = (coord, i) => coord.values?.[i] ?? coord.offset + coord.scale * i;
+    function profileX(h, i) {
+      if (!h.x_coord.values || h.width === 1) return i + .5;
+      const v = h.x_coord.values;
+      return .5 + (h.width - 1) * (v[i] - v[0]) / (v.at(-1) - v[0]);
+    }
     function mark() {
       const marker = image.querySelector('.haadf-marker'), h = data?.haadf;
       if (!marker || !h) return;
-      marker.setAttribute('transform', `translate(${indices[h.x_axis] + .5},${(h.y_axis ? indices[h.y_axis] + .5 : .5) * (h.view_height || h.height) / h.height})`);
+      const i = indices[h.x_axis];
+      marker.setAttribute('transform', h.profile ? `translate(${profileX(h, i)},0)` : `translate(${i + .5},${(h.y_axis ? indices[h.y_axis] + .5 : .5) * (h.view_height || h.height) / h.height})`);
       marker.setAttribute('aria-valuetext', Object.entries(indices).map(([a, i]) => `${a}=${i}`).join(', '));
     }
     function selectPoint(event) {
       if (!data?.haadf) return;
       const p = point(event, image), h = data.haadf;
       indices[h.x_axis] = Math.max(0, Math.min(h.width - 1, Math.floor(p.x)));
+      if (h.profile && h.x_coord.values) {
+        let lo = 0, hi = h.width - 1;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if ((profileX(h,mid) + profileX(h,mid+1))/2 < p.x) lo = mid+1; else hi = mid; }
+        indices[h.x_axis] = lo;
+      }
       if (h.y_axis) indices[h.y_axis] = Math.max(0, Math.min(h.height - 1, Math.floor(p.y * h.height / (h.view_height || h.height))));
       positions.set(positionKey, { ...indices }); mark(); syncIndices(); reloadPoint();
     }
@@ -146,7 +158,7 @@
     function drawImage() {
       const h = data.haadf; imageBox.hidden = !h; plots.classList.toggle('without-haadf', !h);
       if (!h) { imageSignature = ''; imageSource = ''; return; }
-      const w = h.width, height = Math.max(h.height, w * .2), font = Math.max(w, height) / 30;
+      const w = h.width, height = (h.profile ? w * .56 : Math.max(h.height, w * .2)), font = Math.max(w, height) / 30;
       h.view_height = height;
       const {data_url, ...geometry} = h;
       const signature = JSON.stringify(geometry);
@@ -155,18 +167,30 @@
       // SVG positions stay in raster pixels; labels are distances from the lower-left pixel.
       const yLabelX = -font * 7, left = yLabelX - font * 1.2, right = w + font * 5.5;
       image.setAttribute('viewBox', `${left} ${-font * 2.7} ${right - left} ${height + font * 8}`);
-      const raster = sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' });
-      image.replaceChildren(raster);
+      image.replaceChildren();
+      if (!h.profile) image.appendChild(sv('image', { href: h.data_url, width: w, height, preserveAspectRatio: 'none' }));
       const label = (x, y, value, attrs = {}) => { const n = sv('text', {x,y,'font-size':font,'text-anchor':'middle',fill:'#3f3f46',...attrs}); n.textContent=value; image.appendChild(n); };
       image.appendChild(sv('rect',{x:0,y:0,width:w,height,fill:'none',stroke:'#18181b','stroke-width':font/14,'pointer-events':'none',class:'plot-frame'}));
       const packed = h.x_coord?.values || h.y_coord?.values;
-      label(w / 2, -font, packed ? 'HAADF · 缺口已折叠' : 'HAADF', {'font-weight':'bold'});
+      label(w / 2, -font, packed && !h.profile ? 'HAADF · 缺口已折叠' : 'HAADF', {'font-weight':'bold'});
       for (const index of [...new Set([0, Math.floor((w - 1) / 2), w - 1])]) {
-        const x = index + .5;
+        const x = h.profile ? profileX(h,index) : index + .5;
         image.appendChild(sv('path',{d:`M${x},${height}v${font/3}`,stroke:'#52525b','stroke-width':font/16}));
-        label(x,height+font*1.5,number(PlotViewport.imageAxisDistance(h.x_coord,index,0)),{class:'plot-x-tick'});
+        label(x,height+font*1.5,number(h.profile ? axisValue(h.x_coord,index) : PlotViewport.imageAxisDistance(h.x_coord,index,0)),{class:'plot-x-tick'});
       }
-      for (const index of [...new Set([0, Math.floor((h.height - 1) / 2), h.height - 1])]) {
+      if (h.profile) {
+        let [lo,hi] = extent(h.profile);
+        if (!Number.isFinite(lo)) [lo,hi] = [0,1];
+        else if (lo === hi) { const pad = Math.max(1,Math.abs(lo)*.05); lo -= pad; hi += pad; }
+        let d = '', move = true;
+        h.profile.forEach((v,i) => {
+          if (!Number.isFinite(v)) { move = true; return; }
+          const x = profileX(h,i), y = height*(hi-v)/(hi-lo);
+          d += `${move?'M':'L'}${x},${y}l0,0 `; move = false;
+        });
+        image.appendChild(sv('path',{d,fill:'none',stroke:'#475569','stroke-linecap':'round','stroke-width':font/8,class:'haadf-profile'}));
+        for (const v of [lo,(lo+hi)/2,hi]) label(-font/2,height*(hi-v)/(hi-lo)+font/3,number(v),{'text-anchor':'end',class:'plot-y-tick'});
+      } else for (const index of [...new Set([0, Math.floor((h.height - 1) / 2), h.height - 1])]) {
         const y = (index + .5) * height / h.height;
         label(-font/2,y+font/3,number(PlotViewport.imageAxisDistance(h.y_coord,index,h.height-1)),{'text-anchor':'end', class:'plot-y-tick'});
       }
@@ -181,7 +205,8 @@
       }
       const marker = sv('g', { class: 'haadf-marker', tabindex: '0', role: 'slider', 'aria-label': '拖动标志选择局部 EELS', 'aria-valuemin': 0, 'aria-valuemax': w * h.height - 1 });
       const r = Math.max(w, height) / 42;
-      marker.append(sv('circle', { r, fill: 'none', stroke: '#fff', 'stroke-width': r / 3 }),
+      if (h.profile) marker.append(sv('path',{d:`M0,0V${height}`,stroke:'#f43f5e','stroke-width':r/4}));
+      else marker.append(sv('circle', { r, fill: 'none', stroke: '#fff', 'stroke-width': r / 3 }),
         sv('path', { d: `M${-r * 1.6},0H${r * 1.6}M0,${-r * 1.6}V${r * 1.6}`, stroke: '#f43f5e', 'stroke-width': r / 4 }));
       image.appendChild(marker); mark();
     }
@@ -217,7 +242,10 @@
       // an explicit display-mode change, never as a side effect of a fit response.
       if (!state.domain || state.fromFitStart !== fromFitStart) {
         const lo = data.display?.lo ?? measured[0], hi = data.display?.hi ?? measured[1];
-        state.domain = hi > lo ? [lo,hi] : measured; state.fromFitStart = fromFitStart;
+        const halfBin = (data.display?.channel_step || 1)/2;
+        state.domain = hi > lo ? [lo,hi] : measured[0] === measured[1]
+          ? [measured[0]-halfBin,measured[1]+halfBin] : measured;
+        state.fromFitStart = fromFitStart;
       }
       const config = data.display || {};
       for (const crop of [rawCrop,residualCrop]) crop.configure(measured, config.energy_unit || data.energy_unit, config.x_factor ?? 1, state.domain);
@@ -307,7 +335,7 @@
       resetResidualPane(fitView || Object.hasOwn(curves, '残差'), residualValues.length ? '' :
         curves['残差'] ? '当前位置和显示能区内没有有效残差。' : '暂无拟合残差，请查看拟合状态。');
       const title = draftWindows !== null ? previewPending ? '局部 EELS · 正在预拟合（未更新下游）' : '局部 EELS · 临时预拟合（未更新下游）' :
-        hasFit ? '局部 EELS · 原谱 / 拟合' : '局部 EELS · 原谱';
+        hasFit ? '局部 EELS · 原谱 / 拟合' : outputView ? '局部 EELS · 节点输出谱' : '局部 EELS · 原谱';
       text(spectrum,333,17,title,{'font-weight':'bold',class:'plot-title'});
       const axis = (target, values, top, bottom, isResidual=false) => {
         const view = isResidual ? residualState : rawState;
@@ -377,6 +405,8 @@
         const isResidual=name==='残差', plot=isResidual?residualAxis:rawAxis;let d='',previous=false;
         curves[name].forEach((v,i)=>{const y=Number.isFinite(v)?plot.py(v):NaN,good=Number.isFinite(y)&&Number.isFinite(x[i]);
           if(good)d+=`${previous?'L':'M'}${plot.px(x[i])},${y} `;previous=good;});
+        if (x.length === 1 && d) plot.target.appendChild(sv('circle',{cx:plot.px(x[0]),cy:plot.py(curves[name][0]),r:2.5,
+          fill:color,class:'single-channel-point','clip-path':`url(#${plot.clipId})`}));
         const dash = name === '拟合谱' ? '6 3' : 'none';
         plot.target.appendChild(sv('path',{d,fill:'none',stroke:color,'stroke-width':1.6,'stroke-dasharray':dash,'pointer-events':'none','data-curve':name,'clip-path':`url(#${plot.clipId})`}));
         const label = extrapolated && name === '拟合谱' ? '拟合谱（窗外显示外推）' :
@@ -438,7 +468,7 @@
         data = next; previewPending = draftWindows !== requestedDraft;
         // Keep a newer pointer position while an older request was in flight.
         if (!pointDrag && !pointPending) { indices = { ...next.indices }; positions.set(positionKey, { ...indices }); }
-        prepareAxes(); drawImage(); drawControls(); drawSpectrum();
+        prepareAxes(); drawImage(); drawControls(); drawSpectrum(); scheduleSizes();
         showStatus((next.warnings || []).join('；'));
         onLayout();
       } catch (error) {
@@ -464,8 +494,32 @@
     box.previewWindows = values => { windows = clone(values); draftWindows = clone(values); previewPending = true; drawSpectrum(); reloadPoint(); };
     box.clearPreviewWindows = () => { draftWindows = null; reload(); };
     box.refresh = reload;
+    let sizeTimer, sizeController, measuredQuery;
+    function scheduleSizes() {
+      if (!node.can_export || !node.linked_figures?.length) return;
+      const format = document.getElementById("export-image-format").value;
+      const query = new URLSearchParams({format, indices:JSON.stringify(data?.indices || {})});
+      if (measuredQuery === String(query)) return;
+      measuredQuery = String(query); clearTimeout(sizeTimer); sizeController?.abort();
+      sizeController = new AbortController();
+      const {signal} = sizeController;
+      const sizes = [...box.querySelectorAll('.linked-export [data-target="image"] .export-size')];
+      for (const el of sizes) el.textContent = "测量中";
+      sizeTimer = setTimeout(async () => {
+        for (const el of sizes) {
+          const slot = el.closest('.linked-export').dataset.slotId;
+          try {
+            const r = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/figures/${encodeURIComponent(slot)}/image-size?${query}`, {signal});
+            if (!r.ok) throw Error();
+            const n = (await r.json()).bytes;
+            if (!signal.aborted) el.textContent = byteSize(n);
+          } catch (_) { if (!signal.aborted) el.textContent = "未测量"; }
+        }
+      }, 400);
+    }
+    box.addEventListener('measure-export',scheduleSizes);
     box.exportIndices = () => data?.indices || {};
-    box.dispose = () => { endPoint(); clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
+    box.dispose = () => { clearTimeout(sizeTimer); sizeController?.abort(); endPoint(); clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
     // Scheduled after the card is attached; detached cards cannot issue requests.
     resetResidualPane(fitView, '正在读取局部谱…');
     reload(); return box;

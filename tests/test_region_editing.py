@@ -14,7 +14,6 @@ from workbench.blocks.geometry_blocks import _compute_haadf_align as align
 from workbench.engine import WorkbenchEngine
 from workbench.packet import DataPacket
 from workbench.scratch_blocks.partition_area import compute as area
-from workbench.spectrum_preview import OUTPUT_VIEWERS
 
 
 class RegionEditingTests(unittest.TestCase):
@@ -101,7 +100,7 @@ class RegionEditingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             engine=WorkbenchEngine(folder); root=engine._create_node('ingest_synchronized',None)
             engine.cached_packets[root.node_id]=self.pkt
-            for bid in OUTPUT_VIEWERS:
+            for bid in ('haadf_row_align', 'zlp_energy_align', 'spatial_crop', 'spatial_pooling', 'frame_stack', 'partition_area', 'eels_spatial_integrate'):
                 node=engine._create_node(bid,root.node_id)
                 out=self.pkt.copy_with(data=self.pkt.data[1:4,2:6]+100,haadf=self.image[1:4,2:6])
                 engine.cached_packets[node.node_id]=out

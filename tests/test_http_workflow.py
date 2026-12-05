@@ -96,7 +96,29 @@ class WorkflowHTTPTests(unittest.TestCase):
                     error.exception.close()
                     self.assertEqual(graph.export_recipe_dict(), before)
                 update = self.request(f'/api/nodes/{child}/execute', {})['update']
-                self.assertEqual(update['recomputed_nodes'], [current, child])
+                self.assertEqual(update['recomputed_nodes'], [current, child])  # reuse the unsealed import
+
+    def test_open_ended_play_then_manual_replay_and_release_over_http(self):
+        with tempfile.TemporaryDirectory() as directory:
+            g = WorkbenchEngine(directory, manual_execution=True)
+            root = g.add_root_block(item=next(iter(self.engine.datasets.values())), apply_import=True).node_id
+            leaf = g.add_child_block(root, 'eels_spatial_integrate').node_id
+            g.toggle_figure_check(leaf,'integrated_eels_1d',True,target='data')
+            with patch.object(self.module, 'engine', g):
+                with zipfile.ZipFile(io.BytesIO(self.request('/api/play', {}, binary=True))) as z:
+                    self.assertTrue(any(k.endswith('integrated_eels_1d.npy') for k in z.namelist()))
+                self.assertTrue(g.nodes[leaf].released)
+                self.assertEqual(self.request(f'/api/nodes/{leaf}/execute',{})['update']['recomputed_nodes'],[leaf])
+                with self.assertRaises(HTTPError) as error:
+                    self.request(f'/api/nodes/{root}/release', {})
+                self.assertEqual(error.exception.code,400)
+                error.exception.close()
+                result = self.request(f'/api/nodes/{leaf}/release',{})['state']
+                state = {n['node_id']:n for n in result['nodes']}
+                self.assertFalse(state[root]['released'])
+                self.assertTrue(state[leaf]['released'])
+                self.assertFalse(state[leaf]['can_export'] or state[leaf]['can_release'])
+                self.assertTrue(state[leaf]['figures'][0]['historical'])
 
     def test_active_editors_and_recipe_file_management_over_http(self):
         original = self.engine.export_recipe_dict()
@@ -908,6 +930,42 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), before)
         self.assertNotEqual(path.parent, source.parent)
         self.assertFalse((path.parent / '.workbench-imports.json').exists())
+
+    def test_checkpoint_reclaims_only_private_upload_and_requires_new_receipt(self):
+        boundary = "checkpoint-synthetic-only"
+        filename = "manual-checkpoint.npy"
+        data = io.BytesIO()
+        np.save(data, np.arange(48,dtype=np.float32).reshape(2,3,8))
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{filename}"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n').encode() + data.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
+        def upload():
+            request = Request(self.origin + '/api/upload-files', data=body, headers={'Content-Type':f'multipart/form-data; boundary={boundary}'})
+            with urlopen(request,timeout=30) as response:
+                self.assertIn(filename,json.load(response)['saved'])
+        with tempfile.TemporaryDirectory() as temp:
+            graph = WorkbenchEngine(temp,manual_execution=True)
+            directory = Path(temp)/'session'
+            directory.mkdir()
+            with patch.multiple(self.module,engine=graph, DATA_DIR=directory):
+                upload()
+                selection = dict(combination='eels',files={'eels':filename},allow_uncalibrated=True)
+                root = self.request('/api/imports/apply',selection)['node_id']
+                selection['node_id'] = root
+                cp = self.request('/api/nodes',dict(parent_id=root,block_id='eels_spatial_integrate'))['added_node_id']
+                self.request(f'/api/nodes/{cp}/execute',{})
+                size_url = f'/api/nodes/{cp}/figures/integrated_eels_1d'
+                self.assertEqual(self.request(size_url+'/image-size')['bytes'],len(self.request(size_url+'/export?format=png',binary=True)))
+                self.request(f'/api/nodes/{cp}/checkpoint?enabled=true', method='PUT')
+                self.assertFalse((directory/filename).exists())
+                self.assertIn(cp,graph.cached_results)
+                self.request(f'/api/nodes/{cp}/checkpoint?enabled=false', method='PUT')
+                with self.assertRaises(HTTPError) as error:
+                    self.request(f'/api/nodes/{root}/execute',{})
+                self.assertIn('上传',json.load(error.exception)['detail'])
+                error.exception.close()
+                upload()
+                self.request('/api/imports/apply',selection)
+                np.testing.assert_array_equal(graph.cached_packets[root].data,np.load(io.BytesIO(data.getvalue())))
 
     def test_directory_upload_name_clash_is_a_client_error(self):
         boundary = "workbench-directory-clash-boundary"

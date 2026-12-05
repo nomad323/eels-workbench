@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from time import monotonic_ns
+from threading import Lock
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -27,7 +29,7 @@ from .exporter import (
     build_delivery_zip,
     build_interactive_html_report,
 )
-from .kernels.large_arrays import temporary_parent
+from .kernels.large_arrays import require_disk, temporary_parent
 from .kernels.npy_io import scan_synchronized_directory
 from .import_data import available_files, item_from_selection, resolve_import
 from .import_queue import DirectoryImportQueue, upload_relative_path
@@ -43,6 +45,9 @@ from .pi_bridge import (
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR: Path | None = None  # Temporary working files, only while the service is running.
+UPLOAD_LOCK = Lock()
+OWNED_UPLOADS = set()  # Only links this process created, never external/legacy data.
+UPLOAD_TIMES = {}  # receipts for actual session-owned data uploads, not cached selections
 IMPORT_QUEUE: DirectoryImportQueue | None = None
 STATIC_DIR = ROOT_DIR / "static"
 
@@ -69,6 +74,8 @@ async def lifespan(app):
         finally:
             tempfile.tempdir = previous_tempdir
             engine.clear_session()
+            UPLOAD_TIMES.clear()
+            OWNED_UPLOADS.clear()
             DATA_DIR = None
             IMPORT_QUEUE = None
 
@@ -116,6 +123,10 @@ class ImportSelectionReq(BaseModel):
 
 class ClearWorkflowReq(BaseModel):
     confirm: bool = False
+
+
+class ExecutionReq(BaseModel):
+    priority: list[str] = Field(default_factory=list)
 
 
 class AddEndpointReq(BaseModel):
@@ -277,6 +288,38 @@ def _same_file_bytes(first, second):
                 return True
 
 
+def reclaim_checkpoint_uploads():
+    """Only private single-file spools of retired roots. Directory queue and shared inputs stay intact."""
+    if not engine.source_barriers or DATA_DIR is None:
+        return
+    with engine._lock, UPLOAD_LOCK:
+        retired, keep = {}, set()
+        for node in engine.nodes.values():
+            if not node.parent_id and not node.params.get('awaiting_source'):
+                item = engine.datasets.get(node.params.get('dataset_key')) if node.params.get('dataset_key') else engine.active_dataset
+                if item:
+                    for path in (item.eels_path, item.haadf_path):
+                        if node.upload_after:
+                            retired[path] = node.upload_after
+                        else:
+                            keep.add(path)
+            vacuum = engine.datasets.get(node.params.get('vacuum_dataset_key'))
+            if vacuum:
+                keep.update((vacuum.eels_path, vacuum.haadf_path))
+        # Never unlink a payload still used by another registered acquisition (e.g. shared HAADF).
+        for item in engine.datasets.values():
+            if item.eels_path not in retired:
+                keep.update((item.eels_path, item.haadf_path))
+        for path in (retired.keys() & OWNED_UPLOADS) - keep:
+            if path.parent != DATA_DIR or UPLOAD_TIMES[path] > retired[path]:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue  # E.g. a retained Windows mapping: normal session cleanup retries.
+            OWNED_UPLOADS.discard(path)
+
+
 async def save_uploads(files, directory, *, relative=False):
     planned = []
     for upload in files:
@@ -305,15 +348,19 @@ async def save_uploads(files, directory, *, relative=False):
             raise HTTPException(status_code=400, detail=f"无法创建上传目录: {path.parent.as_posix()}: {exc.strerror or exc}；本批已暂存: {saved}") from exc
         temp_path = None
         try:
+            require_disk(current, getattr(upload, 'size', 0) or 0, '暂存上传文件')
             with tempfile.NamedTemporaryFile(dir=current, prefix=".upload-", suffix=".tmp", delete=False) as stream:
                 temp_path = Path(stream.name)
                 while chunk := await upload.read(1024 * 1024):
                     stream.write(chunk)
-            try:
-                os.link(temp_path, dest)
-            except FileExistsError:
-                if dest.is_symlink() or not dest.is_file() or not _same_file_bytes(temp_path, dest):
-                    raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {path}；本批已暂存: {saved}")
+            with UPLOAD_LOCK:
+                try:
+                    os.link(temp_path, dest)
+                    OWNED_UPLOADS.add(dest)
+                except FileExistsError:
+                    if dest.is_symlink() or not dest.is_file() or not _same_file_bytes(temp_path, dest):
+                        raise HTTPException(status_code=409, detail=f"同名文件内容不同，未覆盖: {path}；本批已暂存: {saved}")
+                UPLOAD_TIMES[dest] = monotonic_ns()
         except OSError as exc:
             raise HTTPException(status_code=400, detail=f"上传失败: {path}: {exc}；本批已暂存: {saved}") from exc
         finally:
@@ -379,15 +426,16 @@ def api_apply_import(req: ImportSelectionReq) -> dict[str, Any]:
         indices = {"dm4_dataset": req.dm4_dataset, "haadf_dm4_dataset": req.haadf_dm4_dataset}
         with engine._transaction():
             engine.register_datasets([item])
+            uploaded = min(UPLOAD_TIMES.get(p, 0) for p in (item.eels_path, item.haadf_path) if p)
             if req.new_root or not engine.nodes:
-                node = engine.add_root_block("ingest_synchronized", item, indices, apply_import=True)
+                node = engine.add_root_block("ingest_synchronized", item, indices, apply_import=True, uploaded_at=uploaded)
             else:
                 node_id = req.node_id or next((n.node_id for n in engine.nodes.values()
                                               if BLOCK_REGISTRY[n.block_id].is_root), None)
                 if not node_id:
                     raise ValueError("请选择导入起点，或选择新建起点")
                 engine.nodes[node_id].params.update(indices)
-                engine.set_root_dataset(node_id, item)
+                engine.set_root_dataset(node_id, item, uploaded_at=uploaded)
                 node = engine.nodes[node_id]
         if req.group_id:
             import_queue().mark_applied(req.group_id, item.group_key)
@@ -480,10 +528,35 @@ def api_replace_node(node_id: str, req: ReplaceNodeReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/nodes/{node_id}/execute")
-def api_execute_node(node_id: str):
+@app.get("/api/workflow/progress")
+def api_workflow_progress():
+    return {"progress": engine.progress}
+
+
+@app.put("/api/nodes/{node_id}/checkpoint")
+def api_checkpoint(node_id: str, enabled: bool):
     try:
-        update = engine.execute_subtree(node_id)
+        engine.set_checkpoint(node_id, enabled)
+        reclaim_checkpoint_uploads()
+        return {"state": engine.serialize_state()}
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/nodes/{node_id}/release")
+def api_release_node(node_id: str):
+    try:
+        engine.release_leaf(node_id)
+        return {"state": engine.serialize_state()}
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/nodes/{node_id}/execute")
+def api_execute_node(node_id: str, req: ExecutionReq | None = None):
+    try:
+        update = engine.execute_subtree(node_id, priority=req.priority if req else ())
+        reclaim_checkpoint_uploads()
         return {"update": update, "state": engine.serialize_state()}
     except (ValueError, KeyError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -549,6 +622,7 @@ def api_check_figure(node_id: str, req: ToggleCheckReq) -> dict[str, Any]:
 def api_delete_node(node_id: str, keep_children: bool = False) -> dict[str, Any]:
     try:
         engine.delete_subtree(node_id, keep_children=keep_children)
+        reclaim_checkpoint_uploads()
         return {"state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -677,6 +751,8 @@ def api_agent_compose(req: AgentComposeReq) -> dict[str, Any]:
 # --- Export Endpoints (Single & Batch Folder Accumulated PPTX / HTML / SVG ZIP) ---
 
 def _collect_runs(batch_same_modality: bool = False) -> list[dict[str, Any]]:
+    if engine.manual_execution:
+        raise HTTPException(status_code=400, detail='请通过 Play 在每一步导出，不能从旧结果事后打包')
     if engine.active_dataset is None:
         raise HTTPException(status_code=400, detail="当前未加载数据集")
     if not batch_same_modality:
@@ -712,6 +788,14 @@ def api_figure_curve(node_id: str, slot_id: str):
         raise HTTPException(status_code=404, detail="没有可调坐标的曲线图") from exc
 
 
+@app.get("/api/nodes/{node_id}/figures/{slot_id}/image-size")
+def api_image_size(node_id: str, slot_id: str, format: str = "png", indices: str | None = None):
+    try:
+        return {"bytes": len(figure_image_export(engine, node_id, slot_id, format, json.loads(indices) if indices else None))}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/nodes/{node_id}/figures/{slot_id}/export")
 def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indices: str | None = None) -> Response:
     path = None
@@ -733,22 +817,23 @@ def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indi
 
 
 @app.post("/api/play")
-def api_play() -> Response:
+def api_play(req: ExecutionReq | None = None) -> Response:
+    priority = req.priority if req else ()
     path = None
     try:
-        current, update = engine, None
         if engine.manual_execution:
             with engine._lock:
-                update = engine.execute_all()
-                if not any(n.block_id == 'export_sink' for n in engine.nodes.values()):
+                if not any(n.block_id == 'export_sink' or n.checked_figures or n.checked_exports for n in engine.nodes.values()):
+                    update = engine.execute_all(priority=priority)
+                    reclaim_checkpoint_uploads()
                     return JSONResponse({'update': update, 'state': engine.serialize_state()})
-                current = engine.snapshot()  # Bind the ZIP to the exact live run even if editing resumes.
         directory = session_directory()
         # Build the complete, validated archive before sending any headers. No
         # partial-success ZIP, whole-ZIP heap buffer, or project output file.
         with tempfile.NamedTemporaryFile(dir=directory, prefix='.play-', suffix='.tmp', delete=False) as fp:
             path = Path(fp.name)
-            build_workflow_exports(current, scan_synchronized_directory(directory), destination=fp, published_run=update)
+            build_workflow_exports(engine, scan_synchronized_directory(directory), destination=fp, priority=priority)
+        reclaim_checkpoint_uploads()
         return _SessionDownload(path, media_type='application/zip', filename='EELS_Outputs.zip')
     except Exception as exc:
         if path is not None:

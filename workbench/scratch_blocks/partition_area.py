@@ -10,6 +10,16 @@ from ..plotting import make_image_figure, make_spectra_figure
 
 
 def compute(pkt: DataPacket, params, ctx):
+    if 'partition_segments' in pkt.meta:
+        from ..image_lines import slice_packet
+        index = int(params['area_index'])
+        axis, bounds = pkt.meta['partition_segments']
+        if not 1 <= index < len(bounds):
+            why = f'area {index} 不在当前分段范围内'
+            return pkt.copy_with(meta={**pkt.meta, 'unavailable': True}, warnings=[*pkt.warnings, why])
+        out = slice_packet(pkt, {axis: bounds[index-1:index+1]}, f'segment_area_{index}')
+        return out.copy_with(meta={**out.meta, 'segment_area': index})
+
     source = pkt.meta.get("partition_source")
     if not isinstance(source, DataPacket):
         raise ValueError("area 只能接在自动分区之后")
@@ -68,6 +78,9 @@ def render(pkt, params, ctx):
     index = int(params["area_index"])
     if pkt.meta.get("unavailable"):
         return [], {}, "needs_review", "; ".join(pkt.warnings)
+    if pkt.meta.get('segment_area') and 'area_mask' not in pkt.meta:
+        from ..image_lines import render as render_segment
+        return render_segment(pkt, params, ctx)
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
     # Outside the mask the packet is already NaN. No dense gather is needed.
     mean = reduce_array(spectra, tuple(range(spectra.ndim - 1)), 'display_mean')

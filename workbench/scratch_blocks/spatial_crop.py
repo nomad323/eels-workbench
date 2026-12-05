@@ -26,6 +26,8 @@ def integer(value, name, minimum=0):
 
 def companion_axes(pkt, array, name):
     # Supported named grids, including frame-resolved HAADF and q-resolved masks.
+    if array.ndim == 0 and not any(a in SPATIAL for a in pkt.axes):
+        return []  # position-integrated scalar companion, not a spatial image
     candidates = [[a for a in pkt.axes if a not in ("E", "q")],
                   [a for a in pkt.axes if a != "E"],
                   [a for a in pkt.axes if a in SPATIAL]]

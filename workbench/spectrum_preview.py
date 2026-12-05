@@ -16,15 +16,26 @@ from .kernels.npy_io import AxisCoord, to_jsonable
 from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
 
 
-OUTPUT_VIEWERS = {'haadf_row_align','zlp_energy_align','spatial_crop','spatial_pooling','frame_stack','partition_area'}
+FIT_BLOCKS = {'pearson_background', 'powerlaw_background', 'zlp_toolbox_pearson', 'zlp_exppoly2',
+              'zlp_exppoly3', 'zlp_exppoly4', 'zlp_power', 'zlp_exp2', 'zlp_vacuum'}
+
+# Existing summary/diagnostic blocks deliberately use their authored figures.
+# New E-bearing blocks get a position-linked output by default.
+SPECIALIZED_VIEWS = {'auto_partition', 'cross_branch_compare', 'energy_window_map', 'q_balance_scan',
+                     'fourier_kk_transform', 'ai_window_advisor', 'spectrum_stitch', 'export_sink',
+                     'ingest_zlp_reference', 'logratio_thickness'}
 
 
-def supports_preview(block):
-    return block.block_id in OUTPUT_VIEWERS or block.block_id == 'ingest_synchronized' or block.category in ('zlp','spectral')
-
-
-def spatial_axes(pkt):
-    return [a for a in pkt.axes if a not in ("E", "q")]
+def preview_mode(block_id, pkt):
+    from .block_spec import BLOCK_REGISTRY
+    definition = BLOCK_REGISTRY.get(block_id)
+    if 'E' not in pkt.axes or block_id in SPECIALIZED_VIEWS or (definition and not definition.show_local_eels):
+        return None
+    if block_id in FIT_BLOCKS:
+        return 'fit'  # even a paused fit can show measured data
+    if pkt.meta.get('unavailable') or (block_id == 'eels_spatial_integrate' and pkt.axes == ['E']):
+        return None  # pure integrated spectrum has its own weighted/range-adjustable plot
+    return 'output'
 
 
 def select_indices(pkt, requested):
@@ -38,6 +49,14 @@ def select_indices(pkt, requested):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < size:
             raise ValueError(f"{axis} 预览索引须为 0–{size - 1} 的整数")
         indices[axis] = value
+    # A bounding box can have a hole at its centre. Start inside the actual
+    # area mask, but never move an explicitly requested point to hide missing data.
+    mask = pkt.masks.get(f"area {pkt.meta.get('area_index')}")
+    if not requested and mask is not None and mask.shape == tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes):
+        if not mask[tuple(indices.values())]:
+            first = np.unravel_index(mask.argmax(), mask.shape)
+            if mask[first]:
+                indices.update(zip(axes, map(int, first)))
     return indices
 
 
@@ -88,16 +107,16 @@ def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
 
 
 def haadf_display_axes(pkt):
-    axes = spatial_axes(pkt)
-    shape = tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes)
-    if pkt.haadf is None or not axes:
+    from .scratch_blocks.spatial_crop import companion_axes
+    if pkt.haadf is None:
         return None
-    if pkt.haadf.shape != shape:
-        axes = [a for a in axes if a != 't']
-        if pkt.haadf.shape != tuple(pkt.data.shape[pkt.axes.index(a)] for a in axes):
-            return None
-    # Last two spatial axes form the image; t and other leading axes remain explicit.
-    display = [a for a in axes if a != "t"][-2:]
+    try:
+        axes = companion_axes(pkt, pkt.haadf, 'HAADF')
+    except ValueError:
+        return None
+    if 'q' in axes:
+        return None  # a q-resolved companion is not a scan-position image
+    display = [a for a in axes if a != 't'][-2:]
     return (axes, display) if display else None
 
 
@@ -128,6 +147,8 @@ def haadf_view(pkt, indices, *, cmap="magma", percentile=99.5, cache=None):
     if plane is None:
         return None
     image, selection, geometry = plane
+    if geometry['y_axis'] is None:
+        return {**geometry, 'profile': image[0], 'y_label': 'HAADF intensity (a.u.)'}
     key = (selection, cmap, percentile)
     if cache and cache[0][0]() is pkt.haadf and cache[0][1] == key:
         raster = cache[0][2]
@@ -177,7 +198,7 @@ def _finish_preview(result, pkt, params, include_image, haadf_cache, notes, *, h
     if include_image:
         result["haadf"] = haadf_view(pkt, result["indices"], cmap=params.get("haadf_cmap", "magma"),
                                     percentile=params.get("percentile", 99.5), cache=haadf_cache)
-        if pkt.haadf is not None and result["haadf"] is None:
+        if pkt.haadf is not None and pkt.haadf.ndim and result["haadf"] is None:
             warnings.append("HAADF 与当前命名网格不匹配，未启用伪联动")
     return to_jsonable(dict(result, warnings=warnings, note="；".join(notes + warnings)))
 
@@ -216,7 +237,8 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
     windows = pkt.meta.get("window_editor", {}).get("primary", [])
     display_lo = max(float(np.min(x)), min(a for a, _ in windows)) if params.get("display_from_fit_start") and windows else float(np.min(x))
     result = dict(indices=indices, x=x, curves=curves, energy_unit=unit,
-                  display=dict(x_factor=display_factor, energy_unit=display_unit, x_label=f"能量损失 ΔE ({display_unit})",
+                  display=dict(x_factor=display_factor, channel_step=abs(coord.scale * factor) if coord else 1.,
+                               energy_unit=display_unit, x_label=f"能量损失 ΔE ({display_unit})",
                                y_label="Counts / Intensity (a.u.)", residual_label=residual_label,
                                scale=params.get("spectrum_scale", "linear"), lo=display_lo, hi=float(np.max(x))),
                   extrapolated=extrapolated,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from pathlib import Path
 import shutil
 import tempfile
 import zipfile
@@ -13,7 +14,7 @@ from scipy.io import savemat
 
 from .block_spec import BLOCK_REGISTRY
 from . import linked_output
-from .kernels.large_arrays import check_dense_work
+from .kernels.large_arrays import check_dense_work, require_disk
 from .kernels.npy_io import to_jsonable
 
 
@@ -35,7 +36,8 @@ def figure_context(engine, node_id, result, *, dataset=None, root_datasets=None)
         "warnings": packet.warnings, "provenance": packet.provenance,
         "packet_axes": packet.axes, "packet_shape": list(packet.data.shape),
         "root_datasets": root_datasets if root_datasets is not None else {nid: engine._dataset_for(n, item).to_summary()
-                          for nid, n in engine.nodes.items() if BLOCK_REGISTRY[n.block_id].is_root},
+                          for nid, n in engine.nodes.items() if BLOCK_REGISTRY[n.block_id].is_root
+                          and not n.params.get('awaiting_source') and (not n.params.get('dataset_key') or n.params['dataset_key'] in engine.datasets)},
         "workflow": engine.export_recipe_dict(),
     }
 
@@ -63,6 +65,13 @@ def write_figure_data(archive, stem, figure, formats, context):
             raise ValueError(f"无效的 MAT 变量名: {key}")
         if array.dtype.kind not in 'biuf' or array.ndim < 1:
             raise ValueError(f'导出数组 {key} 必须是实数数组')
+    if isinstance(archive.filename, (str, Path)):
+        raw_bytes = sum(a.nbytes for a in arrays.values())
+        # Allow the worst plausible uncompressed output; MAT also needs a seekable spool.
+        estimate = raw_bytes * (int('npy' in formats) + 2 * int('mat' in formats))
+        if 'txt' in formats:
+            estimate += 26 * sum(a.size for a in arrays.values())
+        require_disk(Path(archive.filename).parent, estimate + (1 << 16), '导出数据')
     description = figure.data_description
     metadata = {
         "schema": "eels-figure-data-v1", "slot_id": figure.slot_id,
@@ -130,10 +139,12 @@ def _get_figure(engine, node_id, slot, fmt, indices=None):
     node = engine.nodes[node_id]
     if engine.manual_execution and node_id in engine.dirty_nodes:
         raise ValueError('当前图件尚未按最新设置执行，请先点击 ▶')
+    if engine.manual_execution and (node_id != engine.export_node or node_id not in engine.cached_results):
+        raise ValueError('已进入下一步或结果已释放；勾选仅用于保存流程，请重新执行此块后导出')
     result = engine.cached_results[node_id]
     if slot in linked_output.slots(node.block_id, result.packet):
         return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices,
-                                         raw=engine.cached_packets.get(node.parent_id))
+                                         raw=result.raw_input or engine.cached_packets.get(node.parent_id))
     for fig in result.figures:
         if fig.slot_id == slot:
             return fig
@@ -143,8 +154,8 @@ def _get_figure(engine, node_id, slot, fmt, indices=None):
 def figure_image_export(engine, node_id, slot_id, image_format, indices=None):
     if image_format not in {"png", "svg"}:
         raise ValueError("图片导出仅支持 png / svg")
-    frozen = engine.snapshot()
-    figure = _get_figure(frozen,node_id,slot_id,image_format,indices)
+    with engine._lock:
+        figure = _get_figure(engine,node_id,slot_id,image_format,indices)
     payload = figure.png_bytes if image_format == "png" else figure.svg_bytes
     if not payload:
         raise ValueError("图件未提供此图片格式")
@@ -155,11 +166,11 @@ def build_figure_data_export(engine, node_id, slot_id, data_format, *, destinati
     """Export one cached, committed figure; no endpoint or PPT checkbox required."""
     if data_format not in DATA_FORMATS:
         raise ValueError("数值导出格式仅支持 mat / txt / npy")
-    frozen = engine.snapshot()
-    figure = _get_figure(frozen,node_id,slot_id,data_format,indices)
-    context = figure_context(frozen, node_id, frozen.cached_results[node_id])
-    stem = f"{safe_name(node_id)}_{safe_name(slot_id)}"
-    buf = io.BytesIO() if destination is None else destination
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-        write_figure_data(archive, stem, figure, {data_format}, context)
-    return buf.getvalue() if destination is None else None
+    with engine._lock:
+        figure = _get_figure(engine,node_id,slot_id,data_format,indices)
+        context = figure_context(engine, node_id, engine.cached_results[node_id])
+        stem = f"{safe_name(node_id)}_{safe_name(slot_id)}"
+        buf = io.BytesIO() if destination is None else destination
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            write_figure_data(archive, stem, figure, {data_format}, context)
+        return buf.getvalue() if destination is None else None

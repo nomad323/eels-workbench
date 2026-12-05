@@ -24,6 +24,17 @@ def temporary_parent():
     return tempfile.gettempdir()
 
 
+# Leave room for the OS and a useful error response. This is a preflight, not a quota.
+DISK_RESERVE = 256 << 20
+
+
+def require_disk(directory, nbytes, purpose):
+    free = shutil.disk_usage(directory).free
+    if free < nbytes + DISK_RESERVE:
+        raise OSError(errno.ENOSPC, f'{purpose}需要约 {nbytes / 2**30:.2f} GiB，'
+                      f'{directory} 可用 {free / 2**30:.2f} GiB（另保留 256 MiB）；未继续写入')
+
+
 def empty_output(shape, dtype=np.float64):
     """Dense independent array; large files disappear with the last array/view.
 
@@ -37,8 +48,7 @@ def empty_output(shape, dtype=np.float64):
     directory = temporary_parent()
     try:
         with tempfile.TemporaryFile(dir=directory, prefix='eels-array-') as fp:
-            if shutil.disk_usage(directory).free < nbytes:
-                raise OSError(errno.ENOSPC, 'insufficient temporary space')
+            require_disk(directory, nbytes, '结果映射')
             reserved = False
             if hasattr(os, 'posix_fallocate'):
                 try:

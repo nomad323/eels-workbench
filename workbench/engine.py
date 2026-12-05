@@ -9,17 +9,20 @@ import json
 from pathlib import Path
 from typing import Any
 import uuid
+from types import SimpleNamespace
 import numpy as np
 from threading import RLock
 
 from .block_spec import BLOCK_REGISTRY, BlockResult
+from .forward import ForwardExecution
 from .fit_jobs import fit_checkpoint
 from .kernels.large_arrays import float64_input
 from .kernels.nan_lines import SpatialGridGap, pretrim_indices, trim_nan_lines
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
 from .plotting import energy_display_scale
-from .spectrum_preview import OUTPUT_VIEWERS, supports_preview
+from .spectrum_preview import preview_mode
+from .image_lines import LINE_BLOCKS, PARTITION_BLOCKS, PARTITION, selected_axis, source_guides
 from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
 
@@ -40,6 +43,14 @@ class GraphNode:
     checked_figures: dict[str, int] = field(default_factory=dict)  # PPT pages (legacy field)
     checked_exports: dict[str, list[str]] = field(default_factory=dict)
 
+    checkpoint: bool = False  # authored flag; pin/edges/slots are session-only
+    pinned: bool = False
+    released: bool = False
+    consumed: set = field(default_factory=set)
+    slot_info: list = field(default_factory=list)
+    view_grid: Any = None  # axes/shape/calibration only, never passed to operators
+    upload_after: int = 0
+
     # Session-only provenance for the last published result (never part of a recipe).
     published_params: dict | None = None
     published_parent: str | None = None
@@ -50,13 +61,13 @@ class GraphNode:
     def to_dict(self):
         return {"node_id": self.node_id, "block_id": self.block_id, "parent_id": self.parent_id,
                 "params": to_jsonable(self.params), "checked_figures": dict(self.checked_figures),
-                "checked_exports": deepcopy(self.checked_exports)}
+                "checked_exports": deepcopy(self.checked_exports), **({"checkpoint": True} if self.checkpoint else {})}
 
 
 RETIRED_FIT_VIEW_PARAMS = {'preview_position', 'show_fit', 'residual_norm'}
 
 
-class WorkbenchEngine:
+class WorkbenchEngine(ForwardExecution):
     def __init__(self, workspace_dir: str | Path, *, manual_execution=False):
         # Scripted/offline callers retain synchronous evaluation; the UI stages edits.
         self.manual_execution = manual_execution
@@ -76,19 +87,24 @@ class WorkbenchEngine:
         self.recipe_filename = None
         self._lock = RLock()
         self._graph_revision = 0
+        self.export_node = None
+        self.progress = None
+        self.source_barriers = {}  # session upload receipts remain required across recipe reloads
 
     @contextmanager
     def _transaction(self):
         with self._lock:
             # Cache arrays are immutable-by-convention; do not copy experimental cubes.
             snapshot = (deepcopy(self.nodes), list(self.node_order), dict(self.cached_packets),
-                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename)
+                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename, self.export_node, dict(self.source_barriers))
             try:
                 yield
+                if self.manual_execution:
+                    self._release_consumed()
                 self._graph_revision += 1
             except Exception:
                 (self.nodes, self.node_order, self.cached_packets, self.cached_results,
-                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename) = snapshot
+                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename, self.export_node, self.source_barriers) = snapshot
                 raise
 
     def snapshot(self):
@@ -103,6 +119,7 @@ class WorkbenchEngine:
             frozen._claim_checks = dict(self._claim_checks)
             frozen._haadf_preview_cache = []
             frozen.datasets = dict(self.datasets)
+            frozen.source_barriers = dict(self.source_barriers)
             frozen.export_settings = dict(self.export_settings)
             frozen._lock = RLock()
             return frozen
@@ -127,6 +144,7 @@ class WorkbenchEngine:
         return f"area {int(node.params['area_index'])}" if node.block_id == "partition_area" else BLOCK_REGISTRY[node.block_id].title
 
     def _clear(self):
+        self.export_node = None
         self.recipe_filename = None
         self.nodes.clear()
         self.node_order.clear()
@@ -147,9 +165,13 @@ class WorkbenchEngine:
             self._clear()
             self.active_dataset = None
             self.datasets.clear()
+            self.source_barriers.clear()
 
     def set_dataset(self, item: PairedAcquisitionItem):
         with self._transaction():
+            self._require_editable(self.nodes)
+            if self.source_barriers and (item.eels_path in self.source_barriers or any(n.upload_after for n in self.nodes.values())):
+                raise ValueError("请重新上传并应用导入")
             self.active_dataset = item
             self.register_datasets([item])
             self.cached_packets.clear()
@@ -183,7 +205,7 @@ class WorkbenchEngine:
             raise ValueError(f"固定起点数据源尚未导入: {key}；请先在导入中载入对应文件")
         return self.datasets[key]
 
-    def add_root_block(self, block_id="ingest_synchronized", item=None, override_params=None, *, apply_import=False):
+    def add_root_block(self, block_id="ingest_synchronized", item=None, override_params=None, *, apply_import=False, uploaded_at=0):
         with self._transaction():
             if block_id not in BLOCK_REGISTRY or not BLOCK_REGISTRY[block_id].is_root:
                 raise ValueError("起点必须使用导入积木")
@@ -202,6 +224,9 @@ class WorkbenchEngine:
             if self.manual_execution:
                 node.select_first_output = True
                 if apply_import:
+                    if item.eels_path in self.source_barriers and uploaded_at <= self.source_barriers[item.eels_path]:
+                        raise ValueError('此来源已封存，请重新上传并应用导入')
+                    self.source_barriers.pop(item.eels_path, None)
                     self._publish_node(node)
             else:
                 self.execute_dirty()
@@ -218,11 +243,20 @@ class WorkbenchEngine:
                 self.execute_dirty()
             return node
 
-    def set_root_dataset(self, node_id, item):
+    def set_root_dataset(self, node_id, item, *, uploaded_at=0):
         with self._transaction():
             node = self.nodes[node_id]
             if not BLOCK_REGISTRY[node.block_id].is_root or node.parent_id is not None:
                 raise ValueError("只能为导入起点选择数据")
+            affected_roots = [node] if node.params.get('dataset_key') or node.params.get('awaiting_source') else [
+                n for n in self.nodes.values() if not n.parent_id and not n.params.get('dataset_key') and not n.params.get('awaiting_source')]
+            self._require_editable(n.node_id for n in affected_roots)
+            barrier = max(self.source_barriers.get(item.eels_path, 0), *(n.upload_after for n in affected_roots))
+            if barrier and uploaded_at <= barrier:
+                raise ValueError('此起点已释放，请重新上传数据文件后再应用导入')
+            self.source_barriers.pop(item.eels_path, None)
+            for source in affected_roots:
+                source.upload_after = 0
             self.register_datasets([item])
             # Legacy primary root remains batch-replayable. Extra roots stay pinned.
             if not node.params.pop('awaiting_source', False) and not node.params.get("dataset_key"):
@@ -243,6 +277,7 @@ class WorkbenchEngine:
                     for nid in {source} | self._descendants_of(source):
                         self._discard_result(nid)
                 self._publish_node(node)
+                node.pinned = node.checkpoint and not self.cached_packets[node_id].meta.get('unavailable')
             else:
                 self.execute_dirty(soft_incompatible=True)
 
@@ -308,8 +343,12 @@ class WorkbenchEngine:
         if node.block_id in linked_output.FIT_BLOCKS:
             if linked_output.RESIDUAL in linked_output.slots(node.block_id, result.packet):
                 node.checked_figures[linked_output.RESIDUAL] = 1
+        elif node.block_id in LINE_BLOCKS | {'eels_spatial_integrate'} and linked_output.EELS in linked_output.slots(node.block_id, result.packet):
+            node.checked_figures[linked_output.EELS] = 1
         elif result.figures:
             node.checked_figures[result.figures[0].slot_id] = 1
+        elif linked_output.EELS in linked_output.slots(node.block_id, result.packet):
+            node.checked_figures[linked_output.EELS] = 1
 
     def add_child_block(self, parent_id, block_id, override_params=None):
         with self._transaction():
@@ -356,6 +395,7 @@ class WorkbenchEngine:
                 raise ValueError("未知连线类型")
             if not valid:
                 raise ValueError("所选连线已改变，请重新选择")
+            self._require_editable([child_id])
             affected = {child_id} | self._descendants_of(child_id)
             if not self.manual_execution:
                 ok, reason = BLOCK_REGISTRY[block_id].check_compatibility(self.cached_packets.get(parent_id))
@@ -384,7 +424,7 @@ class WorkbenchEngine:
         if node.block_id != "partition_area" or node.parent_id not in self.nodes:
             return False
         parent = self.nodes[node.parent_id]
-        return parent.block_id == "auto_partition" and int(node.params["area_index"]) > int(parent.params["n_regions"])
+        return parent.block_id in PARTITION_BLOCKS and int(node.params["area_index"]) > int(parent.params["n_regions"])
 
     def _descendants_of(self, node_id):
         dependents = {}
@@ -402,13 +442,14 @@ class WorkbenchEngine:
     def _can_replace(self, nid):
         node = self.nodes[nid]
         return (node.parent_id in self.nodes and not BLOCK_REGISTRY[node.block_id].is_root
-                and node.block_id not in ("auto_partition", "partition_area", "export_sink"))
+                and node.block_id not in PARTITION_BLOCKS | {"partition_area", "export_sink"})
 
     def replace_block(self, node_id, block_id):
         """Keep the authored position and outgoing references, never reuse another operator's results."""
         with self._transaction():
             if node_id not in self.nodes:
                 raise ValueError("所选块已不存在，请重新选择")
+            self._require_editable([node_id])
             if not self._can_replace(node_id):
                 raise ValueError("起点、分区及区域端口、终点不能直接替换")
             if block_id not in BLOCK_REGISTRY:
@@ -437,13 +478,14 @@ class WorkbenchEngine:
     def _can_bypass(self, nid):
         node = self.nodes[nid]
         # Do not guess which input replaces a multi-input operation or an area port.
-        return (self.manual_execution and node.parent_id is not None and node.block_id not in ('auto_partition', 'partition_area', 'export_sink')
+        return (self.manual_execution and node.parent_id is not None and node.block_id not in PARTITION_BLOCKS | {'partition_area', 'export_sink'}
                 and self._dependencies(node) == [node.parent_id]
                 and any(n.parent_id == nid and n.block_id != 'export_sink' for n in self.nodes.values())
                 and not any(n.params.get('ref_node_id') == nid or nid in n.params.get('ref_node_ids', []) for n in self.nodes.values()))
 
     def delete_subtree(self, node_id, *, keep_children=False):
         with self._transaction():
+            self._require_editable([node_id])
             if keep_children:
                 if not self._can_bypass(node_id):
                     raise ValueError('此块无法安全直连上下游，请检查分区端口和引用输入')
@@ -459,8 +501,11 @@ class WorkbenchEngine:
         if node_id not in self.nodes:
             return
         node = self.nodes[node_id]
-        if node.block_id == "partition_area" and not self._extra_area(node):
-            raise ValueError("当前有效 area 不可单独删除，请删除其分区父块或整个分支")
+        if node.block_id == "partition_area":
+            self._require_editable([node.parent_id])
+            parent = self.nodes[node.parent_id]
+            if not self._extra_area(node):
+                parent.params["omitted_areas"] = sorted(set(parent.params.get("omitted_areas", [])) | {node.params["area_index"]})
         # A global endpoint survives deletion of any producer. Its settings/figure refs stay authored.
         removed = {nid for nid in self._descendants_of(node_id) if self.nodes[nid].block_id != "export_sink"} | {node_id}
         if not any(nid not in removed and n.block_id != "export_sink" for nid, n in self.nodes.items()):
@@ -514,12 +559,13 @@ class WorkbenchEngine:
     def update_node_params(self, node_id, new_params):
         with self._transaction():
             node = self.nodes[node_id]
+            self._require_editable([node_id])
             if node.block_id == "cross_branch_compare" and "ref_node_id" in new_params:
                 new_params = {**new_params, "ref_node_ids": [new_params["ref_node_id"]] if new_params["ref_node_id"] else []}
                 new_params.pop("ref_node_id")
             if node.block_id in ("haadf_row_align", "frame_stack") and "trim_empty" in new_params:
                 new_params = {k: v for k, v in new_params.items() if k != "trim_empty"}
-            if node.block_id == 'auto_partition' and ('n_regions' in new_params or 'direction' in new_params):
+            if node.block_id in PARTITION_BLOCKS and {'n_regions', 'direction', 'line_axis'} & new_params.keys():
                 new_params = {'cuts': [], **new_params}
             if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
                 new_params = {**new_params, 'retired_edge_mode': False}
@@ -559,6 +605,18 @@ class WorkbenchEngine:
         from .spectrum_preview import raster_view
         with self._lock:
             node = self.nodes[node_id]
+            if node.block_id in LINE_BLOCKS:
+                source = self.cached_packets.get(node.parent_id)
+                result = self.cached_results.get(node_id)
+                if source is not None:
+                    axis = selected_axis(source.axes, node.params)
+                    guides = source_guides(source, axis)
+                elif result and result.line_guides:
+                    guides = result.line_guides
+                    axis = selected_axis(guides, node.params)
+                else:
+                    raise ValueError('请先执行上游，获取输入网格')
+                return {**guides[axis], 'axis': axis}
             if node.block_id != 'auto_partition':
                 raise ValueError('此节点没有分区编辑器')
             meta = self.cached_packets[node_id].meta
@@ -580,16 +638,22 @@ class WorkbenchEngine:
                                        for c, style in zip(fig.data_description["curves"], styles)]})
 
     def spectrum_preview(self, node_id, indices=None, primary_windows=None):
-        from .spectrum_preview import local_curve, select_indices, spectrum_preview, supports_preview
+        from .spectrum_preview import local_curve, select_indices, spectrum_preview
         with self._lock:
             node = self.nodes[node_id]
             definition = BLOCK_REGISTRY[node.block_id]
-            if not supports_preview(definition):
-                raise ValueError("此积木不支持局部谱预览")
             packet = self.cached_packets[node_id]
-            output_view = node.block_id in OUTPUT_VIEWERS
+            mode = preview_mode(node.block_id, packet)
+            if not mode:
+                raise ValueError("此积木不支持局部谱预览")
+            output_view = mode == 'output'
             parent_id = node.published_parent if self.manual_execution else node.parent_id
-            raw = self.cached_packets[parent_id] if parent_id and not output_view else packet
+            raw = packet
+            if parent_id and not output_view:
+                published = self.cached_results.get(node_id)
+                raw = (published and published.raw_input) or self.cached_packets.get(parent_id)
+                if raw is None:
+                    raise ValueError('原始拟合输入不可用，请重新执行该块')
             selected = select_indices(packet, indices or {})
             raw_selected = pretrim_indices(packet, selected) if raw is not packet and not packet.meta.get('unavailable') else selected
             params = deepcopy(node.published_params if self.manual_execution else node.params)
@@ -732,7 +796,11 @@ class WorkbenchEngine:
     def _evaluate(self, node, packets, dataset, soft_incompatible=False, *, export_slots=None):
         defn = BLOCK_REGISTRY[node.block_id]
         parent = packets.get(node.parent_id) if node.parent_id else None
-        if node.block_id == "export_sink":
+        if node.block_id == 'export_sink' and self.manual_execution:
+            # A forward collector validates configuration, not scientific arrays. Its
+            # dependencies may already have been delivered and freed by this step.
+            parent = DataPacket(sample_id=dataset.group_key, axes=[], data=np.empty(0))
+        elif node.block_id == "export_sink":
             parent = next((packets[nid] for nid in self._dependencies(node) if nid in packets and not packets[nid].meta.get("unavailable")), parent)
         unavailable = [dep for dep in self._dependencies(node) if packets.get(dep) is not None and packets[dep].meta.get("unavailable")]
         own_area = node.block_id == 'partition_area' and 'partition_area_masks' in parent.meta
@@ -779,21 +847,26 @@ class WorkbenchEngine:
         # Align/stack finalize their own grids before returning from compute.
         # Ingest and display-only steps do not change scientific support.
         if (not output.meta.get('unavailable') and not defn.is_root and defn.category not in ('advisor', 'output')
-                and node.block_id not in ('spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')):
+                and node.block_id not in (PARTITION, 'spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')):
             output = trim_nan_lines(output, node.block_id, ctx)
         display = self._display_packet(node, output, packets)
+        guides = source_guides(parent) if self.manual_execution and node.block_id in LINE_BLOCKS else None
         if output.meta.get('nan_line_all_missing'):
-            return BlockResult(output, [], {}, "needs_review", "; ".join(display.warnings), value_stats=ctx.get('output_value_stats'))
+            return BlockResult(output, [], {}, "needs_review", "; ".join(display.warnings),
+                               value_stats=ctx.get('output_value_stats'), line_guides=guides)
         if export_slots is None or defn.is_temporary:
             figures, metrics, status, reason = defn.render_fn(display, node.params, ctx)
         else:
             from .plotting import export_figure_slots
             with export_figure_slots(export_slots):
                 figures, metrics, status, reason = defn.render_fn(display, node.params, ctx)
-        return BlockResult(output, figures, metrics, status, reason, value_stats=ctx.get('output_value_stats'))
+        return BlockResult(output, figures, metrics, status, reason, value_stats=ctx.get('output_value_stats'),
+                           line_guides=guides)
 
     def _sync_partition_areas(self, nid, packet):
         for index in range(1, int(packet.meta.get("partition_count", 0)) + 1):
+            if index in self.nodes[nid].params.get("omitted_areas", []):
+                continue
             if not any(n.parent_id == nid and n.block_id == "partition_area" and n.params.get("area_index") == index for n in self.nodes.values()):
                 self._create_node("partition_area", nid, {"area_index": index}, explicit_id=f"{nid}_area_{index}")
 
@@ -801,12 +874,18 @@ class WorkbenchEngine:
         self.cached_packets.pop(nid, None)
         self.cached_results.pop(nid, None)
         self._claim_checks.pop(nid, None)
+        self.nodes[nid].view_grid = None
+        self.nodes[nid].released = False
+        self.nodes[nid].consumed.clear()
         self.nodes[nid].published_params = None
         self.nodes[nid].execution_error = ''
         self.dirty_nodes.add(nid)
 
     def _execution_blocker(self, node, *, planned_inputs=None):
         """Strict at compute time; for the button, allow resolvable pending inputs."""
+        item = self.datasets.get(node.params.get('dataset_key')) if node.params.get('dataset_key') else self.active_dataset
+        if self._upload_barrier(node, item):
+            return '请先解除存档并重新上传数据' if node.node_id in self._sealed() else '请重新上传并应用导入数据'
         if self.active_dataset is None:
             return '请先应用导入数据'
         result = self.cached_results.get(node.node_id)
@@ -825,6 +904,8 @@ class WorkbenchEngine:
             return '此区域不在当前分区范围内'
         for dep in self._dependencies(node):
             pkt = self.cached_packets.get(dep)
+            if node.block_id == 'export_sink' and self.manual_execution and dep in node.consumed and dep not in self.dirty_nodes:
+                continue
             if dep in self.dirty_nodes or pkt is None:
                 if planned_inputs is None:
                     return f'上游待执行：{self._title(self.nodes[dep])} ({dep})'
@@ -836,21 +917,37 @@ class WorkbenchEngine:
             own_area = node.block_id == 'partition_area' and dep == node.parent_id and 'partition_area_masks' in pkt.meta
             if pkt.meta.get('unavailable') and node.block_id != 'export_sink' and not own_area:
                 return f'上游不可用：{self._title(self.nodes[dep])} ({dep})'
-        if planned_inputs is not None and node.parent_id in self.dirty_nodes:
+        if node.block_id == 'export_sink' and self.manual_execution:
+            return ''
+        if planned_inputs is not None and (node.parent_id in self.dirty_nodes or node.parent_id and node.parent_id not in self.cached_packets):
             return ''
         ok, reason = BLOCK_REGISTRY[node.block_id].check_compatibility(self.cached_packets.get(node.parent_id))
         return '' if ok else reason
 
     def _button_blockers(self, order):
         blockers = {}
+        sealed = self._sealed()
         for nid in order:
             node = self.nodes[nid]
-            blockers[nid] = self._execution_blocker(node, planned_inputs=blockers) or node.execution_error
+            blockers[nid] = ('' if node.pinned else '存档路径已锁定；请先解除存档' if nid in sealed else
+                             self._execution_blocker(node, planned_inputs=blockers) or node.execution_error)
         return blockers
 
     def _publish_node(self, node):
         nid = node.node_id
         result = self._evaluate(node, self.cached_packets, self.active_dataset)
+        if node.block_id == 'export_sink':
+            # A collector owns no scientific output: do not pin the final producer via copy_with().
+            result.packet = DataPacket(sample_id=result.packet.sample_id, axes=[], data=np.empty(0))
+        if node.block_id in linked_output.FIT_BLOCKS:
+            parent = self.cached_packets[node.parent_id]
+            result.raw_input = DataPacket(sample_id=parent.sample_id, axes=parent.axes, data=parent.data, coords=parent.coords,
+                                          meta={'source_role': parent.meta.get('source_role')})
+        node.slot_info = linked_output.slot_info(node.block_id, result)
+        node.view_grid = SimpleNamespace(axes=list(result.packet.axes), coords=dict(result.packet.coords),
+                                         data=SimpleNamespace(shape=result.packet.data.shape))
+        self.export_node = nid
+        node.released = False
         self.cached_packets[nid] = result.packet
         self.cached_results[nid] = result
         self._claim_checks.pop(nid, None)
@@ -862,11 +959,13 @@ class WorkbenchEngine:
         if node.select_first_output and not result.packet.meta.get('unavailable'):
             self._check_default_figure(node)
             node.select_first_output = False
-        if node.block_id == 'auto_partition':
+        if node.block_id in PARTITION_BLOCKS:
             self._sync_partition_areas(nid, result.packet)
 
-    def execute_subtree(self, node_id):
-        """Pull missing/stale inputs; only push updates to previously executed descendants."""
+    def execute_subtree(self, node_id, *, priority=()):
+        """Interactive execution stops at this block; offline callers retain the legacy cache contract."""
+        if self.manual_execution:
+            return self._forward_run(node_id, priority=priority)
         with self._transaction():
             order = self._topological_order()
             reason = self._button_blockers(order)[node_id]
@@ -882,8 +981,10 @@ class WorkbenchEngine:
             scope.update(nid for nid in descendants if self.nodes[nid].has_executed)
             return self._execute_scope(scope)
 
-    def execute_all(self):
+    def execute_all(self, *, visit=None, priority=()):
         """Global Play publishes the live tree, including first runs and new area ports."""
+        if self.manual_execution:
+            return self._forward_run(visit=visit, priority=priority)
         with self._transaction():
             if not self.nodes or self.active_dataset is None:
                 raise ValueError('请先应用导入数据')
@@ -938,7 +1039,7 @@ class WorkbenchEngine:
                 self.cached_results[nid] = result
                 self.dirty_nodes.discard(nid)
                 recomputed.append(nid)
-                if node.block_id == "auto_partition":
+                if node.block_id in PARTITION_BLOCKS:
                     count_before = len(self.nodes)
                     self._sync_partition_areas(nid, result.packet)
                     if len(self.nodes) != count_before:
@@ -951,7 +1052,9 @@ class WorkbenchEngine:
     def _serialize_state(self):
         nodes_ui, export_items, ref_candidates = [], [], []
         order = self._topological_order()
+        sealed = self._sealed()
         blockers = self._button_blockers(order) if self.manual_execution else {}
+        outgoing = self._outgoing()
         for nid in order:
             result = self.cached_results.get(nid)
             if result and "E" in result.packet.axes and self.nodes[nid].block_id != "export_sink":
@@ -990,7 +1093,21 @@ class WorkbenchEngine:
                     linked.append(obj)
                     if obj['checked'] or obj['image_checked'] or obj['data_checked']:
                         export_items.append({**obj,'node_id':nid,'node_title':self._title(node)})
+            for meta in node.slot_info:
+                slot = meta['slot_id']
+                obj = next((f for f in figures + linked if f['slot_id'] == slot), None)
+                if obj is None and not result:
+                    obj = dict(slot_id=slot, title=meta['title'], historical=True, checked=slot in node.checked_figures,
+                               slide_page=node.checked_figures.get(slot,1), image_checked='image' in node.checked_exports.get(slot,()),
+                               data_checked='data' in node.checked_exports.get(slot,()), data_export_available=bool(meta['data_bytes']))
+                    figures.append(obj)
+                    if obj['checked'] or obj['image_checked'] or obj['data_checked']:
+                        export_items.append({**obj, 'node_id': nid, 'node_title': self._title(node)})
+                if obj is not None:
+                    obj.update(meta)
             parent = self.cached_packets.get(node.parent_id)
+            if parent is None and node.parent_id:
+                parent = self.nodes[node.parent_id].view_grid
             # Parameter values stay in recipe units; the UI converts only at its boundary.
             source = parent if parent is not None else result.packet if result else None
             energy_axis = None
@@ -1004,6 +1121,10 @@ class WorkbenchEngine:
             schema = []
             for spec in cat["params"]:
                 spec = dict(spec)
+                if spec['name'] == 'line_axis' and parent and node.block_id in LINE_BLOCKS:
+                    spec['options'] = [dict(value=a, label=a) for a in parent.axes]
+                    if not values['line_axis'] and 'E' in parent.axes:
+                        values['line_axis'] = selected_axis(parent.axes, values)
                 if defn.is_root and result:
                     if "E" not in result.packet.axes and spec["name"] in ("spectrum_scale", "override_dispersion"):
                         spec["kind"] = "hidden"
@@ -1041,7 +1162,7 @@ class WorkbenchEngine:
                         offered = {c['value'] for c in spec['options']}
                         for ref in order:
                             if (ref not in offered and ref not in blocked and self.nodes[ref].block_id != 'export_sink'
-                                    and (ref in self.dirty_nodes or ref in self._dependencies(node))):
+                                    and (self.nodes[ref].released or ref in self.dirty_nodes or ref in self._dependencies(node))):
                                 spec['options'].append({'value': ref, 'label': f'{self._title(self.nodes[ref])} ({ref}) · 待验证'})
                     if spec["kind"] == "node_ref":
                         spec["options"].insert(0, {"value": "", "label": "不引用"})
@@ -1074,7 +1195,7 @@ class WorkbenchEngine:
                 schema.append(spec)
             pending = self.manual_execution and nid in self.dirty_nodes
             blocker = blockers.get(nid, '')
-            reason = blocker or node.execution_error
+            reason = blocker or node.execution_error or ('结果已释放；可修改流程勾选，回算后可导出' if node.released else '')
             status = 'blocked' if reason else 'pending' if pending or not result else result.status
             if pending:
                 reason = (reason or '待执行') + (' · 显示上次执行结果' if result else ' · 尚无结果')
@@ -1087,27 +1208,32 @@ class WorkbenchEngine:
                 "is_endpoint": node.block_id == "export_sink",
                 "is_root": defn.is_root, "is_temporary": defn.is_temporary,
                 'dataset': dataset.to_summary() if defn.is_root and dataset and not node.params.get('awaiting_source') else None,
+                'released': node.released, 'consumed': sorted(node.consumed), 'checkpoint': node.checkpoint,
+                'can_release': self._can_release_leaf(nid, outgoing[nid], sealed),
+                'pinned': node.pinned, 'can_export': bool(result and (not self.manual_execution or
+                                                     (self.export_node == nid and not pending))),
                 'pending': pending, 'execution_blocker': blocker or node.execution_error,
                 'published_from_fit_start': node.published_params.get('display_from_fit_start', False) if node.published_params is not None else None,
                 "params_schema": schema, "params_values": to_jsonable(values), "energy_axis": energy_axis,
-                "spectrum_preview": bool(result and "E" in result.packet.axes and
-                                         supports_preview(defn) and (node.block_id not in OUTPUT_VIEWERS or not result.packet.meta.get('unavailable'))),
+                "spectrum_preview": bool(result and preview_mode(node.block_id, result.packet)),
                 'linked_figures': linked,
-                'geometry_editor': bool(result and node.block_id=='auto_partition' and values['method']=='manual' and 'partition_guide' in result.packet.meta),
+                'geometry_editor': bool((node.block_id in LINE_BLOCKS and
+                                         ((node.parent_id in self.cached_packets and 'E' in parent.axes) or result and result.line_guides)) or
+                                        (result and node.block_id=='auto_partition' and values['method']=='manual' and 'partition_guide' in result.packet.meta)),
                 "stitch_editor": result.packet.meta.get("stitch_editor") if result and result.figures and node.block_id == "spectrum_stitch" else None,
                 "window_editor": to_jsonable(result.packet.meta.get("window_editor"))
                                  if result and any(p.name == "primary_windows" for p in defn.params) else None,
                 "axes": result.packet.axes if result else [], "shape": list(result.packet.data.shape) if result else [],
                 'status': status, 'status_reason': reason or (result.status_reason if result else ''),
                 "unavailable": bool(result and result.packet.meta.get("unavailable")),
-                'can_replace': self._can_replace(nid),
-                'can_bypass': self._can_bypass(nid),
-                "can_delete": node.block_id != "partition_area" or self._extra_area(node),
+                'can_replace': nid not in sealed and self._can_replace(nid),
+                'can_bypass': nid not in sealed and self._can_bypass(nid),
+                "can_delete": nid not in sealed and not (node.block_id == 'partition_area' and node.parent_id in sealed),
                 "delete_count": sum(self.nodes[other].block_id != "export_sink" for other in self._descendants_of(nid)) + 1 if self._extra_area(node) else 0,
                 "metrics": to_jsonable(result.metrics) if result else {}, "figures": figures,
                 "claim_check": self._claim_check(nid, result.packet) if result else {},
             })
-        return {"recipe_filename":self.recipe_filename, "active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
+        return {"export_node":self.export_node, "recipe_filename":self.recipe_filename, "active_dataset": self.active_dataset.to_summary() if self.active_dataset else None,
                 "nodes": nodes_ui, "export_settings": dict(self.export_settings),
                 "export_cart": sorted(export_items, key=lambda x: (x["slide_page"], x["node_id"]))}
 
@@ -1199,7 +1325,7 @@ class WorkbenchEngine:
                     graph_params['area_index'] = int(params.get('area_index', default))
                 except (ValueError, TypeError, OverflowError) as exc:
                     raise ValueError('无效的区域编号。') from exc
-            nodes[nid] = GraphNode(nid, block, parent, graph_params)
+            nodes[nid] = GraphNode(nid, block, parent, graph_params, checkpoint=raw.get("checkpoint") is True)
         for node in nodes.values():
             parent = nodes.get(node.parent_id)
             if (BLOCK_REGISTRY[node.block_id].is_root != (node.parent_id is None)
@@ -1207,7 +1333,7 @@ class WorkbenchEngine:
                 raise ValueError('无效的积木起点或父节点。')
         order = self._graph_order(nodes, list(nodes))
         return [{'node_id': node.node_id, 'block_id': node.block_id, 'parent_id': node.parent_id,
-                 'title': self._title(node), 'color': BLOCK_REGISTRY[node.block_id].to_catalog_item()['color'],
+                 'title': self._title(node), **({'checkpoint': True} if node.checkpoint else {}), 'color': BLOCK_REGISTRY[node.block_id].to_catalog_item()['color'],
                  'input_ids': self._graph_dependencies(node, nodes, order)} for node in (nodes[nid] for nid in order)]
 
     def list_recipes(self):
@@ -1246,6 +1372,9 @@ class WorkbenchEngine:
                     params.setdefault('connected',False)
                     params.setdefault('method','haadf_quantile')
                 node = self._create_node(raw['block_id'],raw.get('parent_id'),params,raw['node_id'])
+                node.checkpoint = raw.get('checkpoint') is True
+                if node.checkpoint and node.block_id == 'export_sink':
+                    raise ValueError('终点不能作为存档点')
                 node.checked_figures = {str(k): int(v) for k, v in raw.get("checked_figures", {}).items()}
                 for slot, kinds in raw.get("checked_exports", {}).items():
                     if not isinstance(kinds, list) or set(kinds) - {"image", "data"}:
@@ -1275,15 +1404,17 @@ class WorkbenchEngine:
             if any(n.parent_id and self.nodes[n.parent_id].block_id == "export_sink" for n in self.nodes.values()):
                 raise ValueError("终点必须是终结块")
             if any(BLOCK_REGISTRY[n.block_id].is_root != (n.parent_id is None) or
-                   n.block_id == 'partition_area' and self.nodes[n.parent_id].block_id != 'auto_partition'
+                   n.block_id == 'partition_area' and self.nodes[n.parent_id].block_id not in PARTITION_BLOCKS
                    for n in self.nodes.values()):
                 raise ValueError('自动线起点或区域端口连接无效')
             if self.manual_execution:
                 for n in self.nodes.values():
                     for block, params, result in sources:
-                        if n.block_id == block and n.params == params:
+                        if not n.checkpoint and n.block_id == block and n.params == params:
                             self.cached_results[n.node_id] = result
                             self.cached_packets[n.node_id] = result.packet
+                            n.slot_info = linked_output.slot_info(n.block_id, result)
+                            self.export_node = n.node_id
                             n.published_params = deepcopy(params)
                             n.has_executed = True
                             self.dirty_nodes.discard(n.node_id)

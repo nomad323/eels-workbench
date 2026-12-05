@@ -179,6 +179,7 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
         total[counts[key] == 0] = np.nan
 
     meta = dict(pkt.meta)
+    meta.pop('partition_segments', None)
     meta["partition_label_map"] = labels.astype(float)
     meta["partition_guide"] = np.atleast_2d(guide)
     from ..spectrum_preview import haadf_coordinate

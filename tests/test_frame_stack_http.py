@@ -104,9 +104,9 @@ class FrameStackHTTPTests(unittest.TestCase):
                         field = next(name for name in archive.namelist() if name.endswith('_linked_eels.npy'))
                         np.testing.assert_array_equal(np.load(io.BytesIO(archive.read(field))),output.data)
                     before = engine.export_recipe_dict()
-                    output = engine.cached_packets[nid]  # Play has just published a new full-tree run.
+                    self.assertNotIn(nid, engine.cached_packets)  # terminal consumed the frame stack
                     request(f"/api/nodes/{nid}/params", {"params": {"reference_frame": 99}}, "PATCH")
-                    self.assertIs(engine.cached_packets[nid], output)
+                    self.assertNotIn(nid, engine.cached_packets)
                     failed = request(f'/api/nodes/{nid}/execute', {})
                     self.assertIn(nid, failed['update']['skipped'])
                     self.assertNotIn(nid, engine.cached_packets)

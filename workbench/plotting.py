@@ -433,7 +433,8 @@ def make_spectra_figure(
         color = CURVE_COLORS[idx % len(CURVE_COLORS)]
         ls = "--" if ("背景" in label or "Background" in label or "Fit" in label) else "-"
         lw = 1.35 if ls == "--" else 1.65
-        ax.plot(ex * display_factor, yw_shifted, label=label, color=color, linestyle=ls, linewidth=lw)
+        ax.plot(ex * display_factor, yw_shifted, label=label, color=color, linestyle=ls, linewidth=lw,
+                marker='.' if len(ex) == 1 else None)
         trace_curves[label] = [round(float(v), 5) if np.isfinite(v) else None for v in yw_shifted]
 
     if shaded_windows:

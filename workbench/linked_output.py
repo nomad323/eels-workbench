@@ -4,18 +4,16 @@ import numpy as np
 from .fit_display import display_range
 from .kernels.nan_lines import grid_selector, pretrim_indices
 from .plotting import RenderedFigure, apply_energy_display_weight, export_figure_slots, make_image_figure, make_spectra_figure
-from .spectrum_preview import OUTPUT_VIEWERS, haadf_display_axes, haadf_plane, local_display_curves, select_indices
+from .spectrum_preview import FIT_BLOCKS, preview_mode, haadf_display_axes, haadf_plane, local_display_curves, select_indices
 
 HAADF = 'linked_haadf'
 EELS = 'linked_eels'
 FIT = 'linked_fit'
 RESIDUAL = 'linked_residual'
-FIT_BLOCKS = {'pearson_background', 'powerlaw_background', 'zlp_toolbox_pearson', 'zlp_exppoly2',
-              'zlp_exppoly3', 'zlp_exppoly4', 'zlp_power', 'zlp_exp2', 'zlp_vacuum'}
 
 
 def slots(block, pkt):
-    if block not in OUTPUT_VIEWERS | FIT_BLOCKS | {'ingest_synchronized'} or 'E' not in pkt.axes or pkt.meta.get('unavailable'):
+    if not preview_mode(block, pkt) or pkt.meta.get('unavailable'):
         return {}
     result = {HAADF: 'HAADF'} if haadf_display_axes(pkt) else {}
     if block in FIT_BLOCKS:
@@ -24,6 +22,31 @@ def slots(block, pkt):
         return result
     result[EELS] = '实时 EELS（数据：全部位置）'
     return result
+
+
+def slot_info(block, result):
+    """Only scalars/labels survive release. No rendering, sampling or packet references."""
+    pkt = result.packet
+    info = [dict(slot_id=f.slot_id, title=f.title, png_bytes=len(f.png_bytes), svg_bytes=len(f.svg_bytes),
+                 data_bytes=sum(a.nbytes for a in f.data_arrays.values()), values=sum(a.size for a in f.data_arrays.values()))
+            for f in result.figures]
+    for slot,title in slots(block, pkt).items():
+        if slot == HAADF:
+            _, axes = haadf_display_axes(pkt)
+            dims = [pkt.data.shape[pkt.axes.index(a)] for a in axes]
+            pixels = int(np.prod(dims))
+            coords = sum(dims)
+            size = pixels * pkt.haadf.dtype.itemsize + coords * 8
+            count = pixels + coords
+        else:
+            coords = sum(pkt.data.shape)
+            size = pkt.data.nbytes + coords * 8
+            count = pkt.data.size + coords
+            if slot == FIT:
+                size = pkt.data.size * result.raw_input.data.dtype.itemsize + pkt.background.nbytes + coords * 8
+                count += pkt.background.size
+        info.append(dict(slot_id=slot,title=title,data_bytes=size,values=count))
+    return info
 
 
 def _fit_image(pkt, raw, params, slot, indices, title):
@@ -65,6 +88,13 @@ def make_export(block, pkt, params, slot, formats, indices=None, *, raw=None):
             return np.asarray(c['values']) if 'values' in c else c['offset'] + np.arange(length)*c['scale']
         x, y = coords('x',plane.shape[1]), coords('y',plane.shape[0])
         with export_figure_slots({slot: formats}):
+            if geom['y_axis'] is None:
+                fig = make_spectra_figure(x, {'HAADF': plane[0]}, slot_id=slot, title='HAADF',
+                                          e_label=geom['x_label'], y_label_override='HAADF intensity (a.u.)')
+                if numeric:
+                    fig.data_arrays = {'data': plane[0], 'x': x}
+                    fig.data_description = {'kind': 'haadf_profile', 'x_label': geom['x_label']}
+                return fig
             return make_image_figure(plane, slot_id=slot, title='HAADF', x_vals=x, y_vals=y,
                 x_label=geom['x_label'], y_label=geom['y_label'], cmap=params.get('haadf_cmap',params.get('cmap','magma')),
                 percentile=params.get('percentile',99.5), local_origin=True)

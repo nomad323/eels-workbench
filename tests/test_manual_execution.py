@@ -51,8 +51,12 @@ class ManualExecutionTests(unittest.TestCase):
             server.figure_image_export(self.graph, b, self.graph.cached_results[b].figures[0].slot_id, 'png')
         self.assertFalse(self.state()[b]['execution_blocker'])
         self.graph.delete_subtree(other)
-        self.assertEqual(self.graph.cached_results, before)
-        self.assertEqual(self.run_node(a)['recomputed_nodes'], [a, b])
+        self.assertIn(self.root, self.graph.cached_results)  # unsealed imports remain reusable
+        self.assertEqual(self.run_node(a)['recomputed_nodes'], [a])
+        self.assertFalse(self.state()[b]['released'])
+        self.assertTrue(self.state()[b]['pending'])
+        self.assertIs(self.graph.cached_results[b], before[b])  # stale preview only
+        self.assertEqual(self.run_node(b)['recomputed_nodes'], [b])
         self.assertIsNot(self.graph.cached_results[b], before[b])
         self.assertEqual(self.graph.nodes[a].published_params['max_shift'], 2)
 
@@ -92,7 +96,7 @@ class ManualExecutionTests(unittest.TestCase):
         self.graph.nodes[terminal].params['figure_keys'] = [f'{current}::old_plot']
         before = self.graph.export_recipe_dict()
         order = list(self.graph.node_order)
-        root_packet = self.graph.cached_packets[self.root]
+        self.assertIn(self.root, self.graph.cached_packets)
         sibling_result = self.graph.cached_results[sibling]
         self.assertTrue(self.state()[current]['can_replace'])
         with patch.object(self.graph, '_evaluate', side_effect=AssertionError('replacement must not compute')):
@@ -114,7 +118,7 @@ class ManualExecutionTests(unittest.TestCase):
             self.assertNotIn(nid, self.graph._claim_checks)
             self.assertIn(nid, self.graph.dirty_nodes)
         self.assertIs(self.graph.cached_results[sibling], sibling_result)
-        self.assertIs(self.graph.cached_packets[self.root], root_packet)
+        self.assertIn(self.root, self.graph.cached_packets)
         self.assertTrue(self.state()[current]['pending'])
         self.assertEqual(self.run_node(tail)['recomputed_nodes'], [current, tail])
 
@@ -209,10 +213,10 @@ class ManualExecutionTests(unittest.TestCase):
             self.assertEqual(update, {'recomputed_nodes':[part], 'skipped':{}})
             self.assertEqual(evaluate.call_count, 1)
         self.assertEqual(self.run_node(compare)['recomputed_nodes'], [other, compare])
-        self.assertEqual(self.run_node(other)['recomputed_nodes'], [other, compare])
+        self.assertEqual(self.run_node(other)['recomputed_nodes'], [other])
         port = sorted(ports)[0]
         self.assertEqual(self.run_node(port)['recomputed_nodes'], [port])
-        self.assertEqual(set(self.run_node(part)['recomputed_nodes']), {part, compare, port})
+        self.assertEqual(set(self.run_node(part)['recomputed_nodes']), {part})
         self.assertTrue(ports - {port} <= self.graph.dirty_nodes)
 
     def test_loaded_tree_middle_pulls_only_its_chain_and_reuses_clean_inputs(self):
@@ -225,7 +229,7 @@ class ManualExecutionTests(unittest.TestCase):
         self.assertEqual(self.graph.cached_results, {})
         self.assertFalse(self.state()['mid']['execution_blocker'])
         self.assertEqual(self.run_node('mid')['recomputed_nodes'], ['r','align','mid'])
-        self.assertEqual(self.run_node('mid')['recomputed_nodes'], ['mid'])
+        self.assertEqual(self.run_node('mid')['recomputed_nodes'], ['align','mid'])
         self.assertEqual(self.graph.dirty_nodes, {'tail','side'})
         self.graph.update_node_params('align', {'max_shift':2})
         self.assertEqual(self.run_node('tail')['recomputed_nodes'], ['align','mid','tail'])
@@ -238,10 +242,9 @@ class ManualExecutionTests(unittest.TestCase):
             dict(node_id='unbound', block_id='ingest_synchronized', params={'dataset_key':'missing'})]})
         self.graph.add_endpoint()
         self.graph.toggle_figure_check('active', 'linked_eels', True, target='data')
-        update = self.graph.execute_all()
-        self.assertEqual(set(update['skipped']), {'unbound'})
-        with patch.object(self.graph, '_evaluate', side_effect=AssertionError('duplicate active-sample run')):
-            archive = build_workflow_exports(self.graph, [], published_run=update)
+        with patch.object(self.graph, '_evaluate', wraps=self.graph._evaluate) as evaluate:
+            archive = build_workflow_exports(self.graph, [])
+            self.assertEqual(evaluate.call_count, 2)  # producer and terminal, no post hoc replay
         with zipfile.ZipFile(io.BytesIO(archive)) as z:
             sample = json.loads(z.read('outputs.json'))[0]['samples'][0]
             self.assertEqual(set(sample['root_datasets']), {'active'})
@@ -254,6 +257,8 @@ class ManualExecutionTests(unittest.TestCase):
         bad = self.add(integrated, 'haadf_row_align')
         tail = self.add(bad, 'eels_spatial_integrate')
         self.assertFalse(self.state()[tail]['execution_blocker'])  # input shape not yet known
+        for n in self.graph.nodes.values():
+            n.checked_figures.clear()  # explicitly request computation only
         data = json.loads(server.api_play().body)
         done = data['update']['recomputed_nodes']
         self.assertEqual(set(done), set(self.graph.nodes) - {bad, tail})
@@ -261,4 +266,5 @@ class ManualExecutionTests(unittest.TestCase):
         self.assertTrue(any(self.graph.nodes[n].block_id == 'partition_area' for n in done))
         self.assertEqual(set(data['update']['skipped']), {bad, tail})
         self.assertTrue(self.state()[tail]['execution_blocker'])
-        self.assertTrue(self.graph.cached_results[part].figures)
+        self.assertTrue(self.state()[part]['released'])
+        self.assertTrue(self.state()[part]['figures'][0]['historical'])

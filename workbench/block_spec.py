@@ -66,6 +66,8 @@ class BlockResult:
     status: str = "ok"  # "ok" | "needs_review" (yellow light for low-confidence AI intuition or uncalibrated ROI)
     status_reason: str = ""
     value_stats: ValueStats | None = None  # optional fused reduction for this result's packet only
+    raw_input: DataPacket | None = None  # only for linked fits: original data/coords, never reconstructed from residuals
+    line_guides: dict | None = None  # detached source planes for manual EELS image editors
 
 
 @dataclass
@@ -96,6 +98,7 @@ class BlockDefinition:
     native_input: bool = False
     # Reviewed Align blocks may retain a float32 main result after float64 interpolation.
     preserve_float32_output: bool = False
+    show_local_eels: bool = True  # disable only when authored diagnostics replace the default output viewer
 
     def default_params(self) -> dict[str, Any]:
         from copy import deepcopy

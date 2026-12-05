@@ -13,6 +13,7 @@ const assets = {
   '/static/styles/index.css': 'static/styles/index.css',
   '/static/js/app.js': 'static/js/app.js',
   '/static/js/geometry-editor.js':'static/js/geometry-editor.js',
+  '/static/js/image-line-editor.js':'static/js/image-line-editor.js',
   '/static/js/recipe-library.js':'static/js/recipe-library.js',
   '/static/js/stitch-editor.js': 'static/js/stitch-editor.js',
   '/static/js/workflow-layout.js': 'static/js/workflow-layout.js',
@@ -104,7 +105,7 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       result = {state};
     } else if (url === '/api/play') {
       state.nodes.forEach(n => Object.assign(n, {pending:false, status:'ok', status_reason:''}));
-      if (state.nodes.some(n => n.block_id === 'export_sink')) {
+      if (state.nodes.some(n => n.block_id === 'export_sink') || state.export_cart.length) {
         await route.fulfill({ contentType: 'application/zip', body: 'UI download fixture, not a scientific output' });
         return;
       }
@@ -299,6 +300,43 @@ test('linked geometry plots replace duplicate images and export from the display
   const url=new URL((await request).url());
   assert.equal(url.searchParams.get('format'),'npy');
   assert.ok(Number.isInteger(JSON.parse(url.searchParams.get('indices')).x));
+});
+
+test('integrated line HAADF uses a draggable intensity profile, not a stretched raster', async t => {
+  const {page} = await openFixture(t,undefined,state => Object.assign(state.nodes[1],{
+    block_id:'eels_spatial_integrate', spectrum_preview:true, figures:[figure('integrated_2d_profile')],
+    linked_figures:['linked_haadf','linked_eels'].map(slot_id=>({slot_id,title:slot_id}))}), 'root');
+  await page.route('**/api/nodes/align/spectrum',route=>{
+    const x=route.request().postDataJSON().x ?? 2;
+    return route.fulfill({json:{indices:{x},axes:[{name:'x',size:5,value:x}], x:[1.5], display:{channel_step:.1}, curves:{'原始谱':[x]},
+      haadf:{width:5,height:1,x_axis:'x',y_axis:null,x_coord:{scale:-1,offset:10,values:[10,9,7,4,3]},profile:[1,2,null,-1,3],y_label:'HAADF intensity (a.u.)'}}});
+  });
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const surface=page.locator('.haadf-point-view svg'); await surface.locator('.haadf-profile').waitFor();
+  await page.locator('.local-spectrum-plot .single-channel-point').waitFor();
+  assert.equal(await surface.locator('image').count(),0);
+  assert.equal(await page.locator('.fig-item[data-slot-id="integrated_2d_profile"]').count(),0);
+  assert.deepEqual(await surface.locator('.plot-x-tick').allTextContents(),['10','7','3']);
+  const rect=await surface.locator('.plot-frame').boundingBox();
+  await page.mouse.move(rect.x+rect.width/2,rect.y+rect.height/2); await page.mouse.down();
+  await page.mouse.move(rect.x+.98*rect.width,rect.y+rect.height*.8); await page.mouse.up();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="局部谱 x 索引"]').value==='4');
+  assert.match(await surface.locator('.haadf-marker').getAttribute('aria-valuetext'),/x=4/);
+});
+
+for (const block of ['eels_image_clip','eels_image_partition']) test(`${block} stages integer channel edges on pointerup`, async t => {
+  const {page,requests}=await openFixture(t,undefined,state=>Object.assign(state.nodes[1],{
+    block_id:block,geometry_editor:true,figures:[],params_values:{line_axis:'q',ranges:{E:[1,4]},cuts:[],n_regions:2}}),'root');
+  await page.route('**/api/nodes/align/geometry-editor',route=>route.fulfill({json:{axis:'q',title:'EELS',fixed:{x:2},
+    grid:[{axis:'q',size:8,offset:-2,scale:.5,unit:'px'},{axis:'E',size:16,offset:0,scale:.1,unit:'eV'}],image:figure('qE').data_url}}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const svg=page.locator('.geometry-editor svg'); await svg.locator('[data-line="0"]').waitFor({state:'attached'});
+  const point=async y=>svg.evaluate((s,y)=>{const p=new DOMPoint(250,y).matrixTransform(s.getScreenCTM());return [p.x,p.y];},y);
+  await page.mouse.move(...await point(block==='eels_image_clip'?0:120)); await page.mouse.down();
+  await page.mouse.move(...await point(60),{steps:4}); assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  const req=page.waitForRequest(r=>r.url().endsWith('/params'));await page.mouse.up();
+  assert.deepEqual((await req).postDataJSON().params,block==='eels_image_clip'?{ranges:{E:[1,4],q:[2,8]}}:{cuts:[2]});
+  assert.equal(requests.filter(([,u])=>u.endsWith('/execute')).length,0);
 });
 
 test('linked image viewers omit operation tutorials in normal and enlarged views', async t => {
@@ -1028,10 +1066,11 @@ test('dragging the workflow background pans both axes without moving the toolbar
 test('workflow image downloads the full tree as PNG or SVG, independently of Play', async t => {
   const {page, requests} = await openFixture(t, {width:900,height:700}, state => {
     state.nodes[2].title = '积分 <α> & β';
+    state.nodes[2].checkpoint = true;
     state.nodes[4].block_id = 'cross_branch_compare';
     state.nodes[4].params_values.ref_node_ids = ['integrate'];
     state.nodes[4].status = 'pending';
-    state.nodes.push({...state.nodes[2], node_id:'out', block_id:'export_sink',
+    state.nodes.push({...state.nodes[2], node_id:'out', block_id:'export_sink', checkpoint:false,
       title:'终点', is_endpoint:true, input_ids:['compare'], figures:[]});
   });
   const button = page.getByRole('button', {name:'导出流程图'});
@@ -1077,6 +1116,8 @@ test('workflow image downloads the full tree as PNG or SVG, independently of Pla
   assert.equal(snapshot.dashedEdges, 2);
   for (const label of ['导入', '积分 <α> & β', '待执行', '终点']) assert.ok(snapshot.labels.includes(label), label);
   assert.match(svg.toString(), /&lt;α&gt; &amp; β/);
+  assert.equal(await tree.locator('.checkpoint-flag').count(),1);
+  assert.ok(!svg.toString().includes('⚑'));
   assert.equal(await tree.evaluate(el => el.scrollLeft), scroll);
   assert.deepEqual(requests.filter(([method]) => method !== 'GET'), [['PATCH', '/api/export/settings']]);
   await downloadWith(page.getByRole('button', {name:'▶ Play'}), 'EELS_Outputs.zip');
@@ -1507,9 +1548,122 @@ test('figure download errors restore buttons', async t => {
   assert.equal(downloads, 0);
 });
 
+test('released slots allow recipe checks, and live progress follows the executing node', async t => {
+  const {page} = await openFixture(t, undefined, state => {
+    const n = state.nodes[1]; n.released = true; n.can_export = false; n.consumed = ['root'];
+    n.figures = [{...n.figures[0],historical:true,png_bytes:1024,data_bytes:1048576}];
+  });
+  assert.equal(await page.locator('.is-released .workflow-node[data-node-id="align"]').count(),1);
+  assert.ok(await page.locator('.figure-image-download').isDisabled());
+  assert.ok(await page.locator('.figure-data-download').isDisabled());
+  assert.match(await page.locator('.fig-toolbar').innerText(),/1\.0 MiB/);
+  await page.locator('.fig-toolbar input[data-target="image"]').check();
+  await page.waitForSelector('.workflow-edge.is-unread');
+  const stroke = c => page.locator('.workflow-edge.'+c+' .edge-line').first().evaluate(p => getComputedStyle(p).stroke);
+  assert.notEqual(await stroke('is-unread'), await stroke('is-consumed'));
+  assert.equal(await page.locator('.edge-current').count(), 0);
+  const wait = Promise.withResolvers();
+  await page.route('**/api/play', async route => {
+    await wait.promise; await route.fallback();
+  });
+  await page.route('**/api/workflow/progress', route => route.fulfill({json:{progress:{
+    current:'partition',nodes:[{node_id:'root',parent_id:null,title:'起点',released:true},
+      {node_id:'partition',parent_id:'root',title:'分区',consumed:['root']}]}}}));
+  await page.locator('#btn-play').click();
+  try {
+    await page.locator('#card-partition').waitFor();
+    assert.ok(await page.locator('.is-running [data-node-id="partition"]').isVisible());
+    assert.equal(await page.locator('.workflow-edge.is-consumed').count(),1);
+    const pulse = page.locator('.workflow-edge[data-from="root"][data-to="partition"] .edge-current');
+    const flow = await pulse.evaluate(p => {
+      const animation = p.getAnimations()[0];
+      const style = getComputedStyle(p);
+      return { dash: style.strokeDasharray.split(',').map(parseFloat), width: parseFloat(style.strokeWidth),
+        offsets: animation.effect.getKeyframes().map(frame => parseFloat(frame.strokeDashoffset)),
+        duration: animation.effect.getTiming().duration, iterations: animation.effect.getTiming().iterations };
+    });
+    assert.equal(flow.dash.length, 2); // One dash and one gap, repeated uniformly along the path.
+    assert.ok(flow.dash[0] > 2 * flow.width && flow.dash[1] > flow.width);
+    assert.deepEqual(flow.offsets, [0, -(flow.dash[0] + flow.dash[1])]);
+    assert.ok(flow.duration < 150);
+    assert.equal(flow.iterations, Infinity);
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.deepEqual(await pulse.evaluate(p => {
+      const style = getComputedStyle(p);
+      return [parseFloat(style.strokeDashoffset), style.strokeDasharray];
+    }), [0, 'none']);
+  } finally { wait.resolve(); }
+  await page.waitForFunction(() => !document.querySelector('.workspace').inert);
+});
+
+test('manual execution starts current before polling and drains the same streaks without restarting', async t => {
+  const {page} = await openFixture(t);
+  const wait = Promise.withResolvers();
+  let executions = 0;
+  await page.route('**/api/nodes/align/execute', async route => {
+    executions++;
+    await wait.promise;
+    const state = fixture();
+    state.nodes.push({...state.nodes[2], node_id:'new-branch', title:'新后继'});
+    await route.fulfill({json:{state, update:{recomputed_nodes:['align'], skipped:{}}}});
+  });
+  await page.route('**/api/workflow/progress', route => route.fulfill({json:{progress:null}}));
+  const selector = '.workflow-edge[data-from="root"][data-to="align"] .edge-current';
+  const pulse = page.locator(selector);
+  try {
+    await page.locator('.btn-execute').click();
+    assert.equal(await pulse.evaluate(p => p.getAnimations()[0].effect.getTiming().iterations), Infinity);
+    assert.equal(await page.locator('.workflow-edge:not([data-to="align"]) .edge-current, .is-running').count(), 0);
+    const preserved = await pulse.evaluate((p, selector) => {
+      const loop = p.getAnimations()[0];
+      loop.pause();
+      loop.currentTime = loop.effect.getTiming().duration * .75;
+      const pitch = getComputedStyle(p).strokeDasharray.split(',').map(parseFloat).reduce((a, b) => a + b);
+      layoutWorkflow();
+      const observer = new MutationObserver(() => {
+        if (p.classList.contains('is-flowing')) return;
+        observer.disconnect();
+        const tail = p.getAnimations()[0];
+        window.currentDrain = { same: document.querySelector(selector) === p,
+          offsets: tail.effect.getKeyframes().map(frame => parseFloat(frame.strokeDashoffset)),
+          iterations: tail.effect.getTiming().iterations, length: p.getTotalLength(), pitch };
+      });
+      observer.observe(p, {attributes:true, attributeFilter:['class']});
+      return document.querySelector(selector) === p && p.getAnimations()[0] === loop;
+    }, selector);
+    assert.equal(preserved, true);
+  } finally { wait.resolve(); }
+  const tail = await (await page.waitForFunction(() => window.currentDrain)).jsonValue();
+  assert.ok(tail.same);
+  assert.ok(Math.abs(tail.offsets[0] - tail.pitch * .25) < .01); // Retains the partially visible source dash.
+  assert.ok(tail.offsets[1] < -tail.length);
+  assert.equal(tail.iterations, 1);
+  await page.locator('.workflow-edge[data-from="align"][data-to="new-branch"]').waitFor({state:'attached'});
+  await pulse.waitFor({state:'detached'});
+  assert.equal(await page.locator('.edge-current').count(), 0);
+  assert.equal(executions, 1);
+});
+
+test('release action is only shown for an eligible resident leaf and keeps its recipe', async t => {
+  const {page} = await openFixture(t, undefined, state => { state.nodes[2].can_release = true; });
+  const button = page.getByRole('button', {name:'释放当前块'});
+  assert.equal(await button.count(), 0);
+  await page.locator('.workflow-node[data-node-id="integrate"]').click();
+  await page.route('**/api/nodes/integrate/release', async route => {
+    assert.equal(route.request().method(),'POST');
+    const state = fixture();
+    Object.assign(state.nodes[2], {released:true,can_release:false,can_export:false});
+    await route.fulfill({json:{state}});
+  });
+  await button.click();
+  await page.waitForSelector('.is-released [data-node-id="integrate"]');
+  assert.equal(await button.count(), 0);
+  assert.equal(await page.locator('.workflow-node-card').count(),5);
+});
+
 test('global Play publishes pending nodes without a terminal or download', async t => {
   const {page,requests} = await openFixture(t, undefined, state => {
-    state.nodes.forEach(n => Object.assign(n, {pending:true,status:'pending',status_reason:'待执行'}));
+    state.nodes.forEach(n => { Object.assign(n, {pending:true,status:'pending',status_reason:'待执行'}); n.figures.forEach(f => f.checked=false); });
   });
   let downloads = 0;
   page.on('download', () => downloads++);

@@ -245,8 +245,9 @@ class WorkflowBlockTests(unittest.TestCase):
         extra = f"{part.node_id}_area_3"
         valid = f"{part.node_id}_area_1"
         child = self.engine.add_child_block(extra, "eels_spatial_integrate")
-        with self.assertRaisesRegex(ValueError, "有效 area"):
-            self.engine.delete_subtree(valid)
+        self.engine.delete_subtree(valid)
+        self.assertEqual(part.params["n_regions"], 3)
+        self.assertNotIn(valid, self.engine.nodes)
         self.engine.update_node_params(part.node_id, {"n_regions": 2})
         ui = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == extra)
         self.assertTrue(ui["can_delete"])
@@ -258,6 +259,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertNotIn(extra, self.engine.nodes)
         self.engine.update_node_params(part.node_id, {"n_regions": 3})
         self.assertIn(extra, self.engine.nodes)
+        self.assertNotIn(valid, self.engine.nodes)  # explicit active-port suppression survives recompute
         self.assertNotIn(child.node_id, self.engine.nodes)
 
     def test_insert_parent_edge_preserves_sibling_identity_settings_and_cached_output(self):

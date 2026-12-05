@@ -10,7 +10,7 @@ description: Author, verify, and promote modular STEM-EELS Scratch blocks or com
 - `pkt.data`: 主科学数组（显式科学算子沿用 `float64`；原始 NPY/实数 DM4 导入可为只读原 dtype 映射，大数值结果也可由临时磁盘支持；普通积木仍接收 float64，分块提升须单独验证），缺测/越界支持域严格用 `np.nan` 表示
 - `pkt.axis_values("E")`: 获取指定轴的一维物理坐标数组（自动应用 `offset` 与 `scale`）
 - `pkt.axis_label("E")`: 带单位的标准坐标轴标签
-- `pkt.haadf`: 同谱配对 HAADF 二维数组（可能为 `None`）
+- `pkt.haadf`: 同谱配对 HAADF（可能为 `None`、扫描线、二维图或逐帧图）。用命名伴随网格判断是否应同步操作；二维扫描 HAADF 没有 q 轴，沿 q 积分不应丢图或重复累加。
 - `pkt.masks`: 空间分区布尔掩膜字典
 - `pkt.series`: 多条命名一维谱字典 `dict[str, np.ndarray]`
 - `pkt.advisor_hints`: 上游 AI 直觉参谋注入的推荐参数字典
@@ -45,6 +45,8 @@ BLOCK_SPEC = BlockDefinition(
 )
 ```
 
+**新块的显示契约：**默认用 `workbench/spectrum_preview.py:preview_mode` 按**输出包**决定局部谱布局，浏览器和联动导出共用此判据。2D 同网格 HAADF 用十字，1D 用强度–位置曲线和竖线；无匹配图用命名索引。普通结果有 q 显示局部 q–E，否则为强度–E；拟合单独查看原谱、背景和有符号残差。不要为了主预览隐式积分、展平位置或用区外缺测冒充零。领域诊断按需在 render 中加图，专有视图可在 BlockDefinition 声明 `show_local_eels=False`；联动查看/导出不得依赖已释放的上游。具体示例见 README「按输出维度显示 EELS」。
+
 ## 3. 当前已注册正式积木清单
 
 界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
@@ -61,6 +63,7 @@ BLOCK_SPEC = BlockDefinition(
 - `spectrum_stitch` (拼谱, `integrate`): 主谱 + `ref_node_id`；手动拖第二谱的能移/正倍率及接缝，自动在共同实测区间最小化均谱密度差。无重叠仅对照、暂停下游；成功时按通道份额拼接到较粗等距轴。见 `docs/stitch_thickness_normalize.md`。
 - `spectrum_normalize` (归一化, `integrate`): 原谱积分/峰高/拟合背景积分，指定 eV 窗或全谱；背景同步缩放，非法分母整谱 NaN。
 - `logratio_thickness` (测厚, `physics`): 完整已校零低损谱、显式零峰半宽与可选总窗；有限带表观 t/λ 或给定 λ 的条件 nm，只移除 E 轴。
+- `eels_image_clip` / `eels_image_partition`（图像处理）：在输入命名轴上手动拖线；前者可逐轴保留半开区间，后者沿一轴切为连续的独立 area；不自动寻边，不聚合。入口：`workbench/scratch_blocks/eels_image_clip.py`、`workbench/scratch_blocks/eels_image_partition.py`。
 - `energy_window_map` (能量窗积分衬度图, 分类 `integrate`): 部分通道覆盖积分实时滑块成图
 - `auto_partition` (分区, 分类 `partition`): 只用共同有效像素；衬度/位置/谱形判据，默认四邻接，可关闭联通或限制为单方向直线。手动可拖线、加线或画闭合区域；不可行几何须提示暂停。2–5 个独立 area，旧配方仍可载入。
 - `partition_area` (area 1…n, 分类 `partition`): 引擎管理的区域输出端口，保留命名轴、区外 NaN，自动裁去全 NaN 行列；不可手工随意挂接；减少分区数后允许确认删除多余 area 及依赖，固定输出端口连线不可插入处理步骤。定义：`workbench/scratch_blocks/partition_area.py`

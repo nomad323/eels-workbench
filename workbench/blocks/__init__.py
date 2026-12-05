@@ -18,6 +18,9 @@ def load_builtin_blocks() -> None:
     register_block(stack)
     register_block(crop)
     register_block(pooling)
+    from ..scratch_blocks import eels_image_clip, eels_image_partition
+    register_block(eels_image_clip.BLOCK_SPEC)
+    register_block(eels_image_partition.BLOCK_SPEC)
     from ..scratch_blocks.q_balance_scan import BLOCK_SPEC as q_balance_scan
     register_block(q_balance_scan)
     from ..scratch_blocks import spectrum_stitch, logratio_thickness, spectrum_normalize

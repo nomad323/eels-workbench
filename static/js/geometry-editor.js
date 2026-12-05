@@ -18,6 +18,7 @@ window.GeometryEditor = {create(node, commit) {
       const res = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/geometry-editor`,{signal:abort.signal});
       const data = await res.json(); if (!res.ok) throw Error(data.detail || res.statusText);
       if (!box.isConnected) return;
+      if (['eels_image_clip','eels_image_partition'].includes(node.block_id)) { ImageLineEditor(box,msg,bar,node,data,commit); return; }
       const [h,w] = data.shape, k = Number(p.n_regions), vertical = p.direction === 'vertical';
       const bands = p.one_direction;
       const ranges = (data.grid || []).map(c => {

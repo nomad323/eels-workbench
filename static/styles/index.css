@@ -718,6 +718,31 @@ input[type="range"] { width: 100%; min-height: 18px; accent-color: var(--brand-p
 .export-selection-summary { padding: 6px; margin: 0; font-size: 12px; }
 
 .fig-toolbar { container-type: inline-size; }
+.export-size { font-size: .68rem; white-space: nowrap; color: #475569; }
+.workflow-node-card.is-released { filter: grayscale(1); background: #e5e7eb; color: #52525b; }
+.workflow-edge.is-consumed .edge-line { stroke: #a1a1aa; opacity: .7; }
+.workflow-edge.is-consumed .connection-port { fill: #a1a1aa; }
+.workflow-edge.is-unread .edge-line { stroke: #387fba; opacity: .92; }
+.workflow-edge.is-unread.comparison-link .edge-line, .workflow-edge.is-unread.reference .edge-line { stroke: #b45309; }
+.workflow-edge.is-unread.collector.is-paused .edge-line { opacity: .45; }
+.workflow-edge .edge-current {
+  fill: none; stroke: #0891b2; stroke-width: 2.6; stroke-linecap: round;
+  pointer-events: none; filter: drop-shadow(0 0 2px #22d3ee);
+}
+.workflow-edge .edge-current.is-flowing { stroke-dasharray: var(--current-dashes); }
+.workflow-node-card.is-running {
+  outline: 2px solid #0891b2; outline-offset: 2px; box-shadow: 0 0 9px #22d3ee99;
+  animation: circuit-pulse 1.6s ease-in-out infinite alternate;
+}
+@keyframes circuit-pulse { to { box-shadow: 0 0 0 4px #22d3ee28, 0 0 15px #0891b299; } }
+@media (prefers-reduced-motion: reduce) {
+  .workflow-edge .edge-current.is-flowing { stroke-dasharray: none; stroke-dashoffset: 0 !important; }
+  .workflow-edge .edge-current:not(.is-flowing) { display: none; }
+  .workflow-node-card.is-running { animation: none; }
+}
+.checkpoint-flag { color: #c81e36; font-size: .85rem; }
+.figure-stage .historical-output { align-self: center; text-align: center; }
+
 @container (max-width: 245px) {
   .figure-export-group:not([data-target="ppt"]) .fig-check-label span { display: none; }
   .figure-export-group { gap: 2px; }

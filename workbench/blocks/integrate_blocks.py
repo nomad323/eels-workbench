@@ -6,7 +6,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
-from ..kernels.large_arrays import copy_output, float64_input, reduce_array
+from ..kernels.large_arrays import float64_input, reduce_array
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -44,34 +44,37 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
     work = pkt.data[tuple(slicer)]
     reduced = strict_axis_sum(work, sum_axes, mode=agg_mode)
     remaining = [ax for ax in pkt.axes if ax not in chosen]
-    # Companions on the same non-E grid follow cropping and spatial projection.
-    spatial_shape = tuple(pkt.data.shape[i] for i in non_e)
-    spatial_slices = tuple(slicer[i] for i in non_e)
-    project_axes = tuple(j for j, i in enumerate(non_e) if pkt.axes[i] in chosen)
-    haadf = pkt.haadf
-    masks = dict(pkt.masks)
+    # Project each companion on its own named grid. A scan HAADF has no q
+    # dimension; consuming q must neither discard it nor sum it q.size times.
+    from ..scratch_blocks.spatial_crop import companion_axes
     warnings = list(pkt.warnings)
     meta = dict(pkt.meta)
-    spatial_changed = bool(project_axes) or any(s.start is not None for s in spatial_slices)
-    if haadf is not None and haadf.shape != spatial_shape and spatial_changed:
-        meta["unmapped_haadf"] = float64_input(haadf)
-        haadf = None
-        warnings.append("积分后无法将 HAADF 映射到当前网格；原图保留在上游及元数据，不作为已同步投影的图像。")
-    if haadf is not None and haadf.shape == spatial_shape:
-        haadf = haadf[spatial_slices]
-        if project_axes:
-            haadf = strict_axis_sum(haadf, project_axes, mode=agg_mode)
+    changed = any(pkt.axes[i] in chosen or slicer[i] != slice(None) for i in non_e)
+
+    def project(array, name, *, mask=False):
+        if array is None or not changed:
+            return array
+        try:
+            axes = companion_axes(pkt, array, name)
+        except ValueError:
+            if mask:
+                meta["unmapped_masks"] = {**meta.get("unmapped_masks", {}), name: array}
+            else:
+                meta["unmapped_haadf"] = array
+            warnings.append(f"{name} 网格不匹配，原值保留在上游及元数据，未作投影。")
+            return None
+        view = array[tuple(slicer[pkt.axes.index(a)] for a in axes)]
+        reduce = tuple(i for i, a in enumerate(axes) if a in chosen)
+        if not reduce:
+            return view
+        result = np.any(view, axis=reduce) if mask else strict_axis_sum(view, reduce, mode=agg_mode)
+        return np.asarray(result)  # preserve even the scalar; it is not a position map
+
+    haadf = project(pkt.haadf, "HAADF")
     if haadf is not None:
         haadf = float64_input(haadf)
-    for name, mask in list(masks.items()):
-        if mask.shape == spatial_shape:
-            projected = mask[spatial_slices]
-            masks[name] = np.any(projected, axis=project_axes) if project_axes else copy_output(projected, bool)
-        elif spatial_changed:
-            meta.setdefault("unmapped_masks", {})
-            meta["unmapped_masks"] = {**meta["unmapped_masks"], name: mask}
-            masks.pop(name)
-            warnings.append(f"掩膜 {name} 网格不匹配，保留在上游及元数据，未作投影。")
+    masks = {name: out for name, mask in pkt.masks.items()
+             if (out := project(mask, name, mask=True)) is not None}
     background = pkt.background
     if background is not None and background.shape == pkt.data.shape:
         cropped = background[tuple(slicer)]
@@ -114,7 +117,7 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
                                 local_origin=pkt.modality == 'HAADF' and {x_axis, y_axis} <= {'x', 'y', 'z'})
     metrics = {"输出维度": str(pkt.axes)}
     if pkt.data.ndim > 2:
-        metrics["预览"] = "仅显示二维均值投影，科学数据保留所有未勾选轴"
+        metrics["预览"] = "按位置查看局部 EELS；静态图为二维均值投影" if "E" in pkt.axes else "二维均值投影"
     return [fig], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
