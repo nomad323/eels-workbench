@@ -215,6 +215,16 @@ def dataset_catalog(directory=None):
     return list(engine.datasets.values())
 
 
+def batch_datasets():
+    """Registered session sources at any upload depth, one per acquisition file; the active selection wins."""
+    with engine._lock:
+        unique = {}
+        for item in (*dataset_catalog(), engine.active_dataset):
+            if item is not None:
+                unique[item.eels_path.resolve()] = item  # a later selection of a file keeps its first position
+        return list(unique.values())
+
+
 def session_directory():
     if DATA_DIR is None:
         raise HTTPException(status_code=503, detail="临时导入会话尚未启动")
@@ -832,7 +842,7 @@ def api_play(req: ExecutionReq | None = None) -> Response:
         # partial-success ZIP, whole-ZIP heap buffer, or project output file.
         with tempfile.NamedTemporaryFile(dir=directory, prefix='.play-', suffix='.tmp', delete=False) as fp:
             path = Path(fp.name)
-            build_workflow_exports(engine, scan_synchronized_directory(directory), destination=fp, priority=priority)
+            build_workflow_exports(engine, batch_datasets(), destination=fp, priority=priority)
         reclaim_checkpoint_uploads()
         return _SessionDownload(path, media_type='application/zip', filename='EELS_Outputs.zip')
     except Exception as exc:
