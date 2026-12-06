@@ -98,9 +98,11 @@ class FrameStackTests(unittest.TestCase):
                          coords={'E': AxisCoord(.1, -2., 'eV')})
         match = dict(sample_dy=0., sample_dx=.5, highpass_ncc=.99, search_boundary=False)
         with patch('workbench.scratch_blocks.frame_stack.register_2d', return_value=match):
-            out = _stack_packet(pkt, {}, {})
+            out_voigt = _stack_packet(pkt, {}, {})
+            out = _stack_packet(pkt, {'zlp_method': 'cross_correlation'}, {})
         moving = .5 * (mov[4] + mov[5])
         expected = ref[4] + np.interp(e + delta, e, moving, left=np.nan, right=np.nan)
+        np.testing.assert_allclose(out_voigt.data[4], expected, rtol=5e-3, atol=0.2)
         np.testing.assert_allclose(out.data[4], expected, atol=1e-10)
         self.assertTrue(np.isnan(out.data[-1]).all())
 
@@ -119,11 +121,13 @@ class FrameStackTests(unittest.TestCase):
         image = np.tile(np.random.default_rng(8).normal(size=10), (2, 1))
         pkt = DataPacket('islands', axes=['t', 'x', 'q', 'E'], data=data, haadf=image,
                          coords={'E': AxisCoord(.01, -.2, 'eV')})
-        out = _stack_packet(pkt, {'max_shift': 0}, {})
+        out = _stack_packet(pkt, {'max_shift': 0, 'zlp_method': 'cross_correlation'}, {})
         info = out.meta['frame_stack']['zlp_alignment']
         self.assertEqual(info['method'], 'located_zlp_band_ncc')
         self.assertEqual(info['valid_per_frame'], [20, 20])
         self.assertGreater(info['min_accepted_ncc_per_frame'][1], .99)
+        fb = _stack_packet(pkt, {'max_shift': 0, 'zlp_ncc_fallback': True}, {})
+        np.testing.assert_array_equal(fb.data, out.data)
         for q in range(2):
             expected = np.full(41, np.nan)
             expected[sites] = r + m
@@ -459,6 +463,8 @@ class FrameStackTests(unittest.TestCase):
             self.assertEqual(engine.export_recipe_dict(), before)
             self.assertIs(engine.cached_packets[node.node_id], output)
             self.assertFalse(list(engine.recipes_dir.iterdir()))
+            engine.clear_session()
+            del source, node, output, engine
 
     def test_engine_catalog_schema_native_input_replay_and_downstream_recompute(self):
         load_builtin_blocks()

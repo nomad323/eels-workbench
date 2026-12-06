@@ -9,6 +9,8 @@ from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
 from ..kernels.large_arrays import float64_input, reduce_array
 from ..packet import DataPacket
 from .. import registered_sum
+from .. import spectral_registration as reg
+from ..kernels import zlp_distribution as zdist
 from ..plotting import make_image_figure, make_spectra_figure
 
 
@@ -45,8 +47,9 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
         if agg_mode not in ('mean_valid', 'sum_valid'):
             raise ValueError('配准积分仅支持有效通道求和或平均')
         q_roi = slicer[pkt.axes.index('q')] if 'q' in pkt.axes else slice(None)
-        if pkt.haadf is None:
-            raise ValueError('配准积分需要同网格 HAADF，普通积分可关闭配准。')
+        method_choice = str(params.get('zlp_method', 'voigt_mle'))
+        if pkt.haadf is None and method_choice == 'cross_correlation':
+            raise ValueError('互相关配准积分需要同网格 HAADF；可切换为 Pseudo-Voigt 分布配准或关闭配准。')
         from ..scratch_blocks.spatial_crop import transform_companions
         from ..scratch_blocks.frame_stack import _stack_packet
         # Position/time cuts select members first; q cuts are on the reference
@@ -62,16 +65,113 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
             if not chosen and q_roi == slice(None):
                 return pkt.copy_with(provenance=pkt.provenance + [f'integrate_t_{agg_mode}'])
         if not any(a in ('x','y','z') and pkt.data.shape[pkt.axes.index(a)] > 1 for a in chosen):
-            follow = {**params, 'axes':chosen, 'register_members':False}
+            follow = {**params, 'axes':chosen, 'register_members': bool('q' in chosen and method_choice == 'voigt_mle')}
             if 'q' not in pkt.axes:
                 follow.update(subrange_lo_pct=0, subrange_hi_pct=100)
             return _compute_spatial_integrate(pkt, follow, _ctx)
+        cfg = reg.settings(pkt, params)
         factors = {a:pkt.data.shape[pkt.axes.index(a)] for a in chosen if a in ('x','y','z')}
-        out = registered_sum.reduce_groups(pkt, factors, set(chosen), q_roi, agg_mode, params, coords)
+        smile_q = ('q' in chosen and 'q' in pkt.axes and cfg['method'] == 'voigt_mle'
+                   and cfg['q_smile_deg'] > 0 and pkt.data.shape[pkt.axes.index('q')] >= 4)
+        drop_first = set(chosen) - ({'q'} if smile_q else set())
+        if smile_q and agg_mode == 'mean_valid':
+            # Keep agg_mode='mean_valid' so companion HAADF averages over spatial members,
+            # while recovering exact (q, E) totals via per-bin member counts.
+            out, member_weights = registered_sum.reduce_groups(
+                pkt, factors, drop_first, slice(None), agg_mode, params, coords, return_counts=True,
+            )
+        else:
+            out = registered_sum.reduce_groups(pkt, factors, drop_first, slice(None) if smile_q else q_roi, agg_mode, params, coords)
+            member_weights = None
+        if smile_q and 'q' in out.axes:
+            s_mean, _, smile_info = zdist.straighten_packet_q_smile(
+                out.data, None, out.axes, 0, out.data.shape[out.axes.index('E')],
+                seed_ch=float(cfg['center']), poly_deg=cfg['q_smile_deg'], bf_fraction=min(cfg['bf_fraction'], .08),
+                min_channels=cfg['ncc']['min_channels'], detection_snr=float(cfg['detection_snr']),
+                fit_fwhm_factor=cfg['fit_fwhm_factor'], auto_desaturate=cfg['auto_desaturate'],
+                sat_threshold=cfg['sat_threshold'], max_shift_ch=float(min(cfg['ncc']['limit'], 50)),
+            )
+            q_ax = out.axes.index('q')
+            q_sl = [slice(None)] * out.data.ndim
+            q_sl[q_ax] = q_roi
+            weighted_sum = out.data * member_weights if member_weights is not None else out.data
+            weighted_bg = (out.background * member_weights if (out.background is not None and member_weights is not None)
+                           else out.background)
+            if smile_info.get('applied'):
+                s_data, s_bg, _ = zdist.straighten_packet_q_smile(
+                    weighted_sum, weighted_bg, out.axes, 0, out.data.shape[out.axes.index('E')],
+                    seed_ch=float(cfg['center']), poly_deg=cfg['q_smile_deg'], bf_fraction=min(cfg['bf_fraction'], .08),
+                    min_channels=cfg['ncc']['min_channels'], detection_snr=float(cfg['detection_snr']),
+                    fit_fwhm_factor=cfg['fit_fwhm_factor'], auto_desaturate=cfg['auto_desaturate'],
+                    sat_threshold=cfg['sat_threshold'], max_shift_ch=float(min(cfg['ncc']['limit'], 50)),
+                )
+                if member_weights is not None:
+                    s_w, _, _ = zdist.straighten_packet_q_smile(
+                        member_weights, None, out.axes, 0, out.data.shape[out.axes.index('E')],
+                        seed_ch=float(cfg['center']), poly_deg=cfg['q_smile_deg'], bf_fraction=min(cfg['bf_fraction'], .08),
+                        min_channels=cfg['ncc']['min_channels'], detection_snr=float(cfg['detection_snr']),
+                        fit_fwhm_factor=cfg['fit_fwhm_factor'], auto_desaturate=cfg['auto_desaturate'],
+                        sat_threshold=cfg['sat_threshold'], max_shift_ch=float(min(cfg['ncc']['limit'], 50)),
+                    )
+                    member_weights = np.where(np.isfinite(s_w) & np.isfinite(s_data), s_w, 0.0)
+            else:
+                s_data, s_bg = weighted_sum, weighted_bg
+            if member_weights is not None:
+                sub_d = s_data[tuple(q_sl)]
+                sub_w = np.where(np.isfinite(sub_d), member_weights[tuple(q_sl)], 0.0)
+                num_d = strict_axis_sum(np.where(sub_w > 0, sub_d, np.nan), (q_ax,), mode='sum_valid')
+                den_w = strict_axis_sum(np.where(sub_w > 0, sub_w, np.nan), (q_ax,), mode='sum_valid')
+                red_data = np.divide(num_d, den_w, out=np.full_like(num_d, np.nan), where=np.isfinite(den_w) & (den_w > 0))
+                if s_bg is not None:
+                    sub_b = s_bg[tuple(q_sl)]
+                    wb = np.where(np.isfinite(sub_b), member_weights[tuple(q_sl)], 0.0)
+                    num_b = strict_axis_sum(np.where(wb > 0, sub_b, np.nan), (q_ax,), mode='sum_valid')
+                    den_b = strict_axis_sum(np.where(wb > 0, wb, np.nan), (q_ax,), mode='sum_valid')
+                    red_bg = np.divide(num_b, den_b, out=np.full_like(num_b, np.nan), where=np.isfinite(den_b) & (den_b > 0))
+                else:
+                    red_bg = None
+            else:
+                red_data = strict_axis_sum(s_data[tuple(q_sl)], (q_ax,), mode=agg_mode)
+                red_bg = strict_axis_sum(s_bg[tuple(q_sl)], (q_ax,), mode=agg_mode) if s_bg is not None else None
+            from ..scratch_blocks.spatial_crop import companion_axes as _comp_axes
+            new_masks = {}
+            for m_name, m_arr in out.masks.items():
+                m_axes = _comp_axes(out, m_arr, m_name)
+                if 'q' in m_axes:
+                    mq = m_axes.index('q')
+                    msl = [slice(None)] * m_arr.ndim
+                    msl[mq] = q_roi
+                    new_masks[m_name] = np.asarray(np.any(m_arr[tuple(msl)], axis=mq))
+                else:
+                    new_masks[m_name] = m_arr
+            rem_axes = [ax for ax in out.axes if ax != 'q']
+            reg_meta = {**out.meta['registered_sum'], 'q_smile_correction': smile_info}
+            out = out.copy_with(
+                data=red_data, background=red_bg, axes=rem_axes,
+                coords={ax: out.coords[ax] for ax in rem_axes if ax in out.coords},
+                masks=new_masks, meta={**out.meta, 'registered_sum': reg_meta},
+            )
         out.kind = "spectrum_1d" if out.axes == ["E"] else "image_2d" if "E" not in out.axes else "eels_cube"
         if out.axes == ['E']:
             out.series = {f"积分谱 ({pkt.sample_id})": out.data}
         return out
+
+    q_smile_meta = None
+    if (registered_sum.enabled(params) and chosen == ['q'] and pkt.axes == ['q', 'E']
+            and str(params.get('zlp_method', 'voigt_mle')) == 'voigt_mle'
+            and pkt.data.shape[pkt.axes.index('q')] >= 4):
+        cfg = reg.settings(pkt, params)
+        if cfg['q_smile_deg'] > 0:
+            s_data, s_bg, smile_info = zdist.straighten_packet_q_smile(
+                pkt.data, pkt.background, pkt.axes, 0, pkt.data.shape[pkt.axes.index('E')],
+                seed_ch=float(cfg['center']), poly_deg=cfg['q_smile_deg'], bf_fraction=min(cfg['bf_fraction'], .08),
+                min_channels=cfg['ncc']['min_channels'], detection_snr=float(cfg['detection_snr']),
+                fit_fwhm_factor=cfg['fit_fwhm_factor'], auto_desaturate=cfg['auto_desaturate'],
+                sat_threshold=cfg['sat_threshold'], max_shift_ch=float(min(cfg['ncc']['limit'], 50)),
+            )
+            if smile_info.get('applied'):
+                pkt = pkt.copy_with(data=s_data, background=s_bg)
+                q_smile_meta = smile_info
     sum_axes = tuple(pkt.axes.index(ax) for ax in chosen)
     work = pkt.data[tuple(slicer)]
     reduced = strict_axis_sum(work, sum_axes, mode=agg_mode)
@@ -111,6 +211,8 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
     if background is not None and background.shape == pkt.data.shape:
         cropped = background[tuple(slicer)]
         background = strict_axis_sum(cropped, sum_axes, mode=agg_mode)
+    if q_smile_meta is not None:
+        meta["q_smile_correction"] = q_smile_meta
     return pkt.copy_with(
         kind="spectrum_1d" if remaining == ["E"] else "image_2d" if "E" not in remaining else "eels_cube",
         axes=remaining, data=reduced, coords={ax: coords[ax] for ax in remaining if ax in coords},
@@ -148,6 +250,14 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
                                 x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh",
                                 local_origin=pkt.modality == 'HAADF' and {x_axis, y_axis} <= {'x', 'y', 'z'})
     metrics = {"输出维度": str(pkt.axes)}
+    if "registered_sum" in pkt.meta:
+        rs = pkt.meta["registered_sum"]
+        metrics["ZLP 配准"] = "Pseudo-Voigt 泊松最大似然 + 4D 解耦" if rs.get("method") == "voigt_poisson_mle_4d" else "局部互相关 (备用)"
+        metrics["已配准成员数"] = rs.get("matched", 0)
+        if rs.get("q_smile_correction", {}).get("applied"):
+            metrics["q 非等色弯曲校正 (ch)"] = round(rs["q_smile_correction"]["ptp_shift_ch"], 3)
+    elif pkt.meta.get("q_smile_correction", {}).get("applied"):
+        metrics["q 非等色弯曲校正 (ch)"] = round(pkt.meta["q_smile_correction"]["ptp_shift_ch"], 3)
     if pkt.data.ndim > 2:
         metrics["预览"] = "按位置查看局部 EELS；静态图为二维均值投影" if "E" in pkt.axes else "二维均值投影"
     return [fig], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
@@ -158,7 +268,7 @@ register_block(
         block_id="eels_spatial_integrate",
         title="积分",
         category="integrate",
-        summary="沿选定空间/动量轴 (如维度 1,2 全积分，或仅单轴线扫/选定 q 区间) 求平均谱或总和谱",
+        summary="沿选定空间/动量轴求平均谱或总和谱；开启配准时默认采用 Pseudo-Voigt 泊松最大似然分布定心 + 4D 亮场解耦（及消 q 前非等色弯曲拉直），保留互相关为备用方法",
         produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
         requires_all_axes=["E"],
         requires_min_spatial_dims=0,

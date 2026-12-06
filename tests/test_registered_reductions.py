@@ -146,8 +146,10 @@ class RegisteredReductionTests(unittest.TestCase):
         q_only = integrate(pkt, {'register_members':True,'axes':['q']}, {})
         np.testing.assert_allclose(q_only.data, integrate(pkt,{'axes':['q']},{ }).data, equal_nan=True)
         self.assertNotIn('registered_sum', q_only.meta)
+        eels_only = integrate(pkt.copy_with(haadf=None), {'register_members':True,'axes':['x','q'],'subrange_hi_pct':50,'agg_mode':'mean_valid'}, {})
+        np.testing.assert_allclose(eels_only.data, out.data, atol=1e-12)
         with self.assertRaisesRegex(ValueError, 'HAADF'):
-            integrate(pkt.copy_with(haadf=None), {'register_members':True,'axes':['x']}, {})
+            integrate(pkt.copy_with(haadf=None), {'register_members':True,'zlp_method':'cross_correlation','axes':['x']}, {})
 
     def test_partition_means_use_exact_area_membership_and_keep_area_source(self):
         pkt, truth = line()

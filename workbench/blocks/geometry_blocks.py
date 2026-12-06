@@ -12,6 +12,7 @@ from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
 from ..scratch_blocks.spatial_crop import companion_axes, transformed_meta
 from ..kernels.spectral import align_energy, centers, mean_projection
+from ..kernels import zlp_distribution as zdist
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -231,9 +232,68 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     lo_ch = max(3, int(round(frac_lo * n_ch)))
     hi_ch = min(n_ch - 3, max(lo_ch + 4, int(round(frac_hi * n_ch))))
 
+    peak_method = str(params.get("peak_method", "log_quadratic"))
+    if peak_method not in ("log_quadratic", "voigt_4d", "voigt_mle", "cross_correlation"):
+        raise ValueError(f"未知寻峰算法: {peak_method}")
+
     e_axis = pkt.axes.index("E")
     spectra = np.moveaxis(pkt.data, e_axis, -1)
-    peak_ch, good = centers(spectra, lo_ch, hi_ch)
+    if peak_method == "log_quadratic":
+        peak_ch, good = centers(spectra, lo_ch, hi_ch)
+    elif peak_method == "voigt_mle":
+        flat = spectra.reshape(-1, n_ch)
+        p_flat = np.full(len(flat), np.nan, dtype=np.float64)
+        g_flat = np.zeros(len(flat), dtype=bool)
+        for idx in range(len(flat)):
+            fit = zdist.fit_zlp_voigt_1d(flat[idx], lo_ch, hi_ch)
+            if fit is not None:
+                p_flat[idx], g_flat[idx] = fit.center, True
+        peak_ch, good = p_flat.reshape(spectra.shape[:-1]), g_flat.reshape(spectra.shape[:-1])
+    elif peak_method == "voigt_4d":
+        non_e = [ax for ax in pkt.axes if ax != "E"]
+        if "q" in non_e and spectra.shape[non_e.index("q")] >= 4:
+            q_pos = non_e.index("q")
+            qe_front = np.moveaxis(spectra, q_pos, -2)
+            lead_shape = qe_front.shape[:-2]
+            nq = qe_front.shape[-2]
+            qe_mean = mean_projection(qe_front, keep=2)
+            smile_curve, _ = zdist.fit_q_smile_curve(qe_mean, lo_ch, hi_ch, poly_deg=2, bf_fraction=0.08)
+            p_qe = np.full(lead_shape + (nq,), np.nan, dtype=np.float64)
+            g_qe = np.zeros(lead_shape + (nq,), dtype=bool)
+            for pos in np.ndindex(lead_shape):
+                sl = qe_front[pos] - 0.0
+                # Compensate smile before pooling bright-field q rows at this exposure
+                if np.ptp(smile_curve) > 1e-6:
+                    sl = align_energy(sl, smile_curve, 0.0)
+                bf_tr, _, _ = zdist.pool_elastic_q(sl, lo_ch, hi_ch, bf_fraction=0.15)
+                fit = zdist.fit_zlp_voigt_1d(bf_tr, lo_ch, hi_ch)
+                if fit is not None:
+                    finite_rows = np.isfinite(qe_front[pos][:, lo_ch:hi_ch]).sum(axis=-1) >= 5
+                    p_qe[pos] = np.where(finite_rows, fit.center + smile_curve, np.nan)
+                    g_qe[pos] = finite_rows
+            peak_ch = np.moveaxis(p_qe, -1, q_pos)
+            good = np.moveaxis(g_qe, -1, q_pos)
+        else:
+            flat = spectra.reshape(-1, n_ch)
+            p_flat = np.full(len(flat), np.nan, dtype=np.float64)
+            g_flat = np.zeros(len(flat), dtype=bool)
+            for idx in range(len(flat)):
+                fit = zdist.fit_zlp_voigt_1d(flat[idx], lo_ch, hi_ch)
+                if fit is not None:
+                    p_flat[idx], g_flat[idx] = fit.center, True
+            peak_ch, good = p_flat.reshape(spectra.shape[:-1]), g_flat.reshape(spectra.shape[:-1])
+    else:
+        from ..kernels.spectral_ncc import match_windows
+        mean_spec = mean_projection(spectra)
+        ref_fit = zdist.fit_zlp_voigt_1d(mean_spec, lo_ch, hi_ch)
+        anchor_c = ref_fit.center if ref_fit is not None else float(lo_ch + int(np.nanargmax(mean_spec[lo_ch:hi_ch])))
+        flat = spectra.reshape(-1, n_ch)
+        win_ref = np.broadcast_to(mean_spec[lo_ch:hi_ch], (len(flat), hi_ch - lo_ch))
+        win_mov = flat[:, lo_ch:hi_ch]
+        lags, _ = match_windows(win_ref, win_mov, limit=max(1, (hi_ch - lo_ch) // 2), min_channels=5, min_overlap=0.35, min_ncc=0.2, subchannel=True)
+        good_f = np.isfinite(lags)
+        peak_ch = np.where(good_f, anchor_c + lags, np.nan).reshape(spectra.shape[:-1])
+        good = good_f.reshape(spectra.shape[:-1])
     if not np.any(good):
         raise ValueError("在当前搜索区间内未检测到信噪比达标的零损失峰/弹性峰，请调整搜索区间滑块")
 
@@ -346,6 +406,11 @@ register_block(
                 {"value": "auto", "label": "含标尺零点时本谱寻峰，否则等待绑定"},
                 {"value": "local", "label": "明确使用本谱寻峰"},
                 {"value": "binding", "label": "仅使用绑定参考"}]),
+            ParamSpec("peak_method", "寻峰与定心方法", kind="select", default="log_quadratic", options=[
+                {"value": "log_quadratic", "label": "七点对数二次寻峰 (默认)"},
+                {"value": "voigt_4d", "label": "Pseudo-Voigt 泊松最大似然 + 4D 解耦 (小会聚角推荐)"},
+                {"value": "voigt_mle", "label": "逐谱 Pseudo-Voigt 泊松最大似然拟合"},
+                {"value": "cross_correlation", "label": "局部谱带互相关 (备用)"}]),
             ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="只借用参考零峰能量位置，不拟合/缩放其背景；默认空值为本谱寻峰。"),
             ParamSpec("binding_max_shift", "绑定空间搜索范围 (px)", kind="number", default=10, min_val=0, step=1, advanced=True),
             ParamSpec("binding_min_ncc", "绑定最低 HAADF 相关性", kind="number", default=.2, min_val=0, max_val=1, advanced=True),

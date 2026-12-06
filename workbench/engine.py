@@ -1132,12 +1132,23 @@ class WorkbenchEngine(ForwardExecution):
                     if source_format and (result.packet.meta.get(source_format) != "dm4" or
                                           spec["name"] == "haadf_dm4_dataset" and result.packet.modality == "HAADF"):
                         spec["kind"] = "hidden"
-                if node.block_id in ('eels_spatial_integrate', 'spatial_pooling', 'auto_partition'):
+                if node.block_id in ('frame_stack', 'eels_spatial_integrate', 'spatial_pooling', 'auto_partition'):
                     name = spec['name']
                     temporal = name in ('reference_frame', 'max_shift')
-                    if name.startswith('zlp_') or name == 'q_max_shift_ch' or temporal:
-                        if not values.get('register_members') or (temporal and parent is not None and 't' not in parent.axes):
+                    zlp_enabled = values.get('align_zlp', True) if node.block_id == 'frame_stack' else values.get('register_members')
+                    if name.startswith('zlp_') or name == 'q_max_shift_ch' or (node.block_id != 'frame_stack' and temporal):
+                        if not zlp_enabled or (node.block_id != 'frame_stack' and temporal and parent is not None and 't' not in parent.axes):
                             spec['kind'] = 'hidden'
+                        else:
+                            z_method = values.get('zlp_method', 'voigt_mle')
+                            voigt_only = {'zlp_q_mode', 'zlp_bf_fraction', 'zlp_fit_fwhm_factor',
+                                          'zlp_auto_desaturate', 'zlp_sat_threshold', 'zlp_min_r2',
+                                          'zlp_q_smile_deg', 'zlp_ncc_fallback'}
+                            ncc_only = {'zlp_min_ncc', 'zlp_shared_ncc'}
+                            if z_method == 'cross_correlation' and name in voigt_only:
+                                spec['kind'] = 'hidden'
+                            elif z_method == 'voigt_mle' and name in ncc_only and not values.get('zlp_ncc_fallback'):
+                                spec['kind'] = 'hidden'
                 if node.block_id in ("frame_stack", "eels_spatial_integrate", "auto_partition") and spec["name"] == "reference_frame" and parent is not None and "t" in parent.axes:
                     spec["max_val"] = parent.data.shape[parent.axes.index("t")] - 1
                 if node.block_id in ("spatial_crop", "spatial_pooling") and parent is not None:

@@ -130,7 +130,7 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
             stats.add(out[key], 0)
             continue
         ref_match = reg.reference(ref, settings, overlap)
-        for lo, trace, _, _ in ref_match.groups.values():
+        for lo, trace, *_ in ref_match.groups.values():
             band_lo = lo if band_lo is None else min(band_lo, lo)
             band_hi = max(band_hi or 0, lo+len(trace))
         valid[reference] += ref_match.use.sum()
@@ -166,7 +166,9 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
             if bg is not None:
                 bg_out[key] /= len(shifts)
         stats.add(target, int(np.count_nonzero(np.isfinite(target))))
-    info = {"method": "located_zlp_band_ncc", "ncc_settings": ncc, "band_settings": settings,
+    method_id = "voigt_poisson_mle_4d" if settings.get("method", "voigt_mle") == "voigt_mle" else "located_zlp_band_ncc"
+    info = {"method": method_id, "zlp_method": settings.get("method", "voigt_mle"),
+            "q_mode": settings.get("q_mode", "shared"), "ncc_settings": ncc, "band_settings": settings,
             "reference_band_extent_ch": [band_lo, band_hi], "shared_position_shift_per_frame": shared.tolist(),
             "min_accepted_ncc_per_frame": [float(s) if np.isfinite(s) else None for s in lowest_ncc],
             "q_status": settings['q_status'], "q_limit": settings['q_limit'],
@@ -298,9 +300,9 @@ def _stack_packet(pkt, params, ctx):
         if zlp_info['q_status'] == 'too_short':
             warnings.append("叠谱：q 轴不足 4 个通道，无法辨认双向位移；仅做 E 配准，q 未校正。")
         if not stats.finite:
-            raise ValueError("叠谱：ZLP 匹配后没有共同有效的科学信号，请复核互相关窗、有效重叠、NCC 和能移范围；未退回未校正叠加。")
+            raise ValueError("叠谱：ZLP 匹配后没有共同有效的科学信号，请复核 ZLP 配准窗、信噪比、有效重叠或切换备用互相关；未退回未校正叠加。")
         if min(zlp_info["valid_per_frame"]) < zlp_info["overlap_spectra_per_frame"]:
-            warnings.append("叠谱：共同空间内部分 ZLP 谱对的互相关匹配失败（支持不足、低相关、歧义或能移超限），对应位置/q 的叠谱保留 NaN。")
+            warnings.append("叠谱：共同空间内部分 ZLP 谱对配准失败（支持不足、低信噪比/低相关、歧义或能移超限），对应位置/q 的叠谱保留 NaN。")
     else:
         data = _stack_array(pkt.data, pkt.axes, plane, shifts, mode, stats=stats)
         background = None if pkt.background is None else _stack_array(pkt.background, pkt.axes, plane, shifts, mode)
@@ -324,7 +326,9 @@ def _stack_packet(pkt, params, ctx):
         "zlp_alignment": zlp_info, "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
-    steps = (["frame_stack_local_zlp_ncc"] if zlp_info else []) + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"]
+    zlp_step = ("frame_stack_local_zlp_voigt_mle" if zlp_info and zlp_info["method"] == "voigt_poisson_mle_4d"
+                else "frame_stack_local_zlp_ncc")
+    steps = ([zlp_step] if zlp_info else []) + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"]
     return pkt.copy_with(data=data, axes=remaining, coords=coords,
         kind="eels_4d" if "q" in remaining and "E" in remaining else "eels_cube" if "E" in remaining else "image_2d",
         haadf=haadf, masks=masks, background=background, series={}, meta=meta,
@@ -368,8 +372,11 @@ def render(pkt, params, ctx):
         ranges = [r for r in zlp['q_range_per_frame'] if r is not None]
         if ranges:
             metrics["q 采样位移范围 (ch)"] = f"{min(r[0] for r in ranges):.3g} … {max(r[1] for r in ranges):.3g}"
-        metrics["ZLP 匹配"] = "自动定位 ZLP 带 + 局部匹配"
-        metrics["最低有效谱对 NCC"] = min(s for s in zlp["min_accepted_ncc_per_frame"] if s is not None)
+        is_voigt = zlp.get("method") == "voigt_poisson_mle_4d"
+        metrics["ZLP 匹配"] = "Pseudo-Voigt 泊松最大似然 + 4D 解耦" if is_voigt else "自动定位 ZLP 带 + 局部互相关 (备用)"
+        qual_vals = [s for s in zlp["min_accepted_ncc_per_frame"] if s is not None]
+        if qual_vals:
+            metrics["最低有效拟合优度 R²" if is_voigt else "最低有效谱对 NCC"] = min(qual_vals)
         metrics["最大 ZLP 相对能移 (ch)"] = zlp["max_abs_sample_shift_ch"]
         metrics["共用位置能移的弱 q 谱数"] = sum(zlp.get('shared_position_shift_per_frame', []))
         metrics["最低逐帧 ZLP 有效率"] = f"{min(zlp['valid_per_frame']) / zlp['overlap_spectra_per_frame']:.1%}"
@@ -378,7 +385,7 @@ def render(pkt, params, ctx):
 
 BLOCK_SPEC = BlockDefinition(
     block_id="frame_stack", title="叠谱", category="geometry",
-    summary="沿命名 t 轴逐帧做归一化互相关平移配准，再同步求和（默认）或平均 HAADF、EELS 与背景，移除 t 轴，保留 E/q。优先使用逐帧同网格 HAADF；无 HAADF 时使用 EELS 强度投影。参考帧从 0 起编号；不循环、不补边，任一帧缺测的通道保留 NaN，掩膜取共同覆盖。低相关/无纹理/网格不匹配拒绝叠加，触及搜索边界提示复核。空间配对后，先自动识别 ZLP 带；用带内谱形匹配双向 q 偏移和 ±500 通道以内的 E 能移。弱 q 谱可共用同位置高相关能移，不是逐条独立测量；不对能轴归零，不校正非刚性畸变。附带旧积分谱/网格诊断需在叠谱后重算。",
+    summary="沿命名 t 轴逐帧刚性空间平移配准后，默认用亮场聚合 + Pseudo-Voigt 泊松最大似然分布定心（自动掩膜过曝平顶）跨动量 q 解耦校准帧间 ZLP 能移并叠加 HAADF、EELS 与背景；保留局部 ZLP 带互相关作为备用方法。移除 t 轴，保留 E/q。任一帧缺测通道保留 NaN，掩膜取共同覆盖；不对能轴归零，不校正非刚性空间畸变。",
     requires_all_axes=["t"], requires_any_axes=list(SPATIAL),
     produces_desc="移除 t 帧轴的已配准叠加数据包；同步 HAADF、背景与共同掩膜，保留 E/q 标尺",
     params=[
@@ -390,7 +397,7 @@ BLOCK_SPEC = BlockDefinition(
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
         ParamSpec("align_zlp", "叠加前匹配帧间 ZLP", kind="checkbox", default=True,
-            description="按空间匹配确定谱对，沿 E 用 ZLP 窗内的谱形互相关对齐到参考帧。无零峰谱可关闭。"),
+            description="空间配对后校准帧间 ZLP 能移：默认用 Pseudo-Voigt 泊松最大似然 + 4D 亮场解耦，可选互相关备用方法。无零峰谱可关闭。"),
         *reg.registration_params(),
         ParamSpec("min_ncc", "最低匹配相关系数", kind="number", default=.2, min_val=-1, max_val=1, step=.05, advanced=True),
         ParamSpec("min_overlap", "最低有效重叠比例", kind="number", default=.5, min_val=.01, max_val=1, step=.05, advanced=True),
