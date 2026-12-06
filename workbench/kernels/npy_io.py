@@ -144,6 +144,26 @@ def _calibration_number(value: Any, name: str) -> float:
     return number
 
 
+def _nion_axes(meta: dict[str, Any], ndim: int, is_seq: bool, haadf: bool) -> list[str] | None:
+    """Axis names from Nion Swift [sequence] + collection (scan) + datum (detector) counts.
+
+    None when the counts are absent, not integers, inconsistent with ndim or unsupported.
+    """
+    counts = (meta.get("collection_dimension_count"), meta.get("datum_dimension_count"))
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in counts):
+        return None
+    c, d = counts
+    seq = ["t"] if is_seq else []
+    if len(seq) + c + d != ndim:
+        return None
+    if haadf:
+        return seq + ["y", "x"][-d:] if c == 0 and d in (1, 2) else None
+    if c > 2 or d not in (1, 2):
+        return None
+    # A line scan is z beside q and x beside a bare spectrum, as in the file-name rules.
+    return seq + [[], ["z" if d == 2 else "x"], ["y", "x"]][c] + ["q", "E"][-d:]
+
+
 def parse_sidecar_calibrations(
     meta: dict[str, Any] | None,
     ndim: int,
@@ -183,6 +203,8 @@ def parse_sidecar_calibrations(
             axes = ["t", "x", "E"] if is_seq else ["y", "x", "E"]
         else:
             axes = ["t", "y", "x", "E"][-ndim:]
+    # Nion Swift dimension counts, when self-consistent, override the file-name guess.
+    axes = _nion_axes(meta or {}, ndim, is_seq, norm_mod == "HAADF") or axes
 
     default_units = {"E": "ch", "q": "ch", "x": "px", "y": "px", "z": "px", "t": "frame"}
     coords = {ax: AxisCoord(1.0, 0.0, default_units.get(ax, "px")) for ax in axes}

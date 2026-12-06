@@ -63,6 +63,52 @@ class ReferenceAlignmentTests(unittest.TestCase):
         invalid = {"spatial_calibrations": [{"offset": 0., "scale": 0., "units": "meV"}]}
         self.assertEqual(parse_sidecar_calibrations(invalid, 1, "EELS")[1]["E"].scale, 0.)
 
+    def test_nion_collection_and_datum_counts_name_axes_independent_of_file_name(self):
+        # Nion export: 360 frames x 512 momentum x 1028 energy channels, no scan dimension.
+        cals = [{"offset": 0., "scale": 1., "units": ""}, {"offset": -.256, "scale": .001, "units": "1/A"},
+                {"offset": -1.5, "scale": .005, "units": "eV"}]
+        meta = {"is_sequence": True, "collection_dimension_count": 0, "datum_dimension_count": 2,
+                "dimensional_calibrations": cals}
+        for modality in ("EELS", "EELS Image"):
+            with self.subTest(modality=modality):
+                axes, coords, _ = parse_sidecar_calibrations(meta, 3, modality)
+                self.assertEqual(axes, ["t", "q", "E"])
+                self.assertEqual((coords["t"].unit, coords["q"].unit, coords["E"].unit), ("frame", "1/A", "eV"))
+                self.assertEqual(coords["q"].scale, .001)
+        for seq, c, d, modality, expected in [
+                (True, 2, 1, "EELS", ["t", "y", "x", "E"]), (False, 2, 2, "EELS", ["y", "x", "q", "E"]),
+                (False, 2, 2, "EELS Image", ["y", "x", "q", "E"]), (True, 1, 2, "EELS Image", ["t", "z", "q", "E"]),
+                (False, 1, 1, "EELS Image", ["x", "E"]), (True, 0, 2, "HAADF", ["t", "y", "x"])]:
+            counts = {"is_sequence": seq, "collection_dimension_count": c, "datum_dimension_count": d}
+            with self.subTest(counts=counts, modality=modality):
+                self.assertEqual(parse_sidecar_calibrations(counts, len(expected), modality)[0], expected)
+
+    def test_nion_counts_match_file_name_rules_for_canonical_files_and_fall_back_when_unusable(self):
+        canonical = [("EELS", False, 0, 1), ("EELS", True, 0, 1), ("EELS", False, 1, 1), ("EELS", True, 1, 1),
+                     ("EELS", False, 2, 1), ("EELS", True, 2, 1), ("EELS Image", False, 0, 2),
+                     ("EELS Image", False, 1, 2), ("EELS Image", False, 2, 2), ("EELS Image", True, 2, 2),
+                     ("HAADF", False, 0, 1), ("HAADF", False, 0, 2), ("HAADF", True, 0, 2)]
+        for modality, seq, c, d in canonical:
+            ndim = seq + c + d
+            with self.subTest(modality=modality, seq=seq, c=c, d=d):
+                self.assertEqual(parse_sidecar_calibrations({"is_sequence": seq, "collection_dimension_count": c,
+                                                             "datum_dimension_count": d}, ndim, modality)[0],
+                                 parse_sidecar_calibrations({"is_sequence": seq}, ndim, modality)[0])
+        for counts in [{}, {"collection_dimension_count": 0}, {"datum_dimension_count": 2},
+                       {"collection_dimension_count": "0", "datum_dimension_count": 2},
+                       {"collection_dimension_count": 0, "datum_dimension_count": 2.},
+                       {"collection_dimension_count": False, "datum_dimension_count": 2},
+                       {"collection_dimension_count": -1, "datum_dimension_count": 3},
+                       {"collection_dimension_count": 1, "datum_dimension_count": 2},
+                       {"collection_dimension_count": 2, "datum_dimension_count": 0}]:
+            for modality, expected in (("EELS", ["t", "x", "E"]), ("EELS Image", ["z", "q", "E"])):
+                with self.subTest(counts=counts, modality=modality):
+                    self.assertEqual(parse_sidecar_calibrations({"is_sequence": True, **counts}, 3, modality)[0], expected)
+        unsupported = {"collection_dimension_count": 0, "datum_dimension_count": 3}
+        self.assertEqual(parse_sidecar_calibrations(unsupported, 3, "EELS")[0], ["y", "x", "E"])
+        scanned = {"collection_dimension_count": 1, "datum_dimension_count": 2}
+        self.assertEqual(parse_sidecar_calibrations(scanned, 3, "HAADF")[0], ["t", "y", "x"])
+
     def test_global_integrated_reference_changes_only_energy_origin_independent_of_intensity(self):
         ref = reference()
         target = packet(np.arange(70.) * 20 + 12000, np.arange(70.) + 10)
