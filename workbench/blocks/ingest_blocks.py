@@ -16,20 +16,31 @@ from ..spectrum_preview import local_curve, select_indices
 from ..plotting import RenderedFigure, make_image_figure, make_spectra_figure
 
 
+_ROWS_FORMS = "支持 all、*、留空、first、a:b（如 0:20，可省略一端）或逗号分隔的非负行号（如 0,2,4）"
+
+
 def _parse_rows_spec(rows_str: str, max_len: int) -> np.ndarray | None:
     s = str(rows_str or "all").strip().lower()
     if s in ("all", "*", ""):
         return None
     if s == "first":
         return np.array([0], dtype=int)
-    if ":" in s:
-        parts = s.split(":")
-        start = int(parts[0]) if parts[0] else 0
-        stop = int(parts[1]) if len(parts) > 1 and parts[1] else max_len
-        return np.arange(max(0, start), min(max_len, stop), dtype=int)
-    idxs = [int(tok.strip()) for tok in s.split(",") if tok.strip().isdigit()]
-    valid = [i for i in idxs if 0 <= i < max_len]
-    return np.array(valid, dtype=int) if valid else None
+    try:
+        if ":" in s:
+            parts = s.split(":")
+            if len(parts) != 2:
+                raise ValueError
+            start = int(parts[0]) if parts[0] else 0
+            stop = int(parts[1]) if parts[1] else max_len
+            return np.arange(max(0, start), min(max_len, stop), dtype=int)
+        tokens = [tok.strip() for tok in s.split(",") if tok.strip()]
+        if not tokens or not all(tok.isdigit() for tok in tokens):
+            raise ValueError
+        idxs = [int(tok) for tok in tokens]
+    except ValueError:
+        raise ValueError(f"无法解析扫描行选择 rows={rows_str!r}；{_ROWS_FORMS}") from None
+    # Out-of-range rows are dropped; if none remain the selection is empty, never "all rows".
+    return np.array([i for i in idxs if 0 <= i < max_len], dtype=int)
 
 
 def _select_rows(array, indices):
