@@ -15,6 +15,31 @@ from ..kernels.spectral import align_energy, centers, mean_projection
 from ..packet import DataPacket
 from ..plotting import make_image_figure, make_spectra_figure
 
+# HAADF Align diagnostics only (shifts are never changed): the estimator cannot tell scan drift
+# from structure that is tilted in the sample, so flag the shift traces typical of the latter.
+HAADF_SHIFT_SATURATION_FRACTION = 0.1  # share of rows pinned at the search bound
+HAADF_SHIFT_TREND_MIN_R2 = 0.8  # variance share of a straight line; one abrupt jump reaches at most 0.75
+HAADF_SHIFT_TREND_MIN_SPAN_PX = 3.0  # end-to-end span of that line
+
+
+def _haadf_shift_warnings(shifts: np.ndarray, limit: int, trace_axis: str) -> list[str]:
+    n = shifts.size
+    warnings = []
+    pinned = int(np.count_nonzero(np.abs(shifts) >= limit)) if limit > 0 else 0
+    if pinned >= HAADF_SHIFT_SATURATION_FRACTION * n:
+        warnings.append(f"HAADF Align：{pinned}/{n} 行位移顶到搜索上限 ±{limit} px，搜索范围饱和，这些行的位移不可信；"
+                        "请核对是漂移超出搜索范围，还是样品本身倾斜或弯曲的结构被当作漂移。")
+    rows = np.arange(n) - (n - 1) / 2
+    dev = shifts - shifts.mean()
+    total = float(dev @ dev)
+    if total > 0:
+        slope = float(rows @ dev) / float(rows @ rows)
+        r2, span = slope ** 2 * float(rows @ rows) / total, abs(slope) * (n - 1)
+        if r2 >= HAADF_SHIFT_TREND_MIN_R2 and span >= HAADF_SHIFT_TREND_MIN_SPAN_PX:
+            warnings.append(f"HAADF Align：位移随 {trace_axis} 以线性趋势为主（R²={r2:.2f}，首尾跨度 {span:.1f} px），"
+                            "这是倾斜结构被拉直的典型特征，真实的线性漂移也会如此；请对照原图核对样品是否本来就有倾斜的界面或结构。")
+    return warnings
+
 
 def haadf_spatial_axes(pkt):
     if "y" in pkt.axes and "x" in pkt.axes:
@@ -69,6 +94,8 @@ def _compute_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str
         raise ValueError('HAADF Align 仅支持中位轮廓或相邻行互相关')
     shifts = estimate_row_shifts_1d(work_guide, max_shift=radius,
         reference_mode=mode, damping=float(params.get('damping', .85)))
+    # Same bound as the kernel's internal clamp: min(max_shift, row length // 3).
+    warnings += _haadf_shift_warnings(shifts, min(radius, work_guide.shape[1] // 3), plane[1 - align_axis])
     changed = bool(np.any(shifts))
     data = warp(pkt.data, pkt.axes, output_dtype=alignment_output_dtype(pkt.data)) if changed else pkt.data
     haadf = warp(pkt.haadf, haadf_names) if changed and haadf_names else pkt.haadf
