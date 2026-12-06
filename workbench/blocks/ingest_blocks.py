@@ -8,7 +8,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.large_arrays import empty_output, tiles
-from ..kernels.npy_io import AxisCoord, parse_sidecar_calibrations
+from ..kernels.npy_io import parse_sidecar_calibrations
 from ..packet import DataPacket
 from ..import_data import load_signal
 from ..fit_windows import display_params
@@ -104,19 +104,17 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
 
     # Optional explicit row selection along axis 0 (matching eels-process --rows rule)
     row_idx = _parse_rows_spec(params.get("rows", "all"), eels_arr.shape[0])
+    # Non-contiguous rows keep their true coordinates as interior gaps (AxisCoord.indices).
     if row_idx is not None and eels_arr.ndim >= 2:
+        n_rows = eels_arr.shape[0]
         eels_arr = _select_rows(eels_arr, row_idx)
         if axes[0] in coords:
-            coords[axes[0]] = AxisCoord(
-                scale=coords[axes[0]].scale,
-                offset=coords[axes[0]].offset + float(row_idx[0]) * coords[axes[0]].scale,
-                unit=coords[axes[0]].unit,
-            )
+            coords[axes[0]] = coords[axes[0]].selected(n_rows, row_idx)
         if haadf_arr is not None and haadf_arr.ndim >= 1 and haadf_arr.shape[0] >= int(np.max(row_idx)) + 1:
+            n_rows = haadf_arr.shape[0]
             haadf_arr = _select_rows(haadf_arr, row_idx)
             if haxes:
-                hc = hcoords[haxes[0]]
-                hcoords[haxes[0]] = AxisCoord(hc.scale, hc.offset + float(row_idx[0]) * hc.scale, hc.unit)
+                hcoords[haxes[0]] = hcoords[haxes[0]].selected(n_rows, row_idx)
 
     # Manual calibration override if user typed non-zero override dispersion
     override_disp = float(params.get("override_dispersion", 0.0) or 0.0)
@@ -181,8 +179,9 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
         native = pkt.meta.get("haadf_native_coordinates", [])
         if native:
             xc = native[-1]; yc = native[-2] if len(native) >= 2 else dict(offset=0., scale=1., unit="px")
-            xv = xc["offset"] + np.arange(image.shape[1]) * xc["scale"]
-            yv = yc["offset"] + np.arange(image.shape[0]) * yc["scale"]
+            # Gapped axes (non-contiguous rows) carry their true per-sample values.
+            xv = np.asarray(xc["values"]) if "values" in xc else xc["offset"] + np.arange(image.shape[1]) * xc["scale"]
+            yv = np.asarray(yc["values"]) if "values" in yc else yc["offset"] + np.arange(image.shape[0]) * yc["scale"]
             x_label, y_label = f"空间 X ({xc['unit']})", f"空间 Y ({yc['unit']})"
         figs.append(
             make_image_figure(

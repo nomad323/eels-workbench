@@ -10,7 +10,8 @@ import unittest
 import numpy as np
 
 from workbench.blocks import load_builtin_blocks
-from workbench.blocks.ingest_blocks import _compute_ingest
+from workbench.blocks.ingest_blocks import _compute_ingest, _render_ingest
+from workbench.engine import WorkbenchEngine
 from workbench.kernels.npy_io import PairedAcquisitionItem
 
 Y = {"offset": 10., "scale": 2., "units": "nm"}
@@ -48,6 +49,28 @@ class RowsSelectionTests(unittest.TestCase):
         packet = self.ingest("2:5")
         self.assertEqual(packet.axis_values("y").tolist(), [14., 16., 18.])
         self.assertEqual(packet.meta["haadf_native_coordinates"][0]["offset"], 14.)
+
+    def test_non_contiguous_rows_keep_exact_eels_and_haadf_coordinates(self):
+        for rows, expected in {"0,2,4": [10., 14., 18.], "0,2,5": [10., 14., 20.]}.items():
+            with self.subTest(rows=rows):
+                packet = self.ingest(rows)
+                self.assertEqual(packet.axis_values("y").tolist(), expected)
+                self.assertEqual(packet.meta["haadf_native_coordinates"][0]["values"], expected)
+                self.assertEqual(packet.meta["haadf_coordinates"]["y"]["values"], expected)
+                self.assertEqual(packet.warnings, [])
+                haadf_fig = _render_ingest(packet, {}, {})[0][0]
+                self.assertEqual(haadf_fig.slot_id, "raw_haadf")
+                self.assertEqual(haadf_fig.data_arrays["y"].tolist(), expected)
+
+    def test_gapped_rows_pause_blocks_that_need_a_contiguous_grid(self):
+        engine = WorkbenchEngine(Path(self.item.eels_path).parent)
+        root = engine.add_root_block(item=self.item, override_params={"rows": "0,2,5"})
+        for block, params in (("spatial_pooling", {"y_factor": 2}), ("haadf_row_align", {"align_dim": "x"})):
+            with self.subTest(block=block):
+                node = engine.add_child_block(root.node_id, block, params)
+                self.assertTrue(engine.cached_packets[node.node_id].meta["unavailable"])
+                self.assertEqual(engine.cached_results[node.node_id].status, "needs_review")
+                self.assertRegex(engine.cached_results[node.node_id].status_reason, "内部缺口.*扫描行")
 
     def test_unparseable_rows_raise_instead_of_reading_all_rows(self):
         for rows in ("1-3", "abc", "0,x,2", "-1,2", "0 2", ",", "0:6:2", "a:3"):

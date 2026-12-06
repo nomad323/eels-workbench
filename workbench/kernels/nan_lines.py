@@ -140,4 +140,4 @@ class SpatialGridGap(ValueError):
 def require_contiguous(pkt, axes, operation):
     gaps = [a for a in axes if a in pkt.coords and pkt.coords[a].indices is not None]
     if gaps:
-        raise SpatialGridGap(f'{operation} 需要连续的空间网格；{", ".join(gaps)} 轴裁去全 NaN 行列后有内部缺口，不能跨缺口把像素当作相邻。')
+        raise SpatialGridGap(f'{operation} 需要连续的空间网格；{", ".join(gaps)} 轴有内部缺口（裁去全 NaN 行列，或导入时选择了不连续的扫描行），不能跨缺口把像素当作相邻。')
