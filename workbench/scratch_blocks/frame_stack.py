@@ -13,6 +13,18 @@ from .spatial_crop import SPATIAL, companion_axes, integer, transformed_meta
 
 
 X_DRIFT_LABELS = {"free": "不限", "right": "向右漂移", "left": "向左漂移"}
+SPATIAL_ALIGN_LABELS = {
+    "both": "双向平移 (x + y)",
+    "x": "仅 x 方向平移 (固定 y=0，纵向超晶格/界面)",
+    "y": "仅 y 方向平移 (固定 x=0，横向条纹/层状)",
+    "none": "不平移空间网格 (固定 dx=0, dy=0)",
+}
+
+
+def _collapse_locked_axis(guide_2d: np.ndarray, collapse_axis: int) -> np.ndarray:
+    """Collapse the translation-invariant spatial axis into a high-SNR 1D profile."""
+    prof = reduce_array(guide_2d, (collapse_axis,), mode="nanmean")
+    return prof[None, :] if collapse_axis == 0 else prof[:, None]
 
 
 def _front(array, names, plane, frames):
@@ -113,6 +125,7 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
     q_min, q_max = np.full(len(shifts), np.nan), np.full(len(shifts), np.nan)
     q_min[reference] = q_max[reference] = 0.
     valid = np.zeros(len(shifts), dtype=np.int64)
+    in_q_bounds = np.zeros(len(shifts), dtype=np.int64)
     shift_sums = np.zeros(len(shifts))
     maximum = np.zeros(len(shifts))
     lowest_ncc = np.full(len(shifts), np.nan)
@@ -120,7 +133,8 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
     for key in tiles(out.shape, steps):
         ref = front[reference][key]
         overlap = common[key[:2]].reshape(ref.shape[:2] + (1,) * (ref.ndim - 3))
-        attempted += np.count_nonzero(np.broadcast_to(overlap, ref.shape[:-1]))
+        tile_attempted = int(np.count_nonzero(np.broadcast_to(overlap, ref.shape[:-1])))
+        attempted += tile_attempted
         if not overlap.any():
             out[key] = np.nan
             if bg is not None:
@@ -129,6 +143,7 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
                 q_field[(slice(None),) + key[:2]] = np.nan
             stats.add(out[key], 0)
             continue
+        in_q_bounds[reference] += tile_attempted
         ref_match = reg.reference(ref, settings, overlap)
         for lo, trace, *_ in ref_match.groups.values():
             band_lo = lo if band_lo is None else min(band_lo, lo)
@@ -146,12 +161,15 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
             dq, delta, scores, inherited = reg.match(ref_match, moving, settings)
             shared[i] += inherited
             if dq is not None:
+                in_q_bounds[i] += reg.inbounds_q_rows(dq, common[key[:2]], ref.shape[-2])
                 if q_field is not None:
                     q_field[(i,) + key[:2]] = dq
                 measured = dq[np.isfinite(dq)]
                 if measured.size:
                     q_min[i] = np.fmin(q_min[i], measured.min())
                     q_max[i] = np.fmax(q_max[i], measured.max())
+            else:
+                in_q_bounds[i] += tile_attempted
             good = delta[np.isfinite(delta)]
             if good.size:
                 valid[i] += good.size
@@ -174,6 +192,7 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
             "q_status": settings['q_status'], "q_limit": settings['q_limit'],
             "q_range_per_frame": [[float(a), float(b)] if np.isfinite(a) else None for a,b in zip(q_min,q_max)] if track_q else [],
             "max_allowed_ch": ncc['limit'], "overlap_spectra_per_frame": int(attempted),
+            "in_q_bounds_per_frame": in_q_bounds.tolist(),
             "valid_per_frame": valid.tolist(), "mean_sample_shift_ch": [s / n if n else None for s, n in zip(shift_sums, valid)],
             "max_abs_sample_shift_ch": float(maximum.max())}
     return (_restore_axes(out, pkt.axes, plane, order),
@@ -212,11 +231,20 @@ def _stack_packet(pkt, params, ctx):
         raise ValueError("叠谱仅支持 sum/mean")
     if not isinstance(params["align_zlp"], (bool, np.bool_)):
         raise ValueError("帧间 ZLP 匹配开关须为布尔值")
+    spatial_align = str(params.get("spatial_align_axes", "both"))
+    if spatial_align not in SPATIAL_ALIGN_LABELS:
+        raise ValueError("空间配准方向须为双向、仅 x、仅 y 或不平移")
+    if spatial_align == "x" and "x" not in plane and not (len(plane) == 1 and plane[0] == "z"):
+        raise ValueError("仅 x 方向空间配准需要输入包含命名 x 轴")
+    if spatial_align == "y" and "y" not in plane:
+        raise ValueError("仅 y 方向空间配准需要输入包含命名 y 轴")
     drift = params["x_drift_direction"]
     if drift not in ("free", "right", "left"):
         raise ValueError("原图 x 漂移方向须为不限、向右漂移或向左漂移")
     if drift != "free" and "x" not in plane:
         raise ValueError("叠谱的 x 漂移方向约束需要输入有命名 x 轴；无 x 轴时请选择不限")
+    if drift != "free" and spatial_align in ("y", "none"):
+        raise ValueError("固定 x=0 时不能同时施加 x 单向漂移搜索；请将原图 x 漂移方向设为不限或启用 x 平移")
     limit = integer(params["max_shift"], "最大搜索位移", -1)
     radius = integer(params["highpass_radius"], "高通核半径", 1)
     min_ncc = _number(params, "min_ncc")
@@ -248,23 +276,49 @@ def _stack_packet(pkt, params, ctx):
     if np.count_nonzero(np.isfinite(ref)) < 2:
         raise ValueError("参考帧没有足够的有效图像像素，不能进行互相关匹配")
     # “Unlimited” means every translation of the sampled grid that can still
-    # overlap the reference. Keep zero on the synthetic line-scan axis.
+    # overlap the reference. Keep zero on the synthetic line-scan axis or locked axis.
     ry, rx = (n - 1 if limit == -1 else min(limit, n - 1) for n in ref.shape)
+    collapse_axis = None
+    if spatial_align == "none":
+        ry = rx = 0
+    elif len(plane) == 2 and spatial_align in ("x", "y"):
+        if plane[0] == spatial_align:
+            rx = 0
+            collapse_axis = 1
+        else:
+            ry = 0
+            collapse_axis = 0
     settings = dict(ry=ry, rx=rx, highpass_radius=radius,
                     overlap_fraction=overlap, refinement_radius=refinement_radius,
                     refinement_step=refinement_step)
+
+    ref_reg = _collapse_locked_axis(ref, collapse_axis) if collapse_axis is not None else ref
+    use_collapsed = collapse_axis is not None and np.count_nonzero(np.isfinite(ref_reg)) >= 2 and float(np.nanstd(ref_reg)) > 0.0
+    if not use_collapsed:
+        ref_reg = ref
+
     guides, constrained = None, None
-    if drift != "free" and frames > 1:
+    if drift != "free" and frames > 1 and spatial_align != "none":
         guides = guide_array
         if guides.ndim > 3:
             # Reuse only the small 2D projections across the search passes.
             guides = empty_output((frames, *ref.shape))
             for i in range(frames):
                 guides[i] = ref if i == reference else _guide(guide_array[i])
+        reg_guides = (np.stack([_collapse_locked_axis(guides[i], collapse_axis) for i in range(frames)])
+                      if use_collapsed else guides)
         transpose = len(plane) == 2 and plane[0] == "x"
-        constrained = register_monotone_x(guides.swapaxes(1, 2) if transpose else guides,
-                                          reference, 1 if drift == "right" else -1,
-                                          min_ncc=min_ncc, **settings)
+        try:
+            constrained = register_monotone_x(reg_guides.swapaxes(1, 2) if transpose else reg_guides,
+                                              reference, 1 if drift == "right" else -1,
+                                              min_ncc=min_ncc, **settings)
+        except ValueError:
+            if not use_collapsed:
+                raise
+            use_collapsed = False
+            constrained = register_monotone_x(guides.swapaxes(1, 2) if transpose else guides,
+                                              reference, 1 if drift == "right" else -1,
+                                              min_ncc=min_ncc, **settings)
         if transpose:
             for report in constrained:
                 report["sample_dy"], report["sample_dx"] = report["sample_dx"], report["sample_dy"]
@@ -274,12 +328,19 @@ def _stack_packet(pkt, params, ctx):
     common = np.isfinite(ref)
     for i in range(frames):
         moving = ref if i == reference else (guides[i] if guides is not None else _guide(guide_array[i]))
-        if constrained is not None:
+        if spatial_align == "none":
+            report = {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1. if i == reference else np.nan, "search_boundary": False}
+        elif constrained is not None:
             report = constrained[i]
         elif i == reference:
             report = {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1., "search_boundary": False}
         else:
-            report = register_2d(ref, moving, **settings)
+            mov_reg = _collapse_locked_axis(moving, collapse_axis) if use_collapsed else moving
+            report = register_2d(ref_reg, mov_reg, **settings)
+            if use_collapsed and (report["highpass_ncc"] <= -1 or report["highpass_ncc"] < min_ncc):
+                alt = register_2d(ref, moving, **settings)
+                if alt["highpass_ncc"] > report["highpass_ncc"]:
+                    report = alt
             if report["highpass_ncc"] <= -1 or report["highpass_ncc"] < min_ncc:
                 raise ValueError(f"叠谱：第 {i} 帧互相关匹配失败或相关性不足 (NCC={report['highpass_ncc']:.3f})；未跳帧或直接累加，请检查图像/参考帧/搜索范围")
         if limit != -1 and report["search_boundary"]:
@@ -301,7 +362,7 @@ def _stack_packet(pkt, params, ctx):
             warnings.append("叠谱：q 轴不足 4 个通道，无法辨认双向位移；仅做 E 配准，q 未校正。")
         if not stats.finite:
             raise ValueError("叠谱：ZLP 匹配后没有共同有效的科学信号，请复核 ZLP 配准窗、信噪比、有效重叠或切换备用互相关；未退回未校正叠加。")
-        if min(zlp_info["valid_per_frame"]) < zlp_info["overlap_spectra_per_frame"]:
+        if any(v < b for v, b in zip(zlp_info["valid_per_frame"], zlp_info["in_q_bounds_per_frame"])):
             warnings.append("叠谱：共同空间内部分 ZLP 谱对配准失败（支持不足、低信噪比/低相关、歧义或能移超限），对应位置/q 的叠谱保留 NaN。")
     else:
         data = _stack_array(pkt.data, pkt.axes, plane, shifts, mode, stats=stats)
@@ -320,7 +381,8 @@ def _stack_packet(pkt, params, ctx):
         if key in meta:
             meta[key] = {a: value for a, value in meta[key].items() if a != "t"}
     meta["frame_stack"] = {"reference_frame": reference, "frame_values": pkt.axis_values("t"),
-        "frame_label": pkt.axis_label("t"), "spatial_axes": plane, "guide_source": guide_source,
+        "frame_label": pkt.axis_label("t"), "spatial_axes": plane, "spatial_align_axes": spatial_align,
+        "guide_source": guide_source,
         "sample_shifts_px": shifts, "registration": reports, "mode": mode, "x_drift_direction": drift,
         "max_allowed_spatial_px": None if limit == -1 else limit,
         "zlp_alignment": zlp_info, "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
@@ -360,9 +422,11 @@ def render(pkt, params, ctx):
     curves = {f"采样 Δ{a} (px)": shifts[:, j] for a, j in zip(plane, (0, 1) if len(plane) == 2 else (1,))}
     trace = make_spectra_figure(info["frame_values"], curves, slot_id="frame_shift_trace",
         title="叠谱 · 帧间采样位移", e_label=info["frame_label"], y_label_override="采样位移 (px)")
-    scores = [r["highpass_ncc"] for r in info["registration"] if r["frame"] != info["reference_frame"]]
+    scores = [r["highpass_ncc"] for r in info["registration"]
+              if r["frame"] != info["reference_frame"] and np.isfinite(r["highpass_ncc"])]
     metrics = {"叠加帧数": len(shifts), "参考帧 (从 0 起)": info["reference_frame"],
-        "匹配图像": info["guide_source"], "叠加方式": info["mode"],
+        "匹配图像": info["guide_source"], "空间配准方向": SPATIAL_ALIGN_LABELS[info.get("spatial_align_axes", "both")],
+        "叠加方式": info["mode"],
         "原图 x 漂移方向": X_DRIFT_LABELS[info["x_drift_direction"]],
         "最大采样位移 (px)": float(np.abs(shifts).max()), "最低帧间 NCC": min(scores) if scores else None,
         "图像共同覆盖率": f"{100 * info['guide_common_fraction']:.1f}%", "输出轴": ", ".join(pkt.axes)}
@@ -390,6 +454,9 @@ BLOCK_SPEC = BlockDefinition(
     produces_desc="移除 t 帧轴的已配准叠加数据包；同步 HAADF、背景与共同掩膜，保留 E/q 标尺",
     params=[
         ParamSpec("reference_frame", "参考帧 (从 0 起)", kind="number", default=0, min_val=0, step=1),
+        ParamSpec("spatial_align_axes", "空间配准方向", kind="select", default="both",
+            options=[{"value": value, "label": label} for value, label in SPATIAL_ALIGN_LABELS.items()],
+            description="纵向超晶格/竖直界面（y 方向无明显衬度）请选择“仅 x 方向平移”，将沿 y 求均值轮廓做高信噪比一维配准并锁定 dy=0。"),
         ParamSpec("max_shift", "最大搜索位移 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1),
         ParamSpec("x_drift_direction", "原图 x 漂移方向", kind="select", default="free",
             options=[{"value": value, "label": label} for value, label in X_DRIFT_LABELS.items()],

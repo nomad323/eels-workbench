@@ -551,7 +551,17 @@ def estimate_q_profile_shift(
     if r_ptp <= 1e-12 or m_ptp <= 1e-12:
         return np.nan
 
-    # Try distribution fit on bright-field q peak when unimodal (handles saturated flat-top q=0!)
+    # Global masked ZNCC correlates the full q diffraction envelope (robust on broad/speckled
+    # displaced-aperture Kikuchi/Bragg bands where a narrow Voigt would chase local speckles).
+    from .spectral_ncc import match_windows
+    shifts, _ = match_windows(
+        ref_profile[None, :], mov_profile[None, :],
+        limit=q_limit, min_channels=3, min_overlap=0.35, min_ncc=0.15, subchannel=subchannel,
+    )
+    if np.isfinite(shifts[0]):
+        return float(shifts[0])
+
+    # Fallback when ZNCC rejects a flat-top saturated bright-field q plateau (tied integer lags):
     r_fit = fit_zlp_voigt_1d(
         ref_profile, 0, nq, band_floor=max(3, min(8, nq // 4)),
         min_channels=3, detection_snr=2.0, reject_ambiguous_twins=True, min_r2=0.5,
@@ -570,14 +580,7 @@ def estimate_q_profile_shift(
                 dq = float(np.round(dq))
             if abs(dq) <= q_limit:
                 return float(dq)
-
-    # Multi-Bragg / arbitrary q profile fallback: masked cross-correlation
-    from .spectral_ncc import match_windows
-    shifts, _ = match_windows(
-        ref_profile[None, :], mov_profile[None, :],
-        limit=q_limit, min_channels=3, min_overlap=0.35, min_ncc=0.15, subchannel=subchannel,
-    )
-    return float(shifts[0])
+    return np.nan
 
 
 def fit_q_smile_curve(

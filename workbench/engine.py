@@ -1134,7 +1134,11 @@ class WorkbenchEngine(ForwardExecution):
                         spec["kind"] = "hidden"
                 if node.block_id in ('frame_stack', 'eels_spatial_integrate', 'spatial_pooling', 'auto_partition'):
                     name = spec['name']
-                    temporal = name in ('reference_frame', 'max_shift')
+                    temporal = name in ('reference_frame', 'spatial_align_axes', 'max_shift')
+                    if node.block_id == 'frame_stack' and name == 'x_drift_direction' and values.get('spatial_align_axes', 'both') in ('y', 'none'):
+                        spec['kind'] = 'hidden'
+                    if node.block_id == 'frame_stack' and name == 'max_shift' and values.get('spatial_align_axes') == 'none':
+                        spec['kind'] = 'hidden'
                     zlp_enabled = values.get('align_zlp', True) if node.block_id == 'frame_stack' else values.get('register_members')
                     if name.startswith('zlp_') or name == 'q_max_shift_ch' or (node.block_id != 'frame_stack' and temporal):
                         if not zlp_enabled or (node.block_id != 'frame_stack' and temporal and parent is not None and 't' not in parent.axes):

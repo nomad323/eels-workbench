@@ -92,9 +92,9 @@ class ZlpDistribution4DTests(unittest.TestCase):
         self.assertGreater(sum(zlp_info["shared_position_shift_per_frame"]), 0)
 
         # Verify off-Bragg phonon dispersion peak positions are preserved, NOT shifted to E=0!
-        summed_qe = np.nanmean(out.data, axis=(0, 1))
+        summed_qe = np.nanmean(out.data[..., 36:80], axis=(0, 1))
         for q_test in (5, 10, 32, 36):
-            row = summed_qe[q_test, 36:80]
+            row = summed_qe[q_test]
             self.assertTrue(np.all(np.isfinite(row)))
             peak_bin = 36 + int(np.argmax(row))
             expected_bin = 28.0 + phonon_omega[q_test]
@@ -173,6 +173,105 @@ class ZlpDistribution4DTests(unittest.TestCase):
         out_v4d = _compute_zlp_align(pkt, {"peak_method": "voigt_4d", "search_lo_pct": 5.0, "search_hi_pct": 60.0}, {})
         self.assertEqual(out_v4d.meta["zlp_good_fraction"], 1.0)
         self.assertTrue(np.all(out_v4d.meta["zlp_valid"]))
+
+    def test_vertical_superlattice_1d_x_only_y_only_and_none_spatial_frame_stack(self):
+        rng = np.random.default_rng(191)
+        nt, ny, nx, ne = 4, 8, 36, 48
+        x = np.arange(nx, dtype=np.float64)
+        e = np.arange(ne, dtype=np.float64)
+        # Vertical superlattice: periodic contrast along x, featureless noise along y
+        base_x = 1.0 + 0.15 * np.sin(2.0 * np.pi * x / 11.0) + 0.08 * np.cos(2.0 * np.pi * x / 17.0)
+        true_dx = [0.0, -1.2, -2.5, -3.8]
+        haadf = np.stack([
+            np.broadcast_to(np.interp(x - dx, x, base_x, left=np.nan, right=np.nan), (ny, nx))
+            + rng.normal(0.0, 0.025, size=(ny, nx))
+            for dx in true_dx
+        ])
+        # Pad valid edge with smooth extension so all frames remain finite on input
+        for t_idx, dx in enumerate(true_dx):
+            haadf[t_idx] = np.interp(x[None, :] - dx, x, base_x) + rng.normal(0.0, 0.025, size=(ny, nx))
+
+        eels = np.zeros((nt, ny, nx, ne), dtype=np.float64)
+        for t_idx in range(nt):
+            eels[t_idx] = haadf[t_idx, ..., None] * 500.0 * np.exp(-0.5 * ((e - (20.0 - 1.5 * t_idx)) / 2.0) ** 2)
+
+        pkt = DataPacket(
+            sample_id="superlattice",
+            axes=["t", "y", "x", "E"],
+            data=eels,
+            haadf=haadf,
+            coords={"t": AxisCoord(1.0, 0.0, "s"), "y": AxisCoord(3.0, 0.0, "nm"),
+                    "x": AxisCoord(3.0, 0.0, "nm"), "E": AxisCoord(0.01, -0.20, "eV")},
+        )
+        out_x = STACK.compute_fn(pkt, {"spatial_align_axes": "x"}, {})
+        shifts = out_x.meta["frame_stack"]["sample_shifts_px"]
+        # dy is strictly locked at 0 -> all 8 y rows survive without vertical cropping!
+        np.testing.assert_array_equal(shifts[:, 0], 0.0)
+        self.assertEqual(out_x.data.shape[0], ny)
+        np.testing.assert_allclose(shifts[:, 1], true_dx, atol=0.35)
+
+        # Horizontal superlattice: y has periodic contrast, x is featureless -> y-only locks dx == 0
+        pkt_y = pkt.copy_with(
+            axes=["t", "y", "x", "E"],
+            data=np.swapaxes(eels, 1, 2),
+            haadf=np.swapaxes(haadf, 1, 2),
+        )
+        out_y = STACK.compute_fn(pkt_y, {"spatial_align_axes": "y"}, {})
+        shifts_y = out_y.meta["frame_stack"]["sample_shifts_px"]
+        np.testing.assert_array_equal(shifts_y[:, 1], 0.0)
+        self.assertEqual(out_y.data.shape[1], ny)
+        np.testing.assert_allclose(shifts_y[:, 0], true_dx, atol=0.35)
+
+        # Completely uniform zero-contrast HAADF succeeds cleanly when spatial_align_axes='none'
+        flat_pkt = pkt.copy_with(haadf=np.ones_like(haadf))
+        out_none = STACK.compute_fn(flat_pkt, {"spatial_align_axes": "none"}, {})
+        np.testing.assert_array_equal(out_none.meta["frame_stack"]["sample_shifts_px"], 0.0)
+        self.assertEqual(out_none.data.shape[:2], (ny, nx))
+
+        with self.assertRaisesRegex(ValueError, "固定 x=0"):
+            STACK.compute_fn(pkt, {"spatial_align_axes": "y", "x_drift_direction": "left"}, {})
+
+    def test_uncalibrated_zero_origin_offset_does_not_drop_pixels_via_dark_noise_q_trap(self):
+        nt, ny, nx, nq, ne = 2, 2, 4, 24, 128
+        e = np.arange(ne, dtype=np.float64)
+        q = np.arange(nq, dtype=np.float64)
+        # Calibrated E=0 claims channel 15, while true ZLP sits far away at channel 92!
+        bf = np.where((q >= 10) & (q <= 13), 120.0, 0.0)[:, None]
+        frames = np.zeros((nt, ny, nx, nq, ne), dtype=np.float64)
+        for t_idx, de in enumerate((0.0, -12.0)):
+            frames[t_idx] = bf * zdist.pseudo_voigt_profile(e[None, :] - (92.0 + de), sigma=2.2, eta=0.2)
+        # Inject a 1-count off-axis dark-noise electron right at the nominal E=0 channel 15 on q=22!
+        frames[0, 0, 1, 22, 15] = 1.0
+        frames[0, 1, 2, 2, 16] = 2.0
+
+        haadf = np.broadcast_to(np.arange(1.0, ny * nx + 1.0).reshape(ny, nx), (nt, ny, nx)).copy()
+        pkt = DataPacket(
+            sample_id="offset_zlp",
+            axes=["t", "y", "x", "q", "E"],
+            data=frames,
+            haadf=haadf,
+            coords={"t": AxisCoord(1.0, 0.0, "s"), "y": AxisCoord(1.0, 0.0, "nm"),
+                    "x": AxisCoord(1.0, 0.0, "nm"), "q": AxisCoord(1.0, 0.0, "ch"),
+                    "E": AxisCoord(0.001, -0.015, "eV")},
+        )
+        out = STACK.compute_fn(pkt, {"spatial_align_axes": "none", "q_max_shift_ch": 0}, {})
+        zlp = out.meta["frame_stack"]["zlp_alignment"]
+        # Zero dropped pixels: all ny * nx * nq spectra succeed!
+        self.assertEqual(zlp["valid_per_frame"], [ny * nx * nq, ny * nx * nq])
+        self.assertEqual(out.warnings, [])
+        self.assertTrue(np.isfinite(out.data[:, :, :, 75:110]).all())
+
+        # Also verify non-cyclic q detector edge shift (dq != 0) does not emit false-positive ZLP failure warning
+        frames_q = frames.copy()
+        q_env_0 = 10.0 + 110.0 * np.exp(-0.5 * ((q - 11.5) / 2.2) ** 2)[:, None]
+        q_env_1 = 10.0 + 110.0 * np.exp(-0.5 * ((q - (11.5 - 2.35)) / 2.2) ** 2)[:, None]
+        frames_q[0] = q_env_0 * zdist.pseudo_voigt_profile(e[None, :] - 92.0, sigma=2.2, eta=0.2)
+        frames_q[1] = q_env_1 * zdist.pseudo_voigt_profile(e[None, :] - 80.0, sigma=2.2, eta=0.2)
+        frames_q[0, 0, 1, 22, 15] = 1.0
+        out_q = STACK.compute_fn(pkt.copy_with(data=frames_q), {"spatial_align_axes": "none"}, {})
+        self.assertEqual(out_q.warnings, [])
+        self.assertEqual(out_q.meta["frame_stack"]["zlp_alignment"]["valid_per_frame"],
+                         out_q.meta["frame_stack"]["zlp_alignment"]["in_q_bounds_per_frame"])
 
 
 if __name__ == "__main__":

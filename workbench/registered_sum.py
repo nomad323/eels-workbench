@@ -20,6 +20,11 @@ def enabled(params):
 def controls(temporal=False):
     time_params = [
         ParamSpec("reference_frame", "跨 t 配准参考帧", kind="number", default=0, min_val=0, step=1, advanced=True),
+        ParamSpec("spatial_align_axes", "跨 t 空间配准方向", kind="select", default="both", advanced=True, options=[
+            {"value": "both", "label": "双向平移 (x + y)"},
+            {"value": "x", "label": "仅 x 方向平移 (固定 y=0)"},
+            {"value": "y", "label": "仅 y 方向平移 (固定 x=0)"},
+            {"value": "none", "label": "不平移空间网格 (dx=0, dy=0)"}]),
         ParamSpec("max_shift", "跨 t 空间搜索半径 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1, advanced=True),
     ] if temporal else []
     return [ParamSpec('register_members', '聚合前校准 ZLP / 配准谱', kind='checkbox', default=False,
@@ -166,7 +171,7 @@ def reduce_groups(pkt, factors, dropped, roi, mode, params, coords, membership=N
                 matched += np.isfinite(delta).sum()
                 if dq is not None and np.isfinite(dq):
                     q_range = [min(q_range[0], float(dq)), max(q_range[1], float(dq))]
-            rejected += (~np.isfinite(delta)).sum()
+            rejected += reg.uninbounds_q_rejected(delta, dq)
             signal.add(reg.apply(raw, dq, delta))
             if bg:
                 b = bg.get(pos)

@@ -192,6 +192,46 @@ def sample_q(a, shift):
     return left
 
 
+def inbounds_q_rows(dq: np.ndarray | None, mask: np.ndarray, nq: int) -> int:
+    """Count (pos, q) pairs within [0, nq) after non-cyclic sample_q.
+
+    Positions with NaN dq (failed registration) keep their full nq quota so
+    failed matches always surface as valid < in_q_bounds.
+    """
+    m = np.asarray(mask, dtype=bool)
+    if dq is None:
+        return int(m.sum()) * int(nq)
+    vals = np.asarray(dq, dtype=np.float64)[m]
+    ok = np.isfinite(vals)
+    total = int((~ok).sum()) * int(nq)
+    if not ok.any():
+        return total
+    v = vals[ok]
+    lo_q = np.floor(v).astype(np.int64)
+    hi_off = lo_q + (v > lo_q).astype(np.int64)
+    counts = np.maximum(0, np.minimum(nq, nq - hi_off) - np.maximum(0, -lo_q))
+    counts = np.where(counts > 0, counts, int(nq))
+    return total + int(counts.sum())
+
+
+def uninbounds_q_rejected(delta: np.ndarray, dq: np.ndarray | float | None) -> int:
+    """Count failed spectra excluding non-cyclic q detector edge truncation."""
+    if dq is None or delta.ndim != 1:
+        return int((~np.isfinite(delta)).sum())
+    s_arr = np.asarray(dq, dtype=np.float64)
+    if s_arr.size != 1 or not np.isfinite(s_arr.flat[0]):
+        return int((~np.isfinite(delta)).sum())
+    s = float(s_arr.flat[0])
+    nq = len(delta)
+    lo_q = int(np.floor(s))
+    hi_off = lo_q + (1 if s > lo_q else 0)
+    q_start = max(0, -lo_q)
+    q_stop = min(nq, nq - hi_off)
+    if q_start >= q_stop:
+        return nq
+    return int((~np.isfinite(delta[q_start:q_stop])).sum())
+
+
 def q_profile(band):
     finite = np.isfinite(band)
     count = finite.sum(axis=-1)
@@ -290,26 +330,39 @@ def _reference_voigt(grid, enabled, config):
             bf_trace = a[0]
             ref_anchors = np.ones(1, dtype=bool)
             prom = np.array([1.0])
+            fit = _fit_voigt_cfg(bf_trace, lo_s, hi_s, config, seed=seed)
         else:
             # Rank q rows near the expected ZLP seed first so off-Bragg high-E loss spikes
-            # never masquerade as elastic bright-field rows; widen only if seed band is empty.
+            # never masquerade as elastic bright-field rows. However, if the metadata E=0
+            # origin is uncalibrated (actual ZLP sits hundreds of channels away), random
+            # dark-noise counts near seed must NOT trap ref_anchors on empty off-axis q rows!
             bf_trace, ref_anchors, prom = zdist.pool_elastic_q(
                 a, q_lo, q_hi,
                 bf_fraction=config['bf_fraction'],
                 min_channels=min(config['ncc']['min_channels'], max(3, q_hi - q_lo)),
                 eligible_q=enabled[pos],
             )
-            if not np.isfinite(bf_trace).any():
+            fit = _fit_voigt_cfg(bf_trace, lo_s, hi_s, config, seed=seed) if np.isfinite(bf_trace).any() else None
+            need_full = fit is None
+            if not need_full and not config['manual_center'] and (lo_s < q_lo or hi_s > q_hi):
+                _, _, full_prom = zdist.pool_elastic_q(
+                    a, lo_s, hi_s,
+                    bf_fraction=config['bf_fraction'],
+                    min_channels=config['ncc']['min_channels'],
+                    eligible_q=enabled[pos],
+                )
+                if prom.max() < 0.05 * full_prom.max():
+                    need_full = True
+            if need_full:
                 bf_trace, ref_anchors, prom = zdist.pool_elastic_q(
                     a, lo_s, hi_s,
                     bf_fraction=config['bf_fraction'],
                     min_channels=config['ncc']['min_channels'],
                     eligible_q=enabled[pos],
                 )
-            if not np.isfinite(bf_trace).any():
-                continue
-
-        fit = _fit_voigt_cfg(bf_trace, lo_s, hi_s, config, seed=seed)
+                if not np.isfinite(bf_trace).any():
+                    continue
+                fit = _fit_voigt_cfg(bf_trace, lo_s, hi_s, config, seed=seed)
         if fit is None:
             continue
 
