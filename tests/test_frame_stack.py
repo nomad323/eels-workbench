@@ -23,10 +23,9 @@ def shifted(array, dy, dx):
     return sample_spatial(array, dy, dx, valid=np.ones(array.shape[:2], bool))[0]
 
 
-def packet():
+def packet(offsets=((0, 0), (1, -2), (-1, 1))):
     rng = np.random.default_rng(46)
     base = rng.uniform(1, 4, (12, 16))
-    offsets = np.array([[0, 0], [1, -2], [-1, 1]], float)
     haadf = np.stack([shifted(base, -dy, -dx) for dy, dx in offsets])
     data = haadf[..., None, None] * np.array([1., 2.])[None, None, None, :, None] * np.arange(-2., 3.)
     coords = {"t": AxisCoord(.4, 2, "s"), "y": AxisCoord(2, -1, "nm"),
@@ -106,6 +105,59 @@ class FrameStackTests(unittest.TestCase):
         np.testing.assert_allclose(out.data, expected, equal_nan=True)
         self.assertTrue(any("搜索边界" in w for w in out.warnings))
         self.assertEqual(next(p for p in STACK.params if p.name == "cmap").tier, "light")
+
+    def test_right_drift_is_anchored_to_any_reference_and_allows_plateaus(self):
+        offsets = np.array([[0, 0], [1, 2], [-1, 2]])
+        pkt = packet(offsets)
+        for ref in (0, 1, 2):
+            with self.subTest(reference=ref):
+                out = self.compute(pkt, reference_frame=ref, x_drift_direction="right", finalize=False)
+                info = out.meta["frame_stack"]
+                shifts = offsets - offsets[ref]
+                self.assertEqual(info["x_drift_direction"], "right")
+                np.testing.assert_array_equal(info["sample_shifts_px"], shifts)
+                expected = sum(shifted(f, *s) for f, s in zip(pkt.data, shifts))
+                np.testing.assert_allclose(out.data, expected, equal_nan=True)
+        with self.assertRaisesRegex(ValueError, "单向漂移约束下匹配失败"):
+            self.compute(pkt, x_drift_direction="left", min_ncc=.95)
+
+    def test_left_drift_uses_named_x_even_when_x_is_first_spatial_dimension(self):
+        offsets = np.array([[0, 0], [1, -1], [-1, -2]])
+        pkt = packet(offsets)
+        h = pkt.haadf.transpose(2, 0, 1)
+        data = pkt.data.transpose(4, 2, 0, 3, 1)
+        permuted = pkt.copy_with(axes=["E", "x", "t", "q", "y"], data=data, haadf=h,
+                                 background=data * .1, masks={})
+        out = self.compute(permuted, x_drift_direction="left", reference_frame=1)
+        info = out.meta["frame_stack"]
+        self.assertEqual(info["spatial_axes"], ["x", "y"])
+        np.testing.assert_array_equal(info["sample_shifts_px"], (offsets - offsets[1])[:, ::-1])
+        free = self.compute(pkt, reference_frame=1)
+        np.testing.assert_allclose(out.data, free.data.transpose(3, 1, 2, 0), equal_nan=True)
+
+    def test_monotonicity_is_enforced_during_subpixel_search_not_just_displacement_sign(self):
+        # Both unconstrained shifts are positive and share the same integer match;
+        # only the subpixel refinement would introduce a reversal.
+        line = 10 + gaussian_filter(np.random.default_rng(98).normal(size=(1, 100)), .85)
+        h = np.stack([shifted(line, 0, -x)[0] for x in (0, 2.35, 1.75)])
+        pkt = DataPacket(sample_id="subpixel line", axes=["t", "x", "E"], data=h[..., None])
+        free = self.compute(pkt)
+        old_x = free.meta["frame_stack"]["sample_shifts_px"][:, 1]
+        self.assertGreater(old_x[1], old_x[2])
+        self.assertGreater(old_x[2], 0.)
+        np.testing.assert_array_equal(np.round(old_x), [0, 2, 2])
+        # Exercise the mapped projection cache in the no-HAADF path.
+        with patch.object(large_arrays, "MAP_BYTES", 1):
+            out = self.compute(pkt, x_drift_direction="right")
+        info = out.meta["frame_stack"]
+        self.assertEqual(info["guide_source"], "EELS intensity")
+        np.testing.assert_array_equal(info["sample_shifts_px"][:, 0], 0.)
+        x = info["sample_shifts_px"][:, 1]
+        self.assertEqual(x[0], 0.)
+        self.assertTrue(np.all(np.diff(x) >= 0))
+        np.testing.assert_allclose(x[1:], 2., atol=.4)
+        with self.assertRaisesRegex(ValueError, "需要输入有命名 x 轴"):
+            self.compute(pkt.copy_with(axes=["t", "z", "E"]), x_drift_direction="right")
 
     def test_named_nonleading_t_nonlast_energy_and_q_specific_masks(self):
         pkt = packet()
@@ -203,7 +255,8 @@ class FrameStackTests(unittest.TestCase):
     def test_bad_parameters_missing_t_and_single_frame(self):
         pkt = packet()
         for params in ({"reference_frame": 3}, {"reference_frame": 1.5}, {"max_shift": -1},
-                       {"stack_mode": "median"}, {"min_ncc": float("nan")}, {"min_ncc": True},
+                       {"stack_mode": "median"}, {"x_drift_direction": "up"},
+                       {"min_ncc": float("nan")}, {"min_ncc": True},
                        {"min_overlap": 0}, {"refinement_step": 0}, {"highpass_radius": 0}):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 self.compute(pkt, **params)

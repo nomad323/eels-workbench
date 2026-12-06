@@ -5,10 +5,13 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import empty_output, reduce_array, tiles
-from ..kernels.spatial import register_2d, sample_spatial
+from ..kernels.spatial import register_2d, register_monotone_x, sample_spatial
 from ..packet import ValueStats
 from ..plotting import make_image_figure, make_spectra_figure
 from .spatial_crop import SPATIAL, companion_axes, integer, transformed_meta
+
+
+X_DRIFT_LABELS = {"free": "不限", "right": "向右漂移", "left": "向左漂移"}
 
 
 def _front(array, names, plane, frames):
@@ -106,6 +109,11 @@ def _stack_packet(pkt, params, ctx):
     mode = params["stack_mode"]
     if mode not in ("sum", "mean"):
         raise ValueError("叠谱仅支持 sum/mean")
+    drift = params["x_drift_direction"]
+    if drift not in ("free", "right", "left"):
+        raise ValueError("原图 x 漂移方向须为不限、向右漂移或向左漂移")
+    if drift != "free" and "x" not in plane:
+        raise ValueError("叠谱的 x 漂移方向约束需要输入有命名 x 轴；无 x 轴时请选择不限")
     limit = integer(params["max_shift"], "最大搜索位移")
     radius = integer(params["highpass_radius"], "高通核半径", 1)
     min_ncc = _number(params, "min_ncc")
@@ -135,21 +143,40 @@ def _stack_packet(pkt, params, ctx):
     ref = _guide(guide_array[reference])
     if np.count_nonzero(np.isfinite(ref)) < 2:
         raise ValueError("参考帧没有足够的有效图像像素，不能进行互相关匹配")
+    settings = dict(ry=limit if len(plane) == 2 else 0, rx=limit, highpass_radius=radius,
+                    overlap_fraction=overlap, refinement_radius=refinement_radius,
+                    refinement_step=refinement_step)
+    guides, constrained = None, None
+    if drift != "free" and frames > 1:
+        guides = guide_array
+        if guides.ndim > 3:
+            # Reuse only the small 2D projections across the search passes.
+            guides = empty_output((frames, *ref.shape))
+            for i in range(frames):
+                guides[i] = ref if i == reference else _guide(guide_array[i])
+        transpose = len(plane) == 2 and plane[0] == "x"
+        constrained = register_monotone_x(guides.swapaxes(1, 2) if transpose else guides,
+                                          reference, 1 if drift == "right" else -1,
+                                          min_ncc=min_ncc, **settings)
+        if transpose:
+            for report in constrained:
+                report["sample_dy"], report["sample_dx"] = report["sample_dx"], report["sample_dy"]
+
     shifts = np.zeros((frames, 2), dtype=float)
     reports, warnings = [], list(pkt.warnings)
     common = np.isfinite(ref)
     for i in range(frames):
-        moving = ref if i == reference else _guide(guide_array[i])
-        if i == reference:
+        moving = ref if i == reference else (guides[i] if guides is not None else _guide(guide_array[i]))
+        if constrained is not None:
+            report = constrained[i]
+        elif i == reference:
             report = {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1., "search_boundary": False}
         else:
-            report = register_2d(ref, moving, ry=limit if len(plane) == 2 else 0, rx=limit,
-                                 highpass_radius=radius, overlap_fraction=overlap,
-                                 refinement_radius=refinement_radius, refinement_step=refinement_step)
+            report = register_2d(ref, moving, **settings)
             if report["highpass_ncc"] <= -1 or report["highpass_ncc"] < min_ncc:
                 raise ValueError(f"叠谱：第 {i} 帧互相关匹配失败或相关性不足 (NCC={report['highpass_ncc']:.3f})；未跳帧或直接累加，请检查图像/参考帧/搜索范围")
-            if report["search_boundary"]:
-                warnings.append(f"叠谱：第 {i} 帧配准触及搜索边界，需复核或增大最大位移。")
+        if report["search_boundary"]:
+            warnings.append(f"叠谱：第 {i} 帧配准触及搜索边界，需复核或增大最大位移。")
         shifts[i] = report["sample_dy"], report["sample_dx"]
         _, valid = sample_spatial(moving, *shifts[i])
         common &= valid
@@ -174,7 +201,7 @@ def _stack_packet(pkt, params, ctx):
             meta[key] = {a: value for a, value in meta[key].items() if a != "t"}
     meta["frame_stack"] = {"reference_frame": reference, "frame_values": pkt.axis_values("t"),
         "frame_label": pkt.axis_label("t"), "spatial_axes": plane, "guide_source": guide_source,
-        "sample_shifts_px": shifts, "registration": reports, "mode": mode,
+        "sample_shifts_px": shifts, "registration": reports, "mode": mode, "x_drift_direction": drift,
         "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
@@ -211,6 +238,7 @@ def render(pkt, params, ctx):
     scores = [r["highpass_ncc"] for r in info["registration"] if r["frame"] != info["reference_frame"]]
     metrics = {"叠加帧数": len(shifts), "参考帧 (从 0 起)": info["reference_frame"],
         "匹配图像": info["guide_source"], "叠加方式": info["mode"],
+        "原图 x 漂移方向": X_DRIFT_LABELS[info["x_drift_direction"]],
         "最大采样位移 (px)": float(np.abs(shifts).max()), "最低帧间 NCC": min(scores) if scores else None,
         "图像共同覆盖率": f"{100 * info['guide_common_fraction']:.1f}%", "输出轴": ", ".join(pkt.axes)}
     return [result, trace], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
@@ -224,6 +252,9 @@ BLOCK_SPEC = BlockDefinition(
     params=[
         ParamSpec("reference_frame", "参考帧 (从 0 起)", kind="number", default=0, min_val=0, step=1),
         ParamSpec("max_shift", "最大搜索位移 (px)", kind="number", default=10, min_val=0, step=1),
+        ParamSpec("x_drift_direction", "原图 x 漂移方向", kind="select", default="free",
+            options=[{"value": value, "label": label} for value, label in X_DRIFT_LABELS.items()],
+            description="沿 t 帧序限制原图特征的 x 像素漂移，可停顿。向右时采样位移非递减，图像补偿与采样位移符号相反。"),
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
         ParamSpec("min_ncc", "最低匹配相关系数", kind="number", default=.2, min_val=-1, max_val=1, step=.05, advanced=True),

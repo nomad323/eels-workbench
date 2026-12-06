@@ -29,7 +29,7 @@ class FrameStackHTTPTests(unittest.TestCase):
             root = Path(folder)
             inputs = root / "inputs"
             inputs.mkdir()
-            pkt = packet()
+            pkt = packet(((0, 0), (1, 1), (-1, 3)))
             for role, array, axes in (("EELS Image", pkt.data, pkt.axes),
                                       ("HAADF", pkt.haadf, ["t", "y", "x"])):
                 stem = inputs / f"Sequence Synchronized {role} 779"
@@ -78,6 +78,10 @@ class FrameStackHTTPTests(unittest.TestCase):
                     self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
                     self.assertEqual(ui['shape'], [10, 13, 2, 5])
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
+                    drift = next(p for p in ui["params_schema"] if p["name"] == "x_drift_direction")
+                    self.assertEqual((drift["kind"], drift["tier"], drift["default"]), ("select", "heavy", "free"))
+                    self.assertEqual([p["value"] for p in drift["options"]], ["free", "right", "left"])
+                    self.assertEqual(ui["params_values"]["x_drift_direction"], "free")
                     self.assertNotIn("trim_empty", ui["params_values"])
                     output = engine.cached_packets[nid]
                     figures = engine.cached_results[nid].figures
@@ -120,6 +124,14 @@ class FrameStackHTTPTests(unittest.TestCase):
                     np.testing.assert_array_equal(engine.cached_packets[nid].data, output.data)
                     request(f"/api/nodes/{nid}/params", {"params": {"stack_mode": "mean"}}, "PATCH")
                     request(f'/api/nodes/{nid}/execute', {})
+                    np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
+                    request(f"/api/nodes/{nid}/params", {"params": {"x_drift_direction": "right"}}, "PATCH")
+                    recipe = engine.export_recipe_dict()
+                    request("/api/recipes/load", {"recipe": recipe})
+                    request(f"/api/nodes/{nid}/execute", {})
+                    info = engine.cached_packets[nid].meta["frame_stack"]
+                    self.assertEqual(info["x_drift_direction"], "right")
+                    np.testing.assert_array_equal(info["sample_shifts_px"][:, 1], [0., 1., 3.])
                     np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
                     after = request(f"/api/catalog/{nid}")
                     self.assertFalse(next(b for b in after["blocks"] if b["block_id"] == "frame_stack")["compatible"])

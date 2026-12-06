@@ -106,6 +106,49 @@ def corr(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
     return val if np.isfinite(val) else -2.0
 
 
+def _ncc_scorers(r, m, rv, mv, overlap_fraction):
+    minimum_overlap = overlap_fraction * min(rv.sum(), mv.sum())
+
+    def score(dy: float, dx: float) -> float:
+        b, ok = sample_spatial(m, dy, dx, mv)
+        ok &= rv
+        if np.count_nonzero(ok) < minimum_overlap:
+            return -2.0
+        return corr(r, b, ok)
+
+    def coarse_score(dy, dx):
+        if r.shape != m.shape:
+            return score(dy, dx)
+        overlap = _integer_overlap(m.shape, dy, dx)
+        if overlap is None:
+            return -2.0
+        target, source = overlap
+        ok = rv[target] & mv[source]
+        if np.count_nonzero(ok) < minimum_overlap:
+            return -2.0
+        return corr(r[target], m[source], ok)
+
+    return coarse_score, score
+
+
+def _refinement_positions(center, limit, radius, step):
+    offsets = np.arange(-radius, radius + step / 2, step)
+    return np.unique(np.clip(np.r_[center, center + offsets], -limit, limit).round(10))
+
+
+def _registration_report(ref, moving, rv, mv, coarse, fine, ry, rx):
+    s, y, x = fine
+    shifted, ok = sample_spatial(moving, y, x, mv)
+    return dict(
+        sample_dy=round(y, 4),
+        sample_dx=round(x, 4),
+        highpass_ncc=float(s),
+        raw_ncc=corr(ref, shifted, ok & rv),
+        overlap_pixels=int((ok & rv).sum()),
+        search_boundary=bool((ry > 0 and abs(coarse[1]) == ry) or (rx > 0 and abs(coarse[2]) == rx)),
+    )
+
+
 def register_2d(
     ref: np.ndarray,
     moving: np.ndarray,
@@ -131,55 +174,89 @@ def register_2d(
     if not 0 < overlap_fraction <= 1 or refinement_radius < 0 or refinement_step <= 0:
         raise ValueError("Invalid NCC overlap/refinement settings")
     r, m = highpass(ref, rv, radius=highpass_radius), highpass(moving, mv, radius=highpass_radius)
-
-    minimum_overlap = overlap_fraction * min(rv.sum(), mv.sum())
-
-    def score(dy: float, dx: float) -> float:
-        b, ok = sample_spatial(m, dy, dx, mv)
-        ok &= rv
-        if np.count_nonzero(ok) < minimum_overlap:
-            return -2.0
-        return corr(r, b, ok)
-
-    def coarse_score(dy, dx):
-        if r.shape != m.shape:
-            return score(dy, dx)
-        overlap = _integer_overlap(m.shape, dy, dx)
-        if overlap is None:
-            return -2.0
-        target, source = overlap
-        ok = rv[target] & mv[source]
-        if np.count_nonzero(ok) < minimum_overlap:
-            return -2.0
-        return corr(r[target], m[source], ok)
-
+    coarse_score, score = _ncc_scorers(r, m, rv, mv, overlap_fraction)
     scores = [(coarse_score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
     best = max(scores, key=lambda item: item[0])
     sep_candidates = [
         s[0] for s in scores if abs(s[1] - best[1]) >= 2 or abs(s[2] - best[2]) >= 2
     ]
     separated = max(sep_candidates) if sep_candidates else best[0]
+    ys = _refinement_positions(best[1], ry, refinement_radius, refinement_step)
+    xs = _refinement_positions(best[2], rx, refinement_radius, refinement_step)
+    fine = [(score(float(y), float(x)), float(y), float(x)) for y in ys for x in xs]
+    report = _registration_report(ref, moving, rv, mv, best, max(fine, key=lambda item: item[0]), ry, rx)
+    report["coarse_separated_peak_gap"] = float(best[0] - separated)
+    return report
 
-    def candidates(center, limit):
-        offsets = np.arange(-refinement_radius, refinement_radius + refinement_step / 2, refinement_step)
-        return np.unique(np.clip(np.r_[center, center + offsets], -limit, limit).round(10))
 
-    fine = [
-        (score(float(y), float(x)), float(y), float(x))
-        for y in candidates(best[1], ry)
-        for x in candidates(best[2], rx)
+def _monotone_path(rows, direction):
+    """Maximize summed NCC. Each row has at most one (NCC, y, x) per x."""
+    previous = [(-np.inf, 0., None, None)]
+    history = []
+    for frame, row in enumerate(rows):
+        states = []
+        j, predecessor, best = 0, None, -np.inf
+        for candidate in sorted(row, key=lambda c: direction * c[2]):
+            x = direction * candidate[2]
+            # Running prefix maximum over all nondecreasing predecessors.
+            while j < len(previous) and previous[j][0] <= x:
+                if previous[j][1] > best:
+                    best, predecessor = previous[j][1], j
+                j += 1
+            if predecessor is not None:
+                states.append((x, best + candidate[0], candidate, predecessor))
+        if not states:
+            raise ValueError(f"叠谱：第 {frame} 帧在 x 单向漂移约束下匹配失败或相关性不足；"
+                             "未找到满足约束的轨迹，请检查原图方向、匹配质量或搜索范围。")
+        history.append(states)
+        previous = states
+    index = max(range(len(previous)), key=lambda i: previous[i][1])
+    path = []
+    for states in reversed(history):
+        _, _, candidate, index = states[index]
+        path.append(candidate)
+    return path[::-1]
+
+
+def register_monotone_x(guides, reference, direction, *, ry, rx, highpass_radius,
+                        overlap_fraction, refinement_radius, refinement_step, min_ncc):
+    """Two-stage NCC path on t,y,x guides with the reference pinned at (0,0)."""
+    ref = np.asarray(guides[reference], dtype=np.float64)
+    rv = np.isfinite(ref)
+    r = highpass(ref, rv, radius=highpass_radius)
+    anchor = [(1., 0, 0)]
+
+    def rows(coarse_path=None):
+        for i, frame in enumerate(guides):
+            if i == reference:
+                yield anchor
+                continue
+            moving = np.asarray(frame, dtype=np.float64)
+            mv = np.isfinite(moving)
+            m = highpass(moving, mv, radius=highpass_radius)
+            coarse_score, score = _ncc_scorers(r, m, rv, mv, overlap_fraction)
+            if coarse_path is None:
+                xs, ys = range(-rx, rx + 1), range(-ry, ry + 1)
+                evaluate = coarse_score
+            else:
+                _, y, x = coarse_path[i]
+                xs = np.unique(_refinement_positions(x, rx, refinement_radius, refinement_step).round(4)).tolist()
+                ys = np.unique(_refinement_positions(y, ry, refinement_radius, refinement_step).round(4)).tolist()
+                evaluate = score
+            # y has no path constraint: only its best valid match per x matters.
+            best = [max(((evaluate(y, x), y, x) for y in ys), key=lambda c: c[0]) for x in xs]
+            if coarse_path is None:
+                yield [c for c in best if c[0] >= -1]
+            else:
+                yield [c for c in best if c[0] > -1 and c[0] >= min_ncc]
+
+    coarse_path = _monotone_path(rows(), direction)
+    path = _monotone_path(rows(coarse_path), direction)
+    return [
+        {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1., "search_boundary": False}
+        if i == reference else _registration_report(ref, frame, rv, np.isfinite(frame), coarse, fine, ry, rx)
+        for i, (frame, coarse, fine) in enumerate(zip(guides, coarse_path, path))
     ]
-    s, y, x = max(fine, key=lambda item: item[0])
-    shifted, ok = sample_spatial(moving, y, x, mv)
-    return dict(
-        sample_dy=round(y, 4),
-        sample_dx=round(x, 4),
-        highpass_ncc=float(s),
-        coarse_separated_peak_gap=float(best[0] - separated),
-        raw_ncc=corr(ref, shifted, ok & rv),
-        overlap_pixels=int((ok & rv).sum()),
-        search_boundary=bool((ry > 0 and abs(best[1]) == ry) or (rx > 0 and abs(best[2]) == rx)),
-    )
 
 
 def estimate_row_shifts_1d(
