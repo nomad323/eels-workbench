@@ -8,6 +8,7 @@ from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.large_arrays import check_dense_work, reduce_array
 from ..kernels.spectral import _spectrum_tiles
 from ..packet import DataPacket
+from .. import registered_sum
 from ..plotting import make_image_figure, make_spectra_figure
 
 
@@ -49,6 +50,13 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     method = params.get("method", "contrast")
     if method not in ("manual","spatial_position","haadf_quantile","spectral_kmeans","contrast") or not 2 <= k <= 5:
         raise ValueError("未知分区方法或分区数须为 2–5")
+    registered = registered_sum.enabled(params)
+    if registered:
+        if pkt.haadf is None:
+            raise ValueError('配准分区均谱需要配对 HAADF。')
+        if 't' in pkt.axes:
+            from ..scratch_blocks.frame_stack import _stack_packet
+            pkt = _stack_packet(pkt, {**params, 'align_zlp': True, 'stack_mode': 'mean'}, {})
     warnings = list(pkt.warnings)
     axes = [a for a in pkt.axes if a != "E"]
     spectra = np.moveaxis(pkt.data, pkt.axes.index("E"), -1)
@@ -155,30 +163,52 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
             new_masks[tag] = mask_c
             region_series[tag] = np.zeros(spectra.shape[-1])
 
-    # Only gather tile-sized sets of complete rows. Do not materialize a copy
-    # of every valid spectrum just to compute the all-region mean.
-    # Per-channel means over the pixels measured at that channel (NaN where none).
-    mean_all = np.zeros(spectra.shape[-1])
-    counts = {None: np.zeros(spectra.shape[-1], dtype=np.intp),
-              **{tag: np.zeros(spectra.shape[-1], dtype=np.intp) for tag in region_series}}
-
-    def accumulate(total, key, rows):
-        use = np.isfinite(rows)
-        total += np.sum(rows, axis=0, where=use, dtype=np.float64)
-        counts[key] += use.sum(axis=0)
-
-    for tile in _spectrum_tiles(spectra.shape):
-        part = spectra[tile]
-        accumulate(mean_all, None, part[valid_grid[tile]])
+    meta = dict(pkt.meta)
+    background = pkt.background
+    if registered and region_series:
+        # Each area gets its OWN reference and support. Never average the means
+        # of independently registered areas to manufacture the all-region mean.
+        loc = [a for a in axes if a != 'q']
+        factors = {a:pkt.data.shape[pkt.axes.index(a)] for a in loc}
+        diagnostics = {}
+        def registered_mean(tag, membership):
+            source = pkt.copy_with(background=pkt.background if tag == 'all' else None, masks={})
+            out = registered_sum.reduce_groups(source, factors, set(axes), slice(None), 'mean_valid',
+                                               params, pkt.coords, membership)
+            diagnostics[tag] = out.meta['registered_sum']
+            warnings.extend(w for w in out.warnings if w not in warnings)
+            return out
+        full = registered_mean('all', valid_grid)
+        mean_all, background = full.data, full.background
         for cid, mask in area_masks.items():
             tag = f'area {cid}'
             if tag in region_series:
-                accumulate(region_series[tag], tag, part[mask[tile]])
-    for key, total in ((None, mean_all), *region_series.items()):
-        np.divide(total, counts[key], out=total, where=counts[key] > 0)
-        total[counts[key] == 0] = np.nan
+                region_series[tag] = registered_mean(tag, mask).data
+        meta['partition_registered_means'] = diagnostics
+    else:
+        # Only gather tile-sized sets of complete rows. Do not materialize a copy
+        # of every valid spectrum just to compute the all-region mean.
+        # Per-channel means over the pixels measured at that channel (NaN where none).
+        mean_all = np.zeros(spectra.shape[-1])
+        counts = {None: np.zeros(spectra.shape[-1], dtype=np.intp),
+                  **{tag: np.zeros(spectra.shape[-1], dtype=np.intp) for tag in region_series}}
 
-    meta = dict(pkt.meta)
+        def accumulate(total, key, rows):
+            use = np.isfinite(rows)
+            total += np.sum(rows, axis=0, where=use, dtype=np.float64)
+            counts[key] += use.sum(axis=0)
+
+        for tile in _spectrum_tiles(spectra.shape):
+            part = spectra[tile]
+            accumulate(mean_all, None, part[valid_grid[tile]])
+            for cid, mask in area_masks.items():
+                tag = f'area {cid}'
+                if tag in region_series:
+                    accumulate(region_series[tag], tag, part[mask[tile]])
+        for key, total in ((None, mean_all), *region_series.items()):
+            np.divide(total, counts[key], out=total, where=counts[key] > 0)
+            total[counts[key] == 0] = np.nan
+
     meta.pop('partition_segments', None)
     meta["partition_label_map"] = labels.astype(float)
     meta["partition_guide"] = np.atleast_2d(guide)
@@ -203,13 +233,13 @@ def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[
     return pkt.copy_with(
         kind="multi_spectra",
         axes=["E"],
-        data=mean_all,
+        data=mean_all, background=background,
         coords={"E": pkt.coords["E"]} if "E" in pkt.coords else {},
         masks=new_masks,
         series=region_series,
         meta=meta,
         warnings=warnings,
-        provenance=pkt.provenance + [f"auto_partition_{method}_k{k}"],
+        provenance=pkt.provenance + (["registered_area_means"] if registered and region_series else []) + [f"auto_partition_{method}_k{k}"],
     )
 
 
@@ -289,6 +319,7 @@ register_block(
                     {"value": "spectral_kmeans", "label": "EELS 谱形状聚类 (SVD + K-Means)"},
                 ],
             ),
+            *registered_sum.controls(temporal=True),
             ParamSpec("connected", "每区联通（四邻接）", kind="checkbox", default=True),
             ParamSpec("one_direction", "单方向直线边界", kind="checkbox", default=False),
             ParamSpec("direction", "分区方向", kind="select", default="horizontal", options=[

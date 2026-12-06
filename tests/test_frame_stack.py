@@ -15,6 +15,7 @@ from workbench.engine import WorkbenchEngine
 from workbench.kernels import large_arrays
 from workbench.kernels.npy_io import AxisCoord, scan_synchronized_directory
 from workbench.kernels.spatial import register_2d, sample_spatial
+from workbench.kernels.spectral_ncc import match_windows
 from workbench.packet import DataPacket
 from workbench.scratch_blocks.frame_stack import BLOCK_SPEC as STACK, _stack_array, _stack_packet
 
@@ -37,10 +38,158 @@ def packet(offsets=((0, 0), (1, -2), (-1, 1))):
               "row_shifts_px": np.zeros(12), "zlp_axis_rezeroed": True, "source_role": "measurement"})
 
 
+def zlp_packet(offsets=((0, 0), (1, -2), (-1, 1))):
+    pkt = packet(offsets)
+    e = np.arange(65.)
+    x, q = np.arange(16)[:, None], np.arange(2)
+    peak = 24 + x % 3 + q
+    drift = 1.5 * ((x + q) % 3 - 1)  # opposite signs at neighboring spectra
+    frames = []
+    for i, (dy, dx) in enumerate(offsets):
+        shape = np.exp(-.5 * ((e - (peak + i * drift)[..., None]) / 1.6)**2)
+        frames.append(shifted(100 * pkt.haadf[0, ..., None, None] * shape, -dy, -dx))
+    data = np.stack(frames)
+    return pkt.copy_with(data=data, background=pkt.haadf[..., None, None] * np.broadcast_to(e, data.shape),
+                         coords={**pkt.coords, 'E': AxisCoord(-.02, .48, 'eV')})
+
+
 class FrameStackTests(unittest.TestCase):
     def compute(self, pkt=None, *, finalize=True, **params):
         compute = STACK.compute_fn if finalize else _stack_packet
-        return compute(pkt if pkt is not None else packet(), {"max_shift": 3, **params}, {})
+        # Spatial-only fixtures (ramps and single-channel intensities) have no ZLP.
+        return compute(pkt if pkt is not None else packet(), {"max_shift": 3, "align_zlp": False, **params}, {})
+
+    def test_default_matches_local_zlp_after_haadf_not_frame_mean_or_absolute_zero(self):
+        offsets = [(0, 0), (1, -2), (-1, 1)]
+        pkt = zlp_packet(offsets)
+        before = pkt.data.copy()
+        # Force tiles in position/q and a non-last E axis; preserve native order on return.
+        axes = ['E', 'x', 't', 'q', 'y']
+        perm = [pkt.axes.index(a) for a in axes]
+        permuted = pkt.copy_with(axes=axes, data=pkt.data.transpose(perm), background=pkt.background.transpose(perm),
+                                 haadf=pkt.haadf.transpose(2, 0, 1), masks={})
+        e = np.arange(pkt.data.shape[-1])
+        with patch.object(large_arrays, 'TILE_VALUES', 512):
+            for ref, mode in [(0, 'sum'), (1, 'mean')]:
+                out = _stack_packet(permuted, {'reference_frame': ref, 'stack_mode': mode, 'max_shift': 3}, {})
+                info = out.meta['frame_stack']['zlp_alignment']
+                self.assertAlmostEqual(info['max_abs_sample_shift_ch'], (2 - ref) * 1.5)
+                self.assertEqual(out.coords['E'], pkt.coords['E'])
+                for x in (5, 6):
+                    for q in (0, 1):
+                        drift = 1.5 * ((x + q) % 3 - 1)
+                        for actual, source in [(out.data, pkt.data), (out.background, pkt.background)]:
+                            spectra = [np.interp(e + (i - ref) * drift, e, source[i, 6 + dy, x + dx, q],
+                                                 left=np.nan, right=np.nan) for i, (dy, dx) in enumerate(offsets)]
+                            expected = np.sum(spectra, axis=0) if mode == 'sum' else np.mean(spectra, axis=0)
+                            dy, dx = offsets[ref]
+                            np.testing.assert_allclose(actual[:, x + dx, q, 6 + dy], expected, atol=1e-10)
+        np.testing.assert_array_equal(pkt.data, before)
+
+    def test_fractional_spatial_correspondence_precedes_spectral_ncc_on_line_scan(self):
+        x, e = np.arange(12)[:, None], np.arange(51.)
+        # Known fractional shift of the spatial mixture, not of either neighbor.
+        mov = (80 + 30 * (x % 2)) * np.exp(-.5 * ((e - 21 - 2 * (x % 2)) / 1.7)**2)
+        delta = 2.35
+        ref = np.stack([5 + 2 * np.interp(e + delta, e, .5 * (row + nxt), right=np.nan)
+                        for row, nxt in zip(mov, np.vstack((mov[1:], mov[-1:])))])
+        h = np.random.default_rng(5).uniform(1., 8., (2, 12))
+        pkt = DataPacket('line', axes=['t', 'z', 'E'], data=np.stack([ref, mov]), haadf=h,
+                         coords={'E': AxisCoord(.1, -2., 'eV')})
+        match = dict(sample_dy=0., sample_dx=.5, highpass_ncc=.99, search_boundary=False)
+        with patch('workbench.scratch_blocks.frame_stack.register_2d', return_value=match):
+            out = _stack_packet(pkt, {}, {})
+        moving = .5 * (mov[4] + mov[5])
+        expected = ref[4] + np.interp(e + delta, e, moving, left=np.nan, right=np.nan)
+        np.testing.assert_allclose(out.data[4], expected, atol=1e-10)
+        self.assertTrue(np.isnan(out.data[-1]).all())
+
+    def test_disconnected_signed_spectral_islands_match_despite_brightest_feature_switch(self):
+        # No two finite energy bins are neighbors. The strongest feature changes
+        # identity, so neither a center difference nor a continuous fit can pass.
+        sites = np.array([6, 8, 11, 14, 17, 19, 22, 24, 27, 30])
+        r = np.array([-1., 10., 1., 4., 9.9, 0., 3., -2., 7., 2.])
+        m = 2*r + 5
+        m[4] += 1
+        self.assertNotEqual(r.argmax(), m.argmax())
+        data = np.full((2, 10, 2, 41), np.nan)
+        for q, drift in enumerate((3, -2)):
+            data[0, :, q, sites] = r[:, None]
+            data[1, :, q, sites + drift] = m[:, None]
+        image = np.tile(np.random.default_rng(8).normal(size=10), (2, 1))
+        pkt = DataPacket('islands', axes=['t', 'x', 'q', 'E'], data=data, haadf=image,
+                         coords={'E': AxisCoord(.01, -.2, 'eV')})
+        out = _stack_packet(pkt, {'max_shift': 0}, {})
+        info = out.meta['frame_stack']['zlp_alignment']
+        self.assertEqual(info['method'], 'located_zlp_band_ncc')
+        self.assertEqual(info['valid_per_frame'], [20, 20])
+        self.assertGreater(info['min_accepted_ncc_per_frame'][1], .99)
+        for q in range(2):
+            expected = np.full(41, np.nan)
+            expected[sites] = r + m
+            np.testing.assert_array_equal(out.data[5, q], expected)
+
+    def test_fractional_ncc_uses_measured_pairs_and_can_be_disabled(self):
+        e = np.arange(49.)
+        moving = np.random.default_rng(225).normal(size=e.shape)
+        moving[12:20] = np.nan
+        ref = 7 + 1.4 * np.interp(e - 1.3, e, moving, left=np.nan, right=np.nan)
+        ref[26:31] = np.inf
+        args = dict(limit=5, min_channels=5, min_overlap=.5, min_ncc=.7)
+        shift, score = match_windows(ref[None], moving[None], subchannel=True, **args)
+        np.testing.assert_allclose(shift, [-1.3], atol=1e-10)
+        np.testing.assert_allclose(score, [1.])
+        integer, coarse = match_windows(ref[None], moving[None], subchannel=False, **args)
+        np.testing.assert_array_equal(integer, [-1.])
+        self.assertLess(coarse[0], score[0])
+
+    def test_spectral_ncc_rejects_ambiguous_low_quality_and_tiny_overlaps(self):
+        rng = np.random.default_rng(21)
+        r = rng.normal(size=33)
+        periodic = np.tile([0., 4., -1.], 11)
+        sparse = np.where(np.arange(33) < 6, r, np.nan)
+        refs = np.stack([r, periodic, r, r, r, r])
+        movs = np.stack([np.full(33, .1), periodic, sparse, rng.normal(size=33),
+                         np.where(np.arange(33) < 2, r, np.inf), r])
+        shift, score = match_windows(refs, movs, limit=5, min_channels=5, min_overlap=.5,
+                                     min_ncc=.95, subchannel=False)
+        np.testing.assert_array_equal(shift, [np.nan] * 5 + [0.])
+        np.testing.assert_allclose(score, [np.nan] * 5 + [1.])
+
+    def test_zlp_bad_pairs_do_not_fall_back_or_contaminate_other_q(self):
+        pkt = zlp_packet([(0, 0), (1, -2)])
+        pkt.data[1, 7, 3, 0] = 4.  # same HAADF location as y=6,x=5 in frame 0
+        pkt.data[1, 7, 3, 1, 50] = np.nan
+        out = _stack_packet(pkt, {'max_shift': 3}, {})
+        self.assertTrue(np.isnan(out.data[6, 5, 0]).all())
+        self.assertTrue(np.isnan(out.background[6, 5, 0]).all())
+        self.assertTrue(np.isfinite(out.data[6, 5, 1, 24]))
+        # q=1 has delta=-1.5: exactly two output channels need missing channel 50.
+        self.assertTrue(np.isnan(out.data[6, 5, 1, 51:53]).all())
+        self.assertTrue(np.isfinite(out.data[6, 5, 1, [50, 53]]).all())
+        self.assertTrue(any('部分 ZLP' in w for w in out.warnings))
+        self.assertTrue(np.isfinite(out.haadf[6, 5]))
+        self.assertTrue(out.masks['area'][6, 5])
+        limited = _stack_packet(pkt, {'max_shift': 3, 'zlp_max_shift_ch': 1}, {})
+        self.assertTrue(np.isnan(limited.data[6, 5, 1]).all())
+        self.assertTrue(np.isfinite(limited.data[6, 4, 0]).all())  # no local drift
+        with self.assertRaisesRegex(ValueError, 'ZLP 匹配后没有共同有效'):
+            _stack_packet(pkt.copy_with(data=np.ones_like(pkt.data)), {}, {})
+
+    def test_zlp_unspecified_energy_origin_requires_explicit_window_or_opt_out(self):
+        pkt = zlp_packet()
+        manual = pkt.copy_with(coords={**pkt.coords, 'E': AxisCoord(1, 0, 'ch')})
+        with self.assertRaisesRegex(ValueError, '指定 ZLP 中心通道'):
+            _stack_packet(manual, {'max_shift': 3}, {})
+        out = _stack_packet(manual, {'zlp_center_ch': 24, 'max_shift': 3}, {})
+        calibrated = _stack_packet(pkt, {'max_shift': 3}, {})
+        np.testing.assert_array_equal(calibrated.data, out.data)
+        raw = self.compute(pkt, finalize=False)
+        self.assertGreater(out.data[5, 6, 0, 24], raw.data[5, 6, 0, 24])
+        for bad in ({'zlp_center_ch': 999}, {'zlp_halfwidth_ch': 0}, {'zlp_max_shift_ch': -2},
+                    {'zlp_min_ncc': 1.1}, {'zlp_min_channels': 2}, {'zlp_min_overlap': 0}, {'zlp_subchannel': 'false'}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _stack_packet(pkt, {'max_shift': 3, **bad}, {})
 
     def test_integer_registration_sums_all_channels_and_companions_without_mutating_input(self):
         pkt = packet()
@@ -232,7 +381,7 @@ class FrameStackTests(unittest.TestCase):
         self.assertEqual(len(STACK.render_fn(out, STACK.default_params(), {})[0]), 2)
         image_pkt = pkt.copy_with(modality="HAADF", axes=["t", "y", "x"], data=pkt.haadf,
             haadf=pkt.haadf, background=None, masks={})
-        image = self.compute(image_pkt)
+        image = self.compute(image_pkt, align_zlp=True)
         self.assertEqual(image.axes, ["y", "x"])
         self.assertEqual(image.kind, "image_2d")
         np.testing.assert_array_equal(image.data, image.haadf)
@@ -254,10 +403,10 @@ class FrameStackTests(unittest.TestCase):
 
     def test_bad_parameters_missing_t_and_single_frame(self):
         pkt = packet()
-        for params in ({"reference_frame": 3}, {"reference_frame": 1.5}, {"max_shift": -1},
+        for params in ({"reference_frame": 3}, {"reference_frame": 1.5}, {"max_shift": -2},
                        {"stack_mode": "median"}, {"x_drift_direction": "up"},
                        {"min_ncc": float("nan")}, {"min_ncc": True},
-                       {"min_overlap": 0}, {"refinement_step": 0}, {"highpass_radius": 0}):
+                       {"min_overlap": 0}, {"refinement_step": 0}, {"highpass_radius": 0}, {"align_zlp": "false"}):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 self.compute(pkt, **params)
         no_t = pkt.copy_with(axes=pkt.axes[1:], data=pkt.data[0])
@@ -267,7 +416,7 @@ class FrameStackTests(unittest.TestCase):
             self.compute(no_t)
         one = pkt.copy_with(data=pkt.data[:1], haadf=pkt.haadf[:1], background=pkt.background[:1],
                             masks={"area": pkt.masks["area"][:1]})
-        out = self.compute(one)
+        out = self.compute(one, align_zlp=True)
         np.testing.assert_array_equal(out.data, one.data[0])
         self.assertTrue(any("仅 1 帧" in w for w in out.warnings))
 
@@ -284,7 +433,7 @@ class FrameStackTests(unittest.TestCase):
         self.assertEqual(result["sample_dx"], 1)
 
     def test_sequence_files_import_stack_and_failed_parameter_update_is_atomic(self):
-        pkt = packet()
+        pkt = zlp_packet()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             data_dir = root / "inputs"
@@ -299,7 +448,7 @@ class FrameStackTests(unittest.TestCase):
             self.assertEqual(engine.cached_packets[source.node_id].axes, ["t", "y", "x", "E"])
             node = engine.add_child_block(source.node_id, "frame_stack", {"max_shift": 3})
             output = engine.cached_packets[node.node_id]
-            expected = self.compute(pkt)
+            expected = self.compute(pkt, align_zlp=True)
             np.testing.assert_array_equal(output.data, expected.data[..., 0, :])
             np.testing.assert_array_equal(output.haadf, expected.haadf)
             self.assertNotIn("t", output.meta["haadf_coordinates"])
@@ -313,7 +462,7 @@ class FrameStackTests(unittest.TestCase):
 
     def test_engine_catalog_schema_native_input_replay_and_downstream_recompute(self):
         load_builtin_blocks()
-        pkt = packet()
+        pkt = zlp_packet()
         source_id = "test_frame_source"
         register_block(BlockDefinition(source_id, "Test", "ingest", "Synthetic", [], is_root=True,
             compute_fn=lambda p, params, ctx: pkt.copy_with(), render_fn=lambda p, params, ctx: ([], {}, "ok", "")))

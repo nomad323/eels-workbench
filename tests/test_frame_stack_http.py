@@ -16,7 +16,7 @@ import zipfile
 import numpy as np
 import uvicorn
 
-from tests.test_frame_stack import packet
+from tests.test_frame_stack import zlp_packet
 from workbench.engine import WorkbenchEngine
 from workbench.kernels.npy_io import scan_synchronized_directory
 
@@ -29,7 +29,7 @@ class FrameStackHTTPTests(unittest.TestCase):
             root = Path(folder)
             inputs = root / "inputs"
             inputs.mkdir()
-            pkt = packet(((0, 0), (1, 1), (-1, 3)))
+            pkt = zlp_packet(((0, 0), (1, 1), (-1, 3)))
             for role, array, axes in (("EELS Image", pkt.data, pkt.axes),
                                       ("HAADF", pkt.haadf, ["t", "y", "x"])):
                 stem = inputs / f"Sequence Synchronized {role} 779"
@@ -76,7 +76,8 @@ class FrameStackHTTPTests(unittest.TestCase):
                     ui = next(n for n in executed['state']['nodes'] if n['node_id'] == nid)
                     self.assertFalse(ui['pending'])
                     self.assertEqual(ui["axes"], ["y", "x", "q", "E"])
-                    self.assertEqual(ui['shape'], [10, 13, 2, 5])
+                    self.assertEqual(ui['shape'], [10, 13, 2, 65])
+                    self.assertIs(ui['params_values']['align_zlp'], True)
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
                     drift = next(p for p in ui["params_schema"] if p["name"] == "x_drift_direction")
                     self.assertEqual((drift["kind"], drift["tier"], drift["default"]), ("select", "heavy", "free"))

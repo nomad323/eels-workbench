@@ -8,6 +8,7 @@ from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
 from ..kernels.large_arrays import float64_input, reduce_array
 from ..packet import DataPacket
+from .. import registered_sum
 from ..plotting import make_image_figure, make_spectra_figure
 
 
@@ -40,6 +41,37 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
         slicer[idx] = slice(start, stop)
         if pkt.axes[idx] in coords:
             coords[pkt.axes[idx]] = coords[pkt.axes[idx]].selected(length, slicer[idx])
+    if registered_sum.enabled(params) and any(a in ('x', 'y', 'z', 't') for a in chosen):
+        if agg_mode not in ('mean_valid', 'sum_valid'):
+            raise ValueError('配准积分仅支持有效通道求和或平均')
+        q_roi = slicer[pkt.axes.index('q')] if 'q' in pkt.axes else slice(None)
+        if pkt.haadf is None:
+            raise ValueError('配准积分需要同网格 HAADF，普通积分可关闭配准。')
+        from ..scratch_blocks.spatial_crop import transform_companions
+        from ..scratch_blocks.frame_stack import _stack_packet
+        # Position/time cuts select members first; q cuts are on the reference
+        # grid AFTER matching (the ZLP/q search still sees the original grid).
+        pre = [s if a != 'q' else slice(None) for a,s in zip(pkt.axes, slicer)]
+        if any(s != slice(None) for s in pre):
+            h, masks, bg = transform_companions(pkt, lambda a,names,_mask: a[tuple(pre[pkt.axes.index(n)] for n in names)])
+            pkt = pkt.copy_with(data=pkt.data[tuple(pre)], haadf=h, masks=masks, background=bg, coords=coords)
+        if 't' in chosen:
+            pkt = _stack_packet(pkt, {**params, 'align_zlp': True,
+                                      'stack_mode': 'mean' if agg_mode == 'mean_valid' else 'sum'}, {})
+            chosen = [a for a in chosen if a != 't']
+            if not chosen and q_roi == slice(None):
+                return pkt.copy_with(provenance=pkt.provenance + [f'integrate_t_{agg_mode}'])
+        if not any(a in ('x','y','z') and pkt.data.shape[pkt.axes.index(a)] > 1 for a in chosen):
+            follow = {**params, 'axes':chosen, 'register_members':False}
+            if 'q' not in pkt.axes:
+                follow.update(subrange_lo_pct=0, subrange_hi_pct=100)
+            return _compute_spatial_integrate(pkt, follow, _ctx)
+        factors = {a:pkt.data.shape[pkt.axes.index(a)] for a in chosen if a in ('x','y','z')}
+        out = registered_sum.reduce_groups(pkt, factors, set(chosen), q_roi, agg_mode, params, coords)
+        out.kind = "spectrum_1d" if out.axes == ["E"] else "image_2d" if "E" not in out.axes else "eels_cube"
+        if out.axes == ['E']:
+            out.series = {f"积分谱 ({pkt.sample_id})": out.data}
+        return out
     sum_axes = tuple(pkt.axes.index(ax) for ax in chosen)
     work = pkt.data[tuple(slicer)]
     reduced = strict_axis_sum(work, sum_axes, mode=agg_mode)
@@ -143,6 +175,7 @@ register_block(
                     {"value": "sum_valid", "label": "有效支持像素总计数 (Sum)"},
                 ],
             ),
+            *registered_sum.controls(temporal=True),
             ParamSpec("subrange_lo_pct", "子区间裁切起点 (%)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=90.0, step=1.0),
             ParamSpec("subrange_hi_pct", "子区间裁切终点 (%)", kind="slider", tier="heavy", default=100.0, min_val=10.0, max_val=100.0, step=1.0),
             ParamSpec("view_e_lo_pct", "显示能区左端 (% 实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=95.0, step=1.0),

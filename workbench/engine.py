@@ -1132,7 +1132,13 @@ class WorkbenchEngine(ForwardExecution):
                     if source_format and (result.packet.meta.get(source_format) != "dm4" or
                                           spec["name"] == "haadf_dm4_dataset" and result.packet.modality == "HAADF"):
                         spec["kind"] = "hidden"
-                if node.block_id == "frame_stack" and spec["name"] == "reference_frame" and parent is not None and "t" in parent.axes:
+                if node.block_id in ('eels_spatial_integrate', 'spatial_pooling', 'auto_partition'):
+                    name = spec['name']
+                    temporal = name in ('reference_frame', 'max_shift')
+                    if name.startswith('zlp_') or name == 'q_max_shift_ch' or temporal:
+                        if not values.get('register_members') or (temporal and parent is not None and 't' not in parent.axes):
+                            spec['kind'] = 'hidden'
+                if node.block_id in ("frame_stack", "eels_spatial_integrate", "auto_partition") and spec["name"] == "reference_frame" and parent is not None and "t" in parent.axes:
                     spec["max_val"] = parent.data.shape[parent.axes.index("t")] - 1
                 if node.block_id in ("spatial_crop", "spatial_pooling") and parent is not None:
                     axis, _, control = spec["name"].partition("_")

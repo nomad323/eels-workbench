@@ -8,6 +8,7 @@ from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels import large_arrays
 from ..kernels.large_arrays import empty_output, reduction_tiles, tile_shape, tiles
 from ..packet import ValueStats
+from .. import registered_sum
 from ..kernels.npy_io import AxisCoord
 from .spatial_crop import SPATIAL, integer, render as render_spatial, transform_companions, transformed_meta
 
@@ -139,6 +140,8 @@ def compute(pkt, params, ctx):
         return tuple(factors.get(axis, 1) for axis in axes)
 
     main_factors = axis_factors(pkt.axes)
+    if registered_sum.enabled(params) and math.prod(main_factors) > 1 and 'E' in pkt.axes:
+        return registered_sum.reduce_groups(pkt.copy_with(warnings=warnings), factors, set(), slice(None), mode, params, coords)
     shape = tuple(n // f for n, f in zip(pkt.data.shape, main_factors))
     # For mapped results the extra passes for the 1D/2D projection and exact
     # claim check otherwise fault the output back from disk. Same finite counts.
@@ -166,6 +169,7 @@ BLOCK_SPEC = BlockDefinition(
     summary="沿命名空间轴 x/y/z 按整数因子做不重叠像素合并，可选求和（默认，累加计数）或平均。因子 1 保持该轴；E/q/t 不合并。同步变换 HAADF、背景和掩膜；标尺步长乘因子、原点移到合并像素中心。非整除边缘可明确裁去并警告或拒绝执行；任何缺测保持 NaN，掩膜须全部覆盖。旧分区/逐像素诊断和附带积分谱需在新网格重算。",
     requires_any_axes=list(SPATIAL), produces_desc="降采样的空间网格；保留能量、动量和帧轴",
     params=[ParamSpec(axis + "_factor", axis + " 合并因子", kind="number", default=1, min_val=1, step=1) for axis in SPATIAL] + [
+        *registered_sum.controls(),
         ParamSpec("pool_mode", "合并方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均"}]),
         ParamSpec("edge_policy", "非整除边缘", kind="select", default="trim", options=[

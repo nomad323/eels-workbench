@@ -4,7 +4,8 @@ from __future__ import annotations
 import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec
-from ..kernels.large_arrays import empty_output, reduce_array, tiles
+from ..kernels.large_arrays import empty_output, reduce_array, tile_shape, tiles
+from .. import spectral_registration as reg
 from ..kernels.spatial import register_2d, register_monotone_x, sample_spatial
 from ..packet import ValueStats
 from ..plotting import make_image_figure, make_spectra_figure
@@ -16,7 +17,8 @@ X_DRIFT_LABELS = {"free": "不限", "right": "向右漂移", "left": "向左漂�
 
 def _front(array, names, plane, frames):
     """View as t,y,x,payload; a line scan has one synthetic y pixel."""
-    order = (["t"] if "t" in names else []) + plane + [a for a in names if a not in plane + ["t"]]
+    payload = [a for a in names if a not in plane + ["t", "E"]]
+    order = (["t"] if "t" in names else []) + plane + payload + (["E"] if "E" in names else [])
     front = np.transpose(array, [names.index(a) for a in order])
     if "t" not in names:
         front = np.broadcast_to(front, (frames,) + front.shape)
@@ -31,40 +33,48 @@ def _guide(frame):
 
 
 def _sample_tile(frame, key, dy, dx, mask=False):
-    """Reuse strict bilinear sampling on bounded, NaN-padded source windows.
-
-    Supplying geometric validity keeps E/q channel missingness independent;
-    the kernel's default all-channel validity would discard entire spectra.
-    """
+    """Constant translation: add contiguous source slices, not a padded cube/gather."""
     shape = tuple(s.stop - s.start for s in key)
-    base = [int(np.floor(key[0].start + dy)), int(np.floor(key[1].start + dx))]
-    window_shape = (shape[0] + 1, shape[1] + 1) + shape[2:]
-    window = np.full(window_shape, np.nan, dtype=np.float64)
-    starts = [max(0, b) for b in base]
-    stops = [min(frame.shape[i], base[i] + window_shape[i]) for i in range(2)]
-    if all(a < b for a, b in zip(starts, stops)):
-        src = tuple(slice(a, b) for a, b in zip(starts, stops)) + key[2:]
-        dst = tuple(slice(a - origin, b - origin) for a, b, origin in zip(starts, stops, base))
-        window[dst] = frame[src]
-    if mask:
-        window[window == 0] = np.nan  # every contributing mask pixel must be true
-    window[~np.isfinite(window)] = np.nan
-    fy, fx = dy - np.floor(dy), dx - np.floor(dx)
-    if fy == 0 and fx == 0:
-        return window[:shape[0], :shape[1]]
-    sampled, _ = sample_spatial(window, fy, fx, valid=np.ones(window_shape[:2], dtype=bool))
-    return sampled[:shape[0], :shape[1]]
+    out = np.full(shape, np.nan)
+    oy, ox = int(np.floor(dy)), int(np.floor(dx))
+    fy, fx = dy-oy, dx-ox
+    weighted = [(oy+y, ox+x, wy*wx) for y, wy in enumerate((1-fy, fy))
+                for x, wx in enumerate((1-fx, fx)) if wy*wx > 1e-10]
+    ys = max(key[0].start, -min(y for y,x,w in weighted))
+    ye = min(key[0].stop, frame.shape[0]-max(y for y,x,w in weighted))
+    xs = max(key[1].start, -min(x for y,x,w in weighted))
+    xe = min(key[1].stop, frame.shape[1]-max(x for y,x,w in weighted))
+    if ys >= ye or xs >= xe:
+        return out
+    target = out[ys-key[0].start:ye-key[0].start, xs-key[1].start:xe-key[1].start]
+    for i, (y,x,w) in enumerate(weighted):
+        part = frame[(slice(ys+y,ye+y), slice(xs+x,xe+x)) + key[2:]]
+        if mask:
+            if not i:
+                target.fill(1.)
+            target[(part == 0) | ~np.isfinite(part)] = np.nan
+        elif not i:
+            np.multiply(part, w, out=target, dtype=np.float64)
+        else:
+            target += np.multiply(part, w, dtype=np.float64)
+    target[~np.isfinite(target)] = np.nan
+    return out
 
 
-def _stack_array(array, names, plane, shifts, mode, mask=False, stats=None):
+def _stack_array(array, names, plane, shifts, mode, mask=False, stats=None, q_shifts=None):
     front, order = _front(array, names, plane, len(shifts))
     out = empty_output(front.shape[1:], bool if mask else np.float64)
     # Only the t-collapsed result plus bounded tiles, never a full aligned cube.
-    for key in tiles(out.shape):
+    steps = tile_shape(out.shape)
+    if q_shifts is not None:
+        steps = steps[:-1] + (out.shape[-1],)
+    for key in tiles(out.shape, steps):
         target = out[key]
         target.fill(True if mask else 0.)
-        for frame, (dy, dx) in zip(front, shifts):
-            sampled = _sample_tile(frame, key, dy, dx, mask)
+        for i, (dy, dx) in enumerate(shifts):
+            sampled = _sample_tile(front[i], key, dy, dx, mask)
+            if q_shifts is not None:
+                sampled = reg.sample_q(sampled[..., None], q_shifts[(i,) + key[:2]])[..., 0]
             if mask:
                 target &= np.isfinite(sampled)
             else:
@@ -73,10 +83,99 @@ def _stack_array(array, names, plane, shifts, mode, mask=False, stats=None):
             target /= len(shifts)
         if stats is not None:
             stats.add(target, int(np.count_nonzero(np.isfinite(target))))
+    return _restore_axes(out, names, plane, order)
+
+
+def _restore_axes(out, names, plane, order):
     if len(plane) == 1:
         out = out[0]
-    remaining = [a for a in names if a != "t"]
-    return np.transpose(out, [order.index(a) for a in remaining])
+    return np.transpose(out, [order.index(a) for a in names if a != "t"])
+
+
+def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, keep_q_shifts):
+    """Stack local spectrum pairs on the reference frame's spatial AND energy grid."""
+    ncc = settings['ncc']
+    band_lo, band_hi = None, None
+    shared = np.zeros(len(shifts), dtype=np.int64)
+    track_q = settings['q_status'] == 'bidirectional'
+    if track_q and set(pkt.axes) - set(plane + ['t', 'q', 'E']):
+        raise ValueError("q 浮动配准仅支持命名空间轴及 t/q/E")
+    front, order = _front(pkt.data, pkt.axes, plane, len(shifts))
+    bg = None if pkt.background is None else _front(pkt.background, pkt.axes, plane, len(shifts))[0]
+    out = empty_output(front.shape[1:])
+    bg_out = None if bg is None else empty_output(out.shape)
+    # Only full spectra in each tile; no frame-sized spectrum/shift copies.
+    whole = 2 if settings['has_q'] else 1
+    steps = tile_shape(out.shape)[:-whole] + out.shape[-whole:]
+    q_field = empty_output((len(shifts), *common.shape)) if track_q and keep_q_shifts else None
+    if q_field is not None:
+        q_field[reference] = 0.
+    q_min, q_max = np.full(len(shifts), np.nan), np.full(len(shifts), np.nan)
+    q_min[reference] = q_max[reference] = 0.
+    valid = np.zeros(len(shifts), dtype=np.int64)
+    shift_sums = np.zeros(len(shifts))
+    maximum = np.zeros(len(shifts))
+    lowest_ncc = np.full(len(shifts), np.nan)
+    attempted = 0
+    for key in tiles(out.shape, steps):
+        ref = front[reference][key]
+        overlap = common[key[:2]].reshape(ref.shape[:2] + (1,) * (ref.ndim - 3))
+        attempted += np.count_nonzero(np.broadcast_to(overlap, ref.shape[:-1]))
+        if not overlap.any():
+            out[key] = np.nan
+            if bg is not None:
+                bg_out[key] = np.nan
+            if q_field is not None:
+                q_field[(slice(None),) + key[:2]] = np.nan
+            stats.add(out[key], 0)
+            continue
+        ref_match = reg.reference(ref, settings, overlap)
+        for lo, trace, _, _ in ref_match.groups.values():
+            band_lo = lo if band_lo is None else min(band_lo, lo)
+            band_hi = max(band_hi or 0, lo+len(trace))
+        valid[reference] += ref_match.use.sum()
+        target = out[key]
+        target[:] = np.where(np.isfinite(ref), ref, np.nan)
+        if bg is not None:
+            ref_bg = bg[reference][key]
+            bg_out[key] = np.where(np.isfinite(ref_bg), ref_bg, np.nan)
+        for i, (dy, dx) in enumerate(shifts):
+            if i == reference:
+                continue
+            moving = _sample_tile(front[i], key, dy, dx)
+            dq, delta, scores, inherited = reg.match(ref_match, moving, settings)
+            shared[i] += inherited
+            if dq is not None:
+                if q_field is not None:
+                    q_field[(i,) + key[:2]] = dq
+                measured = dq[np.isfinite(dq)]
+                if measured.size:
+                    q_min[i] = np.fmin(q_min[i], measured.min())
+                    q_max[i] = np.fmax(q_max[i], measured.max())
+            good = delta[np.isfinite(delta)]
+            if good.size:
+                valid[i] += good.size
+                shift_sums[i] += good.sum()
+                maximum[i] = max(maximum[i], np.abs(good).max())
+                lowest_ncc[i] = np.fmin(lowest_ncc[i], scores.min())
+            target += reg.apply(moving, dq, delta)
+            if bg is not None:
+                bg_out[key] += reg.apply(_sample_tile(bg[i], key, dy, dx), dq, delta)
+        if mode == "mean":
+            target /= len(shifts)
+            if bg is not None:
+                bg_out[key] /= len(shifts)
+        stats.add(target, int(np.count_nonzero(np.isfinite(target))))
+    info = {"method": "located_zlp_band_ncc", "ncc_settings": ncc, "band_settings": settings,
+            "reference_band_extent_ch": [band_lo, band_hi], "shared_position_shift_per_frame": shared.tolist(),
+            "min_accepted_ncc_per_frame": [float(s) if np.isfinite(s) else None for s in lowest_ncc],
+            "q_status": settings['q_status'], "q_limit": settings['q_limit'],
+            "q_range_per_frame": [[float(a), float(b)] if np.isfinite(a) else None for a,b in zip(q_min,q_max)] if track_q else [],
+            "max_allowed_ch": ncc['limit'], "overlap_spectra_per_frame": int(attempted),
+            "valid_per_frame": valid.tolist(), "mean_sample_shift_ch": [s / n if n else None for s, n in zip(shift_sums, valid)],
+            "max_abs_sample_shift_ch": float(maximum.max())}
+    return (_restore_axes(out, pkt.axes, plane, order),
+            None if bg_out is None else _restore_axes(bg_out, pkt.axes, plane, order), info, q_field)
 
 
 def _number(params, key):
@@ -109,12 +208,14 @@ def _stack_packet(pkt, params, ctx):
     mode = params["stack_mode"]
     if mode not in ("sum", "mean"):
         raise ValueError("叠谱仅支持 sum/mean")
+    if not isinstance(params["align_zlp"], (bool, np.bool_)):
+        raise ValueError("帧间 ZLP 匹配开关须为布尔值")
     drift = params["x_drift_direction"]
     if drift not in ("free", "right", "left"):
         raise ValueError("原图 x 漂移方向须为不限、向右漂移或向左漂移")
     if drift != "free" and "x" not in plane:
         raise ValueError("叠谱的 x 漂移方向约束需要输入有命名 x 轴；无 x 轴时请选择不限")
-    limit = integer(params["max_shift"], "最大搜索位移")
+    limit = integer(params["max_shift"], "最大搜索位移", -1)
     radius = integer(params["highpass_radius"], "高通核半径", 1)
     min_ncc = _number(params, "min_ncc")
     overlap = _number(params, "min_overlap")
@@ -137,13 +238,17 @@ def _stack_packet(pkt, params, ctx):
     if pkt.background is not None and pkt.background.shape != pkt.data.shape:
         raise ValueError("背景与 EELS 网格不匹配，不能同步叠谱")
 
+    zlp_settings = reg.settings(pkt, params) if frames > 1 and "E" in pkt.axes and params["align_zlp"] else None
     guide_source = "HAADF" if pkt.haadf is not None else "EELS intensity" if "E" in pkt.axes else "image"
     guide_array, _ = _front(pkt.haadf if pkt.haadf is not None else pkt.data,
                             haadf_names if haadf_names is not None else pkt.axes, plane, frames)
     ref = _guide(guide_array[reference])
     if np.count_nonzero(np.isfinite(ref)) < 2:
         raise ValueError("参考帧没有足够的有效图像像素，不能进行互相关匹配")
-    settings = dict(ry=limit if len(plane) == 2 else 0, rx=limit, highpass_radius=radius,
+    # “Unlimited” means every translation of the sampled grid that can still
+    # overlap the reference. Keep zero on the synthetic line-scan axis.
+    ry, rx = (n - 1 if limit == -1 else min(limit, n - 1) for n in ref.shape)
+    settings = dict(ry=ry, rx=rx, highpass_radius=radius,
                     overlap_fraction=overlap, refinement_radius=refinement_radius,
                     refinement_step=refinement_step)
     guides, constrained = None, None
@@ -175,7 +280,7 @@ def _stack_packet(pkt, params, ctx):
             report = register_2d(ref, moving, **settings)
             if report["highpass_ncc"] <= -1 or report["highpass_ncc"] < min_ncc:
                 raise ValueError(f"叠谱：第 {i} 帧互相关匹配失败或相关性不足 (NCC={report['highpass_ncc']:.3f})；未跳帧或直接累加，请检查图像/参考帧/搜索范围")
-        if report["search_boundary"]:
+        if limit != -1 and report["search_boundary"]:
             warnings.append(f"叠谱：第 {i} 帧配准触及搜索边界，需复核或增大最大位移。")
         shifts[i] = report["sample_dy"], report["sample_dx"]
         _, valid = sample_spatial(moving, *shifts[i])
@@ -186,14 +291,27 @@ def _stack_packet(pkt, params, ctx):
     if frames == 1:
         warnings.append("叠谱：t 轴仅 1 帧，未执行帧间匹配，仅移除单帧 t 轴。")
     stats = ValueStats()
-    data = _stack_array(pkt.data, pkt.axes, plane, shifts, mode, stats=stats)
-    if not stats.finite:
-        raise ValueError("叠谱后没有所有帧共同有效的科学信号；不能以零替代缺测")
+    zlp_info = q_field = None
+    if zlp_settings is not None:
+        keep_q = any('q' in ns for ns in [haadf_names or [], *mask_names.values()])
+        data, background, zlp_info, q_field = _stack_zlp(pkt, plane, shifts, common, reference, mode, zlp_settings, stats, keep_q)
+        if zlp_info['q_status'] == 'too_short':
+            warnings.append("叠谱：q 轴不足 4 个通道，无法辨认双向位移；仅做 E 配准，q 未校正。")
+        if not stats.finite:
+            raise ValueError("叠谱：ZLP 匹配后没有共同有效的科学信号，请复核互相关窗、有效重叠、NCC 和能移范围；未退回未校正叠加。")
+        if min(zlp_info["valid_per_frame"]) < zlp_info["overlap_spectra_per_frame"]:
+            warnings.append("叠谱：共同空间内部分 ZLP 谱对的互相关匹配失败（支持不足、低相关、歧义或能移超限），对应位置/q 的叠谱保留 NaN。")
+    else:
+        data = _stack_array(pkt.data, pkt.axes, plane, shifts, mode, stats=stats)
+        background = None if pkt.background is None else _stack_array(pkt.background, pkt.axes, plane, shifts, mode)
+        if not stats.finite:
+            raise ValueError("叠谱后没有所有帧共同有效的科学信号；不能以零替代缺测")
     ctx["output_value_stats"] = stats
-    haadf = None if pkt.haadf is None else _stack_array(pkt.haadf, haadf_names, plane, shifts, mode)
-    masks = {name: _stack_array(mask, mask_names[name], plane, shifts, mode, mask=True)
+    haadf = None if pkt.haadf is None else _stack_array(pkt.haadf, haadf_names, plane, shifts, mode,
+                                                         q_shifts=q_field if 'q' in haadf_names else None)
+    masks = {name: _stack_array(mask, mask_names[name], plane, shifts, mode, mask=True,
+                                q_shifts=q_field if 'q' in mask_names[name] else None)
              for name, mask in pkt.masks.items()}
-    background = None if pkt.background is None else _stack_array(pkt.background, pkt.axes, plane, shifts, mode)
     remaining = [a for a in pkt.axes if a != "t"]
     meta = transformed_meta(pkt)
     for key in ("haadf_coordinates", "source_spatial_coordinates"):
@@ -202,13 +320,16 @@ def _stack_packet(pkt, params, ctx):
     meta["frame_stack"] = {"reference_frame": reference, "frame_values": pkt.axis_values("t"),
         "frame_label": pkt.axis_label("t"), "spatial_axes": plane, "guide_source": guide_source,
         "sample_shifts_px": shifts, "registration": reports, "mode": mode, "x_drift_direction": drift,
-        "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
+        "max_allowed_spatial_px": None if limit == -1 else limit,
+        "zlp_alignment": zlp_info, "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
+    steps = (["frame_stack_local_zlp_ncc"] if zlp_info else []) + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"]
     return pkt.copy_with(data=data, axes=remaining, coords=coords,
         kind="eels_4d" if "q" in remaining and "E" in remaining else "eels_cube" if "E" in remaining else "image_2d",
         haadf=haadf, masks=masks, background=background, series={}, meta=meta,
-        warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"frame_stack_t_{mode}_reference_{reference}_strict_support"])
+        warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + steps)
+
 
 def compute(pkt, params, ctx):
     from ..kernels.nan_lines import trim_nan_lines
@@ -241,22 +362,36 @@ def render(pkt, params, ctx):
         "原图 x 漂移方向": X_DRIFT_LABELS[info["x_drift_direction"]],
         "最大采样位移 (px)": float(np.abs(shifts).max()), "最低帧间 NCC": min(scores) if scores else None,
         "图像共同覆盖率": f"{100 * info['guide_common_fraction']:.1f}%", "输出轴": ", ".join(pkt.axes)}
+    zlp = info["zlp_alignment"]
+    if zlp:
+        metrics["q 浮动配准"] = zlp["q_status"]
+        ranges = [r for r in zlp['q_range_per_frame'] if r is not None]
+        if ranges:
+            metrics["q 采样位移范围 (ch)"] = f"{min(r[0] for r in ranges):.3g} … {max(r[1] for r in ranges):.3g}"
+        metrics["ZLP 匹配"] = "自动定位 ZLP 带 + 局部匹配"
+        metrics["最低有效谱对 NCC"] = min(s for s in zlp["min_accepted_ncc_per_frame"] if s is not None)
+        metrics["最大 ZLP 相对能移 (ch)"] = zlp["max_abs_sample_shift_ch"]
+        metrics["共用位置能移的弱 q 谱数"] = sum(zlp.get('shared_position_shift_per_frame', []))
+        metrics["最低逐帧 ZLP 有效率"] = f"{min(zlp['valid_per_frame']) / zlp['overlap_spectra_per_frame']:.1%}"
     return [result, trace], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
 BLOCK_SPEC = BlockDefinition(
     block_id="frame_stack", title="叠谱", category="geometry",
-    summary="沿命名 t 轴逐帧做归一化互相关平移配准，再同步求和（默认）或平均 HAADF、EELS 与背景，移除 t 轴，保留 E/q。优先使用逐帧同网格 HAADF；无 HAADF 时使用 EELS 强度投影。参考帧从 0 起编号；不循环、不补边，任一帧缺测的通道保留 NaN，掩膜取共同覆盖。低相关/无纹理/网格不匹配拒绝叠加，触及搜索边界提示复核。不校正能量漂移或非刚性畸变；附带旧积分谱/网格诊断需在叠谱后重算。",
+    summary="沿命名 t 轴逐帧做归一化互相关平移配准，再同步求和（默认）或平均 HAADF、EELS 与背景，移除 t 轴，保留 E/q。优先使用逐帧同网格 HAADF；无 HAADF 时使用 EELS 强度投影。参考帧从 0 起编号；不循环、不补边，任一帧缺测的通道保留 NaN，掩膜取共同覆盖。低相关/无纹理/网格不匹配拒绝叠加，触及搜索边界提示复核。空间配对后，先自动识别 ZLP 带；用带内谱形匹配双向 q 偏移和 ±500 通道以内的 E 能移。弱 q 谱可共用同位置高相关能移，不是逐条独立测量；不对能轴归零，不校正非刚性畸变。附带旧积分谱/网格诊断需在叠谱后重算。",
     requires_all_axes=["t"], requires_any_axes=list(SPATIAL),
     produces_desc="移除 t 帧轴的已配准叠加数据包；同步 HAADF、背景与共同掩膜，保留 E/q 标尺",
     params=[
         ParamSpec("reference_frame", "参考帧 (从 0 起)", kind="number", default=0, min_val=0, step=1),
-        ParamSpec("max_shift", "最大搜索位移 (px)", kind="number", default=10, min_val=0, step=1),
+        ParamSpec("max_shift", "最大搜索位移 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1),
         ParamSpec("x_drift_direction", "原图 x 漂移方向", kind="select", default="free",
             options=[{"value": value, "label": label} for value, label in X_DRIFT_LABELS.items()],
             description="沿 t 帧序限制原图特征的 x 像素漂移，可停顿。向右时采样位移非递减，图像补偿与采样位移符号相反。"),
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
+        ParamSpec("align_zlp", "叠加前匹配帧间 ZLP", kind="checkbox", default=True,
+            description="按空间匹配确定谱对，沿 E 用 ZLP 窗内的谱形互相关对齐到参考帧。无零峰谱可关闭。"),
+        *reg.registration_params(),
         ParamSpec("min_ncc", "最低匹配相关系数", kind="number", default=.2, min_val=-1, max_val=1, step=.05, advanced=True),
         ParamSpec("min_overlap", "最低有效重叠比例", kind="number", default=.5, min_val=.01, max_val=1, step=.05, advanced=True),
         ParamSpec("highpass_radius", "高通核半径 (px)", kind="number", default=2, min_val=1, step=1, advanced=True),

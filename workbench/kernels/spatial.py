@@ -131,6 +131,43 @@ def _ncc_scorers(r, m, rv, mv, overlap_fraction):
     return coarse_score, score
 
 
+def _fft_coarse(r, m, rv, mv, ry, rx, minimum_overlap, exact, *, by_x=False):
+    """Linear masked NCC over a wide search, with exact rescoring of contenders."""
+    from scipy.fft import rfft2, irfft2, next_fast_len
+    shape = tuple(next_fast_len(2*n-1, real=True) for n in r.shape)
+    yy, xx = np.arange(-ry, ry+1), np.arange(-rx, rx+1)
+    key = np.ix_(yy % shape[0], xx % shape[1])
+
+    def moments(a, valid):
+        centered = np.where(valid, a - a[valid].mean(), 0.) if valid.any() else np.zeros_like(a)
+        return tuple(rfft2(v, shape) for v in (valid, centered, centered*centered))
+
+    vr, a, aa = (v.conj() for v in moments(r, rv))
+    vm, b, bb = moments(m, mv)
+
+    def cross(left, right):
+        return irfft2(left * right, shape)[key]
+
+    count = np.rint(cross(vr, vm))
+    n = np.maximum(count, 1)
+    sx, sy = cross(a, vm), cross(vr, b)
+    vx, vy = cross(aa, vm)-sx*sx/n, cross(vr, bb)-sy*sy/n
+    denom = np.sqrt(np.maximum(vx, 0)*np.maximum(vy, 0))
+    eps = 64*np.finfo(float).eps * (1+np.log2(np.prod(shape)))
+    scale = max(np.max(np.abs(aa)), np.max(np.abs(bb)))
+    error = eps * scale / np.maximum(np.minimum(vx, vy), np.finfo(float).eps)
+    stable = (error < .01) & (denom > 1e-15)
+    approx = np.divide(cross(a, b)-sx*sy/n, denom, out=np.zeros_like(denom), where=stable)
+    supported = count >= max(2, minimum_overlap)
+    floor = np.max(np.where(supported & stable, approx-error, -np.inf), axis=0 if by_x else None)
+    check = supported & (~stable | (approx+error >= floor))
+    grid = np.full(denom.shape, -2.)
+    if scale > 0:
+        for iy, ix in zip(*np.nonzero(check)):
+            grid[iy, ix] = exact(int(yy[iy]), int(xx[ix]))
+    return grid, np.where(supported & stable, approx, -2.)
+
+
 def _refinement_positions(center, limit, radius, step):
     offsets = np.arange(-radius, radius + step / 2, step)
     return np.unique(np.clip(np.r_[center, center + offsets], -limit, limit).round(10))
@@ -175,12 +212,17 @@ def register_2d(
         raise ValueError("Invalid NCC overlap/refinement settings")
     r, m = highpass(ref, rv, radius=highpass_radius), highpass(moving, mv, radius=highpass_radius)
     coarse_score, score = _ncc_scorers(r, m, rv, mv, overlap_fraction)
-    scores = [(coarse_score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
-    best = max(scores, key=lambda item: item[0])
-    sep_candidates = [
-        s[0] for s in scores if abs(s[1] - best[1]) >= 2 or abs(s[2] - best[2]) >= 2
-    ]
-    separated = max(sep_candidates) if sep_candidates else best[0]
+    if r.shape == m.shape and (2*ry+1)*(2*rx+1) > 441 and ry < r.shape[0] and rx < r.shape[1]:
+        grid, approx = _fft_coarse(r, m, rv, mv, ry, rx, overlap_fraction*min(rv.sum(), mv.sum()), coarse_score)
+        iy, ix = np.unravel_index(grid.argmax(), grid.shape)
+        best = (grid[iy, ix], iy-ry, ix-rx)
+        separate = np.ones(grid.shape, bool)
+        separate[max(0,iy-1):iy+2,max(0,ix-1):ix+2] = False
+        separated = float(approx[separate].max()) if separate.any() else best[0]
+    else:
+        scores = [(coarse_score(y, x), y, x) for y in range(-ry, ry + 1) for x in range(-rx, rx + 1)]
+        best = max(scores, key=lambda item: item[0])
+        separated = max((s for s, y, x in scores if abs(y-best[1]) >= 2 or abs(x-best[2]) >= 2), default=best[0])
     ys = _refinement_positions(best[1], ry, refinement_radius, refinement_step)
     xs = _refinement_positions(best[2], rx, refinement_radius, refinement_step)
     fine = [(score(float(y), float(x)), float(y), float(x)) for y in ys for x in xs]
@@ -235,6 +277,11 @@ def register_monotone_x(guides, reference, direction, *, ry, rx, highpass_radius
             mv = np.isfinite(moving)
             m = highpass(moving, mv, radius=highpass_radius)
             coarse_score, score = _ncc_scorers(r, m, rv, mv, overlap_fraction)
+            if coarse_path is None and (2*ry+1)*(2*rx+1) > 441 and ry < r.shape[0] and rx < r.shape[1]:
+                grid, _ = _fft_coarse(r, m, rv, mv, ry, rx, overlap_fraction*min(rv.sum(), mv.sum()), coarse_score, by_x=True)
+                yy = grid.argmax(axis=0)
+                yield [(grid[y, x], y-ry, x-rx) for x,y in enumerate(yy) if grid[y, x] >= -1]
+                continue
             if coarse_path is None:
                 xs, ys = range(-rx, rx + 1), range(-ry, ry + 1)
                 evaluate = coarse_score
