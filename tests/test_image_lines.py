@@ -35,7 +35,7 @@ class ImageLineTests(unittest.TestCase):
         root = g.add_root_block(item=item,apply_import=True).node_id
         return g, root, h, data
 
-    def test_four_dimensions_through_q_integration_area_and_background_after_release(self):
+    def test_four_dimensions_through_q_integration_and_area_with_retained_fit_input(self):
         g,r,h,data = self.graph()
         def run(parent, block, params):
             nid = g.add_child_block(parent,block,params).node_id
@@ -50,7 +50,7 @@ class ImageLineTests(unittest.TestCase):
         part = run(integral,'auto_partition',{'method':'manual','n_regions':2,'one_direction':True,'cuts':[.4]})
         area = part+'_area_2'
         fit = run(area,'powerlaw_background',{'primary_windows':[[101000,114000]],'use_advisor_hint':False})
-        self.assertNotIn(area,g.cached_packets)
+        self.assertIn(area, g.cached_packets)
         preview = g.spectrum_preview(fit,{'y':1,'x':0})
         self.assertEqual((preview['haadf']['width'],preview['haadf']['height']), (3,3))
         np.testing.assert_allclose(preview['curves']['原始谱'],data[1,2].sum(axis=0))
