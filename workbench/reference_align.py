@@ -28,8 +28,6 @@ def _plane_match(target, reference, zero, base_y, base_x, params):
 
 
 def bind_reference(pkt, params, ctx):
-    if not params.get("rezero_axis", True):
-        raise ValueError("零峰绑定需启用“零峰归零”，不能忽略参考物理零点")
     ref_id = params.get("ref_node_id")
     ref = ctx["node_packets"].get(ref_id)
     if ref is None or ref.meta.get("source_role") != "alignment_reference":
@@ -37,8 +35,6 @@ def bind_reference(pkt, params, ctx):
     if ref.meta.get("zlp_axis_rezeroed"):
         raise ValueError("参考已做能量归零，不能丢失原 JSON 绝对零峰位置后再次绑定；请选择该参考的校能前分支")
     re, _ = energy_mev(ref)
-    if not re.min() <= 0 <= re.max():
-        raise ValueError("参考标尺不含零点，请选择实际含零峰的参考文件；不能把电离边当零峰")
     _, factor = energy_mev(pkt)
     spectra = np.moveaxis(ref.data, ref.axes.index("E"), -1)
     length = spectra.shape[-1]

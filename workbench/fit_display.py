@@ -5,6 +5,7 @@ explicit diagnostic extrapolation, not new observations or downstream data.
 """
 import numpy as np
 
+from .background_scope import RANGES, selected_q
 from .kernels.nan_lines import pretrim_indices
 from .spectrum_preview import local_curve
 
@@ -15,6 +16,11 @@ def full_background_curve(pkt, indices):
     existing = local_curve(pkt, pkt.background, indices)
     report = pkt.meta.get('toolbox_zlp', {})
     indices = pretrim_indices(pkt, indices)
+    if ranges := pkt.meta.get(RANGES):
+        q = selected_q(ranges, indices['q'])
+        if q is None:
+            return existing
+        indices['q'] = q  # per-spectrum model diagnostics are on the compact fit grid
     e = pkt.axis_values('E')
     try:
         with np.errstate(over='ignore', invalid='ignore', divide='ignore'):

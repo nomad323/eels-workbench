@@ -16,6 +16,21 @@ from .kernels.npy_io import PairedAcquisitionItem, SYNC_FILE_RE, load_npy_safe
 
 COMBINATIONS = {'eels': ('eels',), 'haadf': ('haadf',), 'paired': ('eels', 'haadf')}
 MANIFEST = '.workbench-imports.json'
+_SUFFIX_FILE_RE = re.compile(r'(?P<prefix>.*?)(?P<kind>EELS|HAADF)\.(?P<ext>npy|json|dm4)', re.IGNORECASE)
+
+
+def import_name_parts(name):
+    """Return (group key, data role, extension) for automatic import matching."""
+    match = SYNC_FILE_RE.fullmatch(name)
+    if match:
+        key = ((match['prefix'] or '').casefold(), match['mode'].casefold(), match['acq_id'])
+    else:
+        match = _SUFFIX_FILE_RE.fullmatch(name)
+        if not match:
+            return None
+        key = (match['prefix'].rstrip(' ._-').casefold(), 'suffix', '')
+    role = 'haadf' if match['kind'].upper() == 'HAADF' else 'eels'
+    return key, role, match['ext'].lower()
 
 
 def load_signal(path, modality, dataset_index=0):
@@ -109,41 +124,59 @@ def resolve_import(directory, *, combination, file_format='auto', anchor='', anc
         candidates = lookup.get(name.casefold(), [])
         if role not in chosen and (name in candidates or len(candidates) == 1):
             chosen[role] = name if name in candidates else candidates[0]
+
+    def unique_suffix_pair(base, name):
+        parsed = import_name_parts(name)
+        if not parsed or parsed[0][1] != 'suffix' or parsed[1] != base:
+            return None
+        data, sidecars = [], []
+        for candidate in available:
+            part = import_name_parts(candidate)
+            if part and part[:2] == parsed[:2]:
+                (sidecars if part[2] == 'json' else data).append(candidate)
+        if len(data) == len(sidecars) == 1:
+            return data[0], sidecars[0]
+        return None
+
     if anchor:
         anchor = _name(anchor)
         if anchor not in available:
             raise ValueError('起始文件尚未上传')
-        sync = SYNC_FILE_RE.match(anchor)
+        parsed = import_name_parts(anchor)
         base = anchor_role.removesuffix('_json') if anchor_role else (
-            'haadf' if combination == 'haadf' or sync and sync['kind'].upper() == 'HAADF' else 'eels')
+            'haadf' if combination == 'haadf' else parsed[1] if parsed else 'eels')
         role = base + ('_json' if Path(anchor).suffix.lower() == '.json' else '')
         if role not in roles:
             raise ValueError('起始文件与所选组合不符')
         match(role, anchor)
-        if sync and combination == 'paired':
+        if parsed and base == parsed[1] and combination == 'paired':
             other = 'eels' if base == 'haadf' else 'haadf'
-            kinds = ['EELS', 'EELS Image'] if other == 'eels' else ['HAADF']
             candidates, sidecars = [], []
             for name in available:
-                parsed = SYNC_FILE_RE.match(name)
-                if parsed and (parsed['prefix'] or '').casefold() == (sync['prefix'] or '').casefold() and parsed['mode'].casefold() == sync['mode'].casefold() and parsed['acq_id'] == sync['acq_id'] and re.sub(r'\s+', ' ', parsed['kind']).upper() in [k.upper() for k in kinds]:
-                    (sidecars if parsed['ext'].lower() == 'json' else candidates).append(name)
+                companion = import_name_parts(name)
+                if companion and companion[:2] == (parsed[0], other):
+                    (sidecars if companion[2] == 'json' else candidates).append(name)
             # Multiple formats/datasets are ambiguous: ask, never prefer NPY or DM4 silently.
             if len(candidates) == 1:
                 match(other, candidates[0])
             elif not candidates and len(sidecars) == 1:
                 match(other + '_json', sidecars[0])
-    # Exactly one same-stem pass; explicit manual assignments are never replaced.
+    # Prefer same-stem calibration; explicit manual assignments are never replaced.
     for base in bases:
-        if base not in chosen and base + '_json' in chosen:
-            stem = Path(chosen[base + '_json'])
+        json_role = base + '_json'
+        if base not in chosen and json_role in chosen:
+            stem = Path(chosen[json_role])
             candidates = [name for ext in ('.npy', '.dm4')
                           for name in lookup.get(str(stem.with_suffix(ext)).casefold(), [])]
             if len(candidates) == 1:
                 match(base, candidates[0])
+            elif not candidates and (pair := unique_suffix_pair(base, stem.name)):
+                match(base, pair[0])
         if base in chosen:
             if Path(chosen[base]).suffix.lower() == '.npy':
-                match(base + '_json', str(Path(chosen[base]).with_suffix('.json')))
+                match(json_role, str(Path(chosen[base]).with_suffix('.json')))
+                if json_role not in chosen and (pair := unique_suffix_pair(base, chosen[base])):
+                    match(json_role, pair[1])
             else:
                 # DM4 owns its coordinates; a JSON anchor is not an override or requirement.
                 chosen.pop(base + '_json', None)

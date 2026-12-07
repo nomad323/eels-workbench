@@ -140,7 +140,8 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
         curves: { '原始谱':x.map(e => 100 + indices.y * 10 + indices.x + Math.abs(e)),
                   '拟合谱':x.map(e => 101 + indices.y * 10 + indices.x + Math.abs(e)), '残差':x.map(() => -1) },
         haadf: { data_url:figure('haadf').data_url, width:48,height:36,x_axis:'x',y_axis:'y' } };
-      if (!node.window_editor) {
+      if (node.fit_input_only) result.fit_input_only = true;
+      if (!node.window_editor && !Object.hasOwn(body,'primary_windows')) {
         delete result.curves['拟合谱'];
         delete result.curves['残差'];
       }
@@ -166,17 +167,24 @@ async function openFixture(t, viewport = { width: 1366, height: 768 }, configure
       const method = node.params_schema.find(p => p.name === 'zlp_method');
       if (method && node.block_id === 'eels_spatial_integrate')
         method.kind = node.params_values.register_members ? 'select' : 'hidden';
+      const qRegions = node.params_schema.find(p => p.name === 'background_q_ranges');
+      if (qRegions) {
+        node.geometry_editor = !!node.q_background_size;
+        qRegions.kind = node.params_values.background_scope === 'q_segments' ? 'q_background_ranges' : 'hidden';
+      }
       Object.assign(node, {pending:true, status:'pending', status_reason:'待执行'});
+      if (node.fit_input_only) node.fit_waiting = false;
       result = {state};
     } else if (url.endsWith('/replace')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
-      Object.assign(node, {block_id:body.block_id, title:'替换后的积木', params_schema:[], params_values:{},
+      Object.assign(node, {block_id:body.block_id, title:'替换后的积木', live_fit:body.block_id === 'zlp_exppoly2', params_schema:[], params_values:{},
         figures:[], metrics:{}, pending:true, status:'pending', status_reason:'待执行'});
       syncCart();
       result = {state, replaced_node_id:node.node_id};
     } else if (url.endsWith('/execute')) {
       const node = state.nodes.find(n => n.node_id === url.split('/')[3]);
       Object.assign(node, {pending:false, status:'ok', status_reason:''});
+      if (node.fit_input_only) Object.assign(node, {fit_input_only:false, fit_waiting:false, window_editor:{}});
       if (node.window_editor) node.window_editor.primary = node.params_values.primary_windows || [];
       node.metrics['更新版本']++;
       const revision = node.metrics['更新版本'];
@@ -350,10 +358,236 @@ for (const block of ['eels_image_clip','eels_image_partition']) test(`${block} s
   await page.mouse.move(...await point(60),{steps:4}); assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
   assert.ok(!requests.some(([,u])=>u.endsWith('/execute')));
   const req=page.waitForRequest(r=>r.url().endsWith('/params'));
-  const computed=page.waitForResponse('**/align/execute');
   await page.mouse.up();
   assert.deepEqual((await req).postDataJSON().params,block==='eels_image_clip'?{ranges:{E:[1,4],q:[2,8]}}:{cuts:[2]});
-  assert.ok((await computed).ok());
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  assert.ok(!requests.some(([,u])=>u.endsWith('/execute')));
+});
+
+for (const reference of [false,true]) test(`ZLP search window: drag and type on ${reference?'reference':'measured'} input`, async t => {
+  const [lo,hi]=['lo','hi'].map(side=>`${reference?'reference_':''}search_${side}_pct`);
+  const {page,requests}=await openFixture(t,undefined,state=>Object.assign(state.nodes[1],{
+    block_id:'zlp_energy_align',geometry_editor:true,figures:[],
+    params_values:{ref_node_id:reference?'ref':'',[lo]:10,[hi]:35},
+    params_schema:[lo,hi].map((name,i)=>({name,label:`${reference?'参考':''}寻峰${i?'终':'起'}点 (%)`,
+      kind:reference?'number':'slider',default:i?35:10,min_val:0,max_val:i?95:60,step:reference?null:1}))
+  }),'root');
+  let guideReads=0;
+  await page.route('**/api/nodes/align/geometry-editor',route=>{
+    guideReads++;
+    return route.fulfill({json:{axis:'E',title:'EELS',search_window:true,search_reference:reference,fixed:{x:3},
+      grid:[{axis:'E',size:100,offset:4.8,scale:-.01,unit:'eV'}],
+      profile:Array.from({length:100},(_,i)=>Math.exp(-.03*(i-27)**2))}});
+  });
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const plot=page.locator('.geometry-editor svg');
+  const first=plot.locator('[data-line="0"]'), last=plot.locator('[data-line="1"]');
+  await plot.waitFor(); await first.waitFor({state:'attached'});
+  assert.match(await plot.textContent(), /能量损失 ΔE \(eV\)/);
+  assert.match(await page.locator('.geometry-editor p').textContent(), reference?/绑定参考输入谱/:/待校准输入谱/);
+  const input=page.locator('.params-box input[type=number]').first();
+  const start=await input.inputValue();
+  assert.equal(start,'10');
+  const point=async pct=>plot.evaluate((s,pct)=>{const p=new DOMPoint(pct*5,100).matrixTransform(s.getScreenCTM());return [p.x,p.y];},pct);
+  const count=()=>requests.filter(([method])=>method==='PATCH').length;
+  await page.mouse.move(...await point(10)); await page.mouse.down();
+  await page.mouse.move(...await point(18),{steps:4});
+  assert.equal(await first.getAttribute('aria-valuenow'),'18');
+  assert.equal(count(),0);
+  const drag=page.waitForRequest(r=>r.url().endsWith('/align/params'));
+  await page.mouse.up();
+  assert.deepEqual((await drag).postDataJSON().params,{[lo]:18});
+  await page.waitForFunction(()=>document.querySelector('.params-box input[type=number]').value==='18');
+  await input.fill('22');
+  assert.equal(await first.getAttribute('aria-valuenow'),'18');
+  assert.equal(count(),1);
+  const typed=page.waitForRequest(r=>r.url().endsWith('/align/params'));
+  await input.press('Enter');
+  assert.deepEqual((await typed).postDataJSON().params,{[lo]:22});
+  await page.waitForFunction(()=>document.querySelector('.geometry-editor [data-line="0"]').getAttribute('aria-valuenow')==='22');
+  assert.equal(await input.evaluate(e=>e===document.activeElement),true);
+  assert.equal(await last.getAttribute('aria-valuenow'),'35');
+  await input.fill('40'); await input.press('Enter');
+  assert.equal(await input.inputValue(),'22');
+  assert.equal(count(),2);
+  const stop=page.locator('.params-box input[type=number]').nth(1);
+  const end=page.waitForRequest(r=>r.url().endsWith('/align/params'));
+  await stop.fill('50'); await stop.blur();
+  assert.deepEqual((await end).postDataJSON().params,{[hi]:50});
+  await page.waitForFunction(()=>document.querySelector('.geometry-editor [data-line="1"]').getAttribute('aria-valuenow')==='50');
+  assert.equal(guideReads,1);
+  assert.ok(!requests.some(([,url])=>url.endsWith('/execute')));
+});
+
+test('Toolbox Pearson shows the same residual E–q overview in both scopes; only segments have handles', async t => {
+  const {page,requests}=await openFixture(t,undefined,state=>{
+    const n=state.nodes[1];
+    Object.assign(n,{block_id:'zlp_toolbox_pearson',title:'扣背底',live_fit:true,q_background_size:12,geometry_editor:true,figures:[],
+      params_values:{background_scope:'all',background_q_ranges:[]},params_schema:[
+        {name:'background_scope',label:'扣背底范围',kind:'select',options:[{value:'all',label:'全区'},{value:'q_segments',label:'分段（沿 q 轴）'}]},
+        {name:'background_q_ranges',label:'q 选区边界',kind:'hidden'}]});
+  },'root');
+  await page.route('**/align/geometry-editor',route=>route.fulfill({json:{axis:'q',title:'EELS',fixed:{x:2},background_overview:true,
+    grid:[{axis:'q',size:12,offset:-2,scale:.25,unit:'1/Å'},{axis:'E',size:16,offset:0,scale:.1,unit:'eV'}],image:figure('qE').data_url}}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const mode=page.getByLabel('扣背底范围'), add=page.getByRole('button',{name:'＋ 添加选区'});
+  const svg=page.locator('.geometry-editor svg');
+  const patched=async (action,params)=>{
+    const req=page.waitForRequest(r=>r.url().endsWith('/align/params'));
+    const done=page.waitForResponse('**/align/execute');
+    await action();
+    assert.deepEqual((await req).postDataJSON().params,params);
+    assert.ok((await done).ok());
+    await page.waitForFunction(()=>!APP_STATE.nodes.find(n=>n.node_id==='align').pending);
+  };
+  assert.equal(await mode.inputValue(),'all');
+  assert.equal(await add.count(),0);
+  await page.getByLabel('残差 E–q 总图',{exact:true}).waitFor();
+  const source = await svg.locator('image').getAttribute('href');
+  assert.equal(await svg.locator('[data-line]').count(),0);
+  assert.equal(await page.getByRole('button',{name:'重置边界'}).count(),0);
+  await patched(()=>mode.selectOption('q_segments'),{background_scope:'q_segments'});
+  await svg.waitFor();
+  assert.equal(await svg.locator('[data-q-region]').count(),0);
+  await patched(()=>add.click(),{background_q_ranges:[[4,8]]});
+  await patched(()=>add.click(),{background_q_ranges:[[1,3],[4,8]]});
+  const start=page.getByRole('spinbutton',{name:'q 选区 1 起点',exact:true});
+  const stop=page.getByRole('spinbutton',{name:'q 选区 1 终点',exact:true});
+  const count=()=>requests.filter(([m,u])=>m==='PATCH' && u.endsWith('/align/params')).length;
+  const before=count();
+  await stop.fill('6'); await stop.press('Enter'); // overlapping input is not submitted
+  assert.equal(count(),before);
+  await stop.fill('3'); await start.fill('0');
+  assert.equal(count(),before);
+  await patched(()=>start.press('Enter'),{background_q_ranges:[[0,3],[4,8]]});
+  const point=async y=>svg.evaluate((s,y)=>{const p=new DOMPoint(250,y).matrixTransform(s.getScreenCTM());return [p.x,p.y];},y);
+  await svg.locator('[data-line="3"]').waitFor({state:'attached'});
+  await page.mouse.move(...await point(160)); await page.mouse.down();
+  await page.mouse.move(...await point(200),{steps:5});
+  assert.equal(count(),before+1);
+  await patched(()=>page.mouse.up(),{background_q_ranges:[[0,3],[4,10]]});
+  assert.equal(await page.getByRole('spinbutton',{name:'q 选区 2 终点',exact:true}).inputValue(),'10');
+  await patched(()=>page.getByRole('button',{name:'移除 q 选区 1'}).click(),{background_q_ranges:[[4,10]]});
+  await patched(()=>mode.selectOption('all'),{background_scope:'all'});
+  assert.equal(await add.count(),0);
+  await page.getByLabel('残差 E–q 总图',{exact:true}).waitFor();
+  assert.equal(await svg.locator('image').getAttribute('href'),source);
+  assert.equal(await svg.locator('[data-line], [data-q-region]').count(),0);
+  await patched(()=>mode.selectOption('q_segments'),{background_scope:'q_segments'});
+  assert.equal(await page.getByRole('spinbutton',{name:'q 选区 1 终点',exact:true}).inputValue(),'10');
+});
+
+test('4D E–q overview follows residual display crops on the calibrated grid without creating another image', async t => {
+  const {page,requests} = await openFixture(t,undefined,state => {
+    linkedSpectrum(state);
+    const node = state.nodes[1];
+    Object.assign(node,{axes:['y','x','q','E'],shape:[36,48,4,11],q_background_size:4,geometry_editor:true,
+      energy_axis:{native:'eV',display:'meV',channel_step:.02}});
+    Object.assign(node.params_values,{background_scope:'all',background_q_ranges:[[1,3]]});
+    node.params_schema.push({name:'background_scope',label:'扣背底范围',kind:'select',options:[
+      {value:'all',label:'全区'},{value:'q_segments',label:'分段（沿 q 轴）'},
+    ]},{name:'background_q_ranges',label:'q 选区边界',kind:'hidden'});
+  },'root');
+  const E = [.1,.08,.06,.03,.02,0,-.02,-.03,-.06,-.08,-.1], x = E.map(v=>v*1000);
+  let reads = 0;
+  const requestsAt = [], palette = Buffer.alloc(256*4);
+  for (let i=0;i<256;i++) palette.set([i,i,i,255],i*4);
+  function guide(y,x) {
+    const row = x===24 ? [1e6,1e6,10,20,30,NaN,40,50,60,1e6,1e6] : [1e6,1e6,-10,0,20,NaN,40,50,60,1e6,1e6];
+    const values = Buffer.alloc(4*E.length*8);
+    for (let i=0;i<4*E.length;i++) values.writeDoubleLE(row[i%E.length],i*8);
+    return {axis:'q',title:'残差 E–q 总图',fixed:{y,x},background_overview:true,image:figure(`qE-${y}-${x}`).data_url,
+      contrast:{values_f64le:values.toString('base64'),palette_rgba8:palette.toString('base64')},
+      grid:[{axis:'q',size:4,offset:-1,scale:.5,unit:'1/Å'},{axis:'E',size:E.length,values:E,unit:'eV'}]};
+  }
+  await page.route('**/align/geometry-editor',route=>{ reads++; return route.fulfill({json:guide(18,24)}); });
+  await page.route('**/align/spectrum',route=>{
+    const body = route.request().postDataJSON(), {y=18,x:column=24,q=2} = body.indices || {};
+    const key = `${y}:${column}`;
+    requestsAt.push(body);
+    return route.fulfill({json:{x,indices:{y,x:column,q},axes:[{name:'y',size:36},{name:'x',size:48},{name:'q',size:4}],energy_unit:'meV',
+      haadf:{width:48,height:36,x_axis:'x',y_axis:'y',data_url:figure('HAADF').data_url},
+      overview_key:key,eq_overview:body.overview_key===key ? undefined : guide(y,column),
+      curves:{'原始谱':x.map(e=>1+Math.abs(e)),'残差':x.map(e=>e/25)}}});
+  });
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const overview = page.locator('.geometry-editor svg'), raster = overview.locator('image');
+  const cols = () => overview.locator('[data-energy-clip] rect').evaluateAll((rects,size)=>rects.map(r=>[
+    Math.round(r.x.baseVal.value*size/500), Math.round((r.x.baseVal.value+r.width.baseVal.value)*size/500), r.height.baseVal.value,
+  ]),E.length);
+  const href = await raster.getAttribute('href');
+  assert.deepEqual(await cols(),[[0,11,240]]);
+  await page.getByText('显示裁剪区间',{exact:true}).click();
+  const raw = page.getByRole('group',{name:'原谱＋拟合显示区间 (meV)',exact:true});
+  const residual = page.getByRole('group',{name:'残差显示区间 (meV)',exact:true});
+  const edit = async (group,side,value) => {
+    const input = group.getByRole('spinbutton').nth(side);
+    await input.fill(value); await input.press('Enter');
+  };
+  await edit(raw,0,'-60');
+  assert.deepEqual(await cols(),[[0,11,240]],'The raw crop does not drive the overview');
+  await edit(residual,0,'-60'); await edit(residual,1,'60');
+  assert.deepEqual(await cols(),[[2,9,240]]);
+  const cropPixels = overview.locator('canvas');
+  await cropPixels.waitFor();
+  const pixel = (col,row=0) => cropPixels.evaluate((c,[x,y])=>[...c.getContext('2d').getImageData(x,y,1,1).data],[col,row]);
+  assert.deepEqual(await pixel(4),[102,102,102,255],'Bright out-of-window values do not set the new scale');
+  assert.equal((await pixel(5))[3],0,'A missing selected channel stays transparent');
+  assert.equal((await pixel(0))[3],0,'Excluded channels stay transparent');
+  assert.equal(await raster.isVisible(),false,'Only the recolored image is shown');
+  const plot = page.locator('.local-residual-plot');
+  await plot.press('Enter');
+  assert.equal(await page.locator('.spectrum-view[data-zoom]').getByLabel('残差 E–q 总图').count(),1);
+  assert.ok(await overview.isVisible());
+  const line = plot.locator('.display-range-boundary').first();
+  const start = Number(await line.getAttribute('x1'));
+  const p = await svgPoint(plot,start,140), q = await svgPoint(plot,start+50,140);
+  await page.mouse.move(p.x,p.y); await page.mouse.down(); await page.mouse.move(q.x,q.y,{steps:4});
+  assert.deepEqual(await cols(),[[2,8,240]],'The energy crop updates before releasing the residual handle');
+  await page.waitForFunction(()=>document.querySelector('.eq-overview-contrast canvas').getContext('2d').getImageData(4,0,1,1).data[0]===128);
+  await page.mouse.up();
+  const set = ranges => page.evaluate(ranges=>document.querySelector('.spectrum-view').setDisplayRanges('residual',ranges),ranges);
+  await set([[-60,-20],[20,60]]);
+  assert.deepEqual(await cols(),[[2,5,240],[6,9,240]],'Disjoint windows mask columns on one fixed q/E grid');
+  await page.waitForFunction(()=>document.querySelector('.eq-overview-contrast canvas').getContext('2d').getImageData(4,0,1,1).data[0]===102);
+  assert.deepEqual(await pixel(6),[153,153,153,255],'Disjoint windows share one intensity scale');
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await cols(),[[2,5,240],[6,9,240]]);
+  await set([]);
+  assert.deepEqual(await cols(),[[0,11,240]],'Clearing residual ranges restores the overview');
+  assert.equal(await raster.isVisible(),true);
+  assert.equal(await cropPixels.isVisible(),false);
+  const numeric = page.locator('.residual-pane .plot-crop input');
+  await numeric.first().fill('20'); await numeric.last().fill('60'); await numeric.last().press('Enter');
+  assert.deepEqual(await cols(),[[2,5,240]],'The residual numeric crop also selects energy columns');
+  assert.equal(await raster.getAttribute('href'),href);
+  assert.equal(await raster.count(),1);
+  assert.equal(await overview.locator('[data-line]').count(),0);
+  assert.equal(reads,1,'Display edits do not re-fetch or re-encode the raster');
+  assert.equal(requests.filter(([m,url])=>m==='PATCH' || url.endsWith('/execute')).length,0);
+
+  const haadf = page.getByRole('img',{name:'HAADF 局部谱位置图'});
+  const spot = await svgPoint(haadf,4.5,6.5);
+  await page.mouse.click(spot.x,spot.y);
+  await page.waitForFunction(()=>document.querySelector('.geometry-editor p').textContent.includes('y=6, x=4'));
+  await page.waitForFunction(()=>document.querySelector('.eq-overview-contrast canvas').getContext('2d').getImageData(2,0,1,1).data[0]===64);
+  assert.deepEqual(await cols(),[[2,5,240]],'The same crop is applied after moving the HAADF point');
+  const axis = page.getByLabel('局部谱 q 索引');
+  await axis.fill('1'); await axis.press('Enter');
+  await page.waitForFunction(()=>document.querySelector('.spectrum-view').exportIndices().q===1);
+  assert.equal(requestsAt.at(-1).overview_key,'6:4','Changing q alone reuses the full local q–E plane');
+  assert.notEqual(await raster.getAttribute('href'),href);
+  assert.equal(reads,1);
+
+  const mode = page.getByLabel('扣背底范围');
+  await mode.selectOption('q_segments');
+  const region = overview.locator('[data-q-region]');
+  await region.waitFor({state:'attached'});
+  await page.waitForFunction(()=>document.querySelector('.geometry-editor [data-energy-clip] rect')?.x.baseVal.value > 0);
+  assert.deepEqual(await cols(),[[2,5,240]],'The same energy crop persists when enabling q editing');
+  assert.equal(await region.getAttribute('clip-path'),await raster.getAttribute('clip-path'));
+  assert.equal(await overview.locator('[data-line]').count(),2,'The independent q handles remain available');
+  assert.equal(await raster.count(),1);
 });
 
 test('linked image viewers omit operation tutorials in normal and enlarged views', async t => {
@@ -636,14 +870,16 @@ for (const [width, height] of [[1920, 1080], [1440, 900], [1366, 768], [1280, 72
     await assertFits(page);
   });
 }
-test('a committed parameter starts automatic execution without a timer', async t => {
-  const {page} = await openFixture(t);
+test('a committed fit parameter starts automatically without a timer or execute button', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
+  assert.equal(await page.locator('.btn-execute').count(), 0);
+  assert.match(await page.locator('.workflow-node.active').getAttribute('title'), /实时拟合.*常驻/);
   const now = Date.now();
   await page.clock.install({time: now});
   await page.clock.pauseAt(now + 1000);
   const [response] = await Promise.all([
     page.waitForResponse('**/align/execute', {timeout:3000}),
-    page.evaluate(() => patchNodeParam('align', {max_shift:11})),
+    page.evaluate(() => patchNodeParam('align', {primary_windows:[[-61,-20],[20,60]]})),
   ]);
   assert.ok(response.ok());
   assert.equal(await page.evaluate(async () => {
@@ -652,9 +888,8 @@ test('a committed parameter starts automatic execution without a timer', async t
   }), 1);
 });
 
-test('staging a slider keeps focus; executing reveals changed output, and opens the current image', async t => {
-  const { page } = await openFixture(t);
-  const release = await holdAlignExecution(t, page);
+test('a regular slider stages changes until explicit execution; its output can be opened', async t => {
+  const { page, requests } = await openFixture(t);
   const slider = page.getByLabel('检视行', { exact: true });
   const originalInput = await slider.elementHandle();
   await slider.focus();
@@ -662,9 +897,9 @@ test('staging a slider keeps focus; executing reveals changed output, and opens 
   await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
   assert.match(await page.locator('.metrics-bar').textContent(), /更新版本: 0/);
-  release();
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute') || url.endsWith('/fit-jobs')));
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => document.querySelector('.fig-item[data-slot-id="row"] img').alt === 'row · revision 13');
-  assert.equal(await page.evaluate(el => el === document.activeElement, originalInput), true);
   assert.equal(await page.getByLabel('检视行 数值', { exact: true }).inputValue(), '13');
   assert.match(await page.locator('.metrics-bar').textContent(), /更新版本: 1/);
   const source = await page.locator('.fig-item[data-slot-id="row"] img').getAttribute('src');
@@ -674,17 +909,18 @@ test('staging a slider keeps focus; executing reveals changed output, and opens 
   assert.equal(await page.locator('#lightbox-modal').getByText('row · revision 13').count(), 0);
 });
 
-test('output slots stay published until automatic execution finishes', async t => {
+test('output slots stay published until manual execution finishes', async t => {
   const { page } = await openFixture(t);
-  const release = await holdAlignExecution(t, page);
   const slider = await page.getByLabel('检视行', { exact: true }).elementHandle();
   await slider.focus();
   await page.evaluate(() => patchNodeParam('align', { show_diff: false }, true));
   assert.equal(await page.locator('.fig-item').count(), 2);
   assert.equal(await page.evaluate(el => el === document.activeElement, slider), true);
-  release();
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => document.querySelectorAll('.fig-item').length === 1);
   await page.evaluate(() => patchNodeParam('align', {show_diff:true}));
+  assert.equal(await page.locator('.fig-item').count(), 1);
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => document.querySelectorAll('.fig-item').length === 2);
 });
 
@@ -714,6 +950,8 @@ test('recompute preserves selected node/figure; navigation does not call the API
   const slider = page.getByLabel('最大位移 (px)', { exact: true });
   await slider.focus();
   await slider.press('ArrowRight');
+  await page.waitForFunction(() => APP_STATE.nodes[1].pending);
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => document.querySelector('.metrics-bar').textContent.includes('更新版本: 1'));
   assert.equal(await page.locator('.workflow-node.active').getAttribute('data-node-id'), 'align');
   assert.equal(await page.getByLabel('最大位移 (px)', { exact: true }).inputValue(), '11');
@@ -781,7 +1019,7 @@ test('tree deletion can bypass one incompatible step without dropping its childr
   const {page, requests} = await openFixture(t, undefined, state => {
     Object.assign(state.nodes[1], {can_bypass:true, execution_blocker:'需要 t 轴', status:'blocked'});
   });
-  assert.equal(await page.locator('.btn-execute').count(), 0);
+  assert.equal(await page.locator('.btn-execute').isDisabled(), true);
   await page.locator('#btn-delete-selected').click();
   assert.equal(await page.locator('#bypass-choice').isVisible(), true);
   assert.match(await page.locator('#bypass-choice legend').textContent(), /是否同时删除后续块/);
@@ -861,7 +1099,6 @@ test('replace selected uses the upstream catalog and preserves the selected ID, 
     state.nodes[2].figures[0].checked = true;
     state.nodes[2].figures[0].slide_page = 3;
   });
-  const release = await holdAlignExecution(t, page);
   const before = await page.evaluate(() => structuredClone(APP_STATE));
   await page.route('**/api/catalog/root', route => route.fulfill({json:{upstream_axes:['y','x','E'], blocks:[
     {block_id:'haadf_row_align', category:'geometry'},
@@ -875,7 +1112,7 @@ test('replace selected uses the upstream catalog and preserves the selected ID, 
   await page.locator('#drawer-modal.open').waitFor();
   assert.equal(await page.locator('#drawer-modal-title').textContent(), '替换选中积木');
   assert.match(await page.locator('#drawer-upstream-info').textContent(), /保留位置、后续连接和下游设置/);
-  assert.match(await page.locator('#drawer-upstream-info').textContent(), /参数重置.*自动计算当前块/);
+  assert.match(await page.locator('#drawer-upstream-info').textContent(), /参数重置.*普通块需点 ▶/);
   assert.equal(await page.locator('.drawer-add').count(), 1);
   await page.locator('.drawer-description summary').click();
   assert.equal(requests.filter(([method]) => method !== 'GET').length, 0);
@@ -894,10 +1131,8 @@ test('replace selected uses the upstream catalog and preserves the selected ID, 
   assert.deepEqual(after.nodes[1].figures, []);
   assert.equal(after.nodes[1].pending, true);
   assert.equal(requests.filter(([method, url]) => method === 'POST' && url === '/api/nodes/align/replace').length, 1);
-  assert.equal(requests.some(([,url]) => url === '/api/nodes' || url === '/api/edges/insert'), false);
-  release();
-  await page.waitForFunction(() => !APP_STATE.nodes[1].pending);
-  assert.equal(requests.filter(([,url]) => url.endsWith('/execute')).length, 1);
+  assert.equal(requests.some(([,url]) => url.endsWith('/execute') || url === '/api/nodes' || url === '/api/edges/insert'), false);
+  assert.equal(await page.locator('.btn-execute').isEnabled(), true);
 });
 
 test('replace errors retain the chooser for retry and a stale target cannot be replaced', async t => {
@@ -1477,7 +1712,7 @@ test('axes are independent multiple-choice checkboxes, including E', async t => 
   assert.equal(await group.locator('input:checked').count(), 4);
 });
 
-test('integral registration is discoverable and updates automatically when toggled', async t => {
+test('integral registration is discoverable and stays staged until manual execution', async t => {
   const { page, requests } = await openFixture(t, undefined, state => {
     const node = state.nodes[2];
     node.block_id = 'eels_spatial_integrate';
@@ -1505,8 +1740,9 @@ test('integral registration is discoverable and updates automatically when toggl
   await toggle.check();
   await method.waitFor();
   assert.equal(await method.inputValue(), 'cross_correlation');
+  assert.ok(!requests.some(([,url]) => url.endsWith('/execute')));
+  await page.locator('.btn-execute').click();
   await page.waitForFunction(() => !APP_STATE.nodes.find(n => n.node_id === 'integrate').pending);
-  assert.ok(requests.some(([, url]) => url === '/api/nodes/integrate/execute'));
 });
 
 test('multihead compare shows input ports and real cross-branch connectors; titles centered', async t => {
@@ -1615,7 +1851,7 @@ test('dirty figures cannot export before the automatic result is published', asy
   await dragFitWindow(page);
   await page.waitForFunction(() => APP_STATE.nodes[1].pending);
   await page.locator('.fig-toolbar[data-slot-id="linked_residual"] .figure-data-download').click();
-  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请等当前块完成自动计算'));
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请等实时拟合完成'));
   assert.ok(!requests.some(([,url]) => url.includes('/export?')));
   release();
   await page.waitForFunction(() => !APP_STATE.nodes[1].pending);
@@ -1689,7 +1925,7 @@ test('released slots allow recipe checks, and live progress follows the executin
   await page.waitForFunction(() => !document.querySelector('.workspace').inert);
 });
 
-test('automatic execution drains the same streaks without restarting', async t => {
+test('manual execution drains the same streaks without restarting', async t => {
   const {page} = await openFixture(t);
   const wait = Promise.withResolvers();
   let executions = 0;
@@ -1704,7 +1940,7 @@ test('automatic execution drains the same streaks without restarting', async t =
   const selector = '.workflow-edge[data-from="root"][data-to="align"] .edge-current';
   const pulse = page.locator(selector);
   try {
-    await page.evaluate(() => patchNodeParam('align',{max_shift:11}));
+    await page.locator('.btn-execute').click();
     await pulse.waitFor({state:'attached'});
     assert.equal(await pulse.evaluate(p => p.getAnimations()[0].effect.getTiming().iterations), Infinity);
     assert.equal(await page.locator('.workflow-edge:not([data-to="align"]) .edge-current, .is-running').count(), 0);
@@ -1736,6 +1972,41 @@ test('automatic execution drains the same streaks without restarting', async t =
   await pulse.waitFor({state:'detached'});
   assert.equal(await page.locator('.edge-current').count(), 0);
   assert.equal(executions, 1);
+});
+
+test('setting a checkpoint pins the selected result without invoking release', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    Object.assign(state.nodes[1], {shape:[], can_checkpoint:true, can_release:true});
+  });
+  const waiting = Promise.withResolvers();
+  const returned = Promise.withResolvers();
+  let checkpointRequest;
+  await page.route('**/api/nodes/align/checkpoint?enabled=true', async route => {
+    checkpointRequest = route.request().method();
+    waiting.resolve();
+    await returned.promise;
+    const state = fixture();
+    Object.assign(state.nodes[0], {released:true}); // Upstream may retire, not the saved node.
+    Object.assign(state.nodes[1], {shape:[], can_checkpoint:true, can_release:false, checkpoint:true, pinned:true, can_export:true});
+    await route.fulfill({json:{state}});
+  });
+  const release = page.getByRole('button', {name:'释放当前块'});
+  const save = page.getByRole('button', {name:'设为存档点'});
+  page.once('dialog', dialog => dialog.accept());
+  try {
+    await save.click();
+    await waiting.promise;
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await release.isDisabled(), true);
+  } finally { returned.resolve(); }
+  const flag = page.locator('[data-node-id="align"] .checkpoint-flag');
+  await flag.waitFor();
+  assert.match(await flag.getAttribute('title'), /已固定/);
+  assert.equal(await page.locator('.is-released [data-node-id="align"]').count(), 0);
+  assert.equal(await page.getByRole('button', {name:'解除存档'}).isEnabled(), true);
+  assert.equal(await release.count(), 0);
+  assert.equal(checkpointRequest, 'PUT');
+  assert.ok(!requests.some(([,url]) => url.endsWith('/release')));
 });
 
 test('release action is only shown for an eligible resident leaf and keeps its recipe', async t => {
@@ -2061,7 +2332,7 @@ async function waitForPreviewPoint(page, y, x) {
 }
 
 function linkedSpectrum(state) {
-  const n = state.nodes[1]; n.block_id = 'zlp_exppoly2'; n.spectrum_preview = true;
+  const n = state.nodes[1]; n.block_id = 'zlp_exppoly2'; n.spectrum_preview = true; n.live_fit = true;
   n.figures = [];
   n.linked_figures = ['linked_haadf','linked_fit','linked_residual'].map(slot_id => ({slot_id,title:slot_id}));
   n.params_schema = [{name:'primary_windows',label:'主拟合窗 (meV)',kind:'windows'}];
@@ -2079,14 +2350,18 @@ async function dragFrom(page, {x,y}, dx, dy, ctrl = false) {
   if (ctrl) await page.keyboard.up('Control');
 }
 
-test('axis navigation pans from outside fit bands and zooms around the pointer without editing windows', async t => {
-  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+for (const block of ['pearson_background','zlp_toolbox_pearson','zlp_exppoly2']) {
+  test(`${block}: axis navigation zooms fit and residual independently without editing windows`, async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state); state.nodes[1].block_id = block;
+  });
   const main = page.locator('.local-spectrum-plot'); await main.locator('.plot-frame').waitFor(); await main.press('Enter');
   const handle = main.locator('[data-window="0"][data-side="0"]'), homeX = Number(await handle.getAttribute('x'));
   const lower = page.locator('.local-residual-plot'), residual = lower.locator('[data-curve="残差"]');
   const calls = requests.length;
   assert.equal(await page.locator('.axis-controls, .axis-drag').count(),0);
   const band = await svgPoint(main,219,137); // inside [-60,-20]
+  const residualHome = await residual.getAttribute('d');
   await dragFrom(page,band,22,0,true);
   assert.notEqual(Number(await handle.getAttribute('x')),homeX,'Ctrl inside the band must zoom');
   assert.equal(await handle.getAttribute('aria-valuenow'),'-60');
@@ -2095,19 +2370,28 @@ test('axis navigation pans from outside fit bands and zooms around the pointer w
   await dragFrom(page,start,30,-10);
   assert.ok(Number(await handle.getAttribute('x')) > homeX);
   assert.equal(await handle.getAttribute('aria-valuenow'),'-60');
+  assert.equal(await residual.getAttribute('d'),residualHome,'Main pan and zoom leave residual alone');
   const ticks = plot => plot.locator('.plot-y-tick').allTextContents();
   const residualY = await ticks(lower), mainY = await ticks(main), before = await residual.getAttribute('d');
   const anchor = await svgPoint(main,333,137);
   await dragFrom(page,anchor,45,10,true);
-  assert.notEqual(await residual.getAttribute('d'),before,'both curves share the X axis');
+  assert.equal(await residual.getAttribute('d'),before,'Horizontal main zoom leaves residual X alone');
   assert.deepEqual(await ticks(lower),residualY,'residual Y remains independent');
   assert.deepEqual(await ticks(main),mainY,'horizontal zoom must leave the main Y axis alone');
   const horizontal = await residual.getAttribute('d');
   await dragFrom(page,anchor,-5,-60,true);
   assert.notDeepEqual(await ticks(main),mainY,'vertical zoom changes the main Y axis');
-  assert.equal(await residual.getAttribute('d'),horizontal,'vertical zoom must not change shared X or residual Y');
+  assert.equal(await residual.getAttribute('d'),horizontal,'Vertical main zoom leaves residual alone');
+  const rawBefore = await main.locator('[data-curve="原始谱"]').getAttribute('d');
+  await dragFrom(page,await svgPoint(lower,333,137),40,0,true);
+  assert.notEqual(await residual.getAttribute('d'),horizontal);
+  assert.equal(await main.locator('[data-curve="原始谱"]').getAttribute('d'),rawBefore,'Residual zoom leaves main alone');
+  await lower.press('Space');
+  assert.equal(await residual.getAttribute('d'),residualHome);
+  assert.equal(await main.locator('[data-curve="原始谱"]').getAttribute('d'),rawBefore,'Space restores only the selected plot');
   assert.equal(requests.length,calls);
-});
+  });
+}
 
 test('axis navigation locks the dominant direction and keeps the pointer anchor, preserving original export', async t => {
   const {page,requests} = await openFixture(t, undefined, state => Object.assign(state.nodes[1].figures[1],
@@ -2164,6 +2448,239 @@ test('axis navigation locks the dominant direction and keeps the pointer anchor,
   assert.equal(loads,1); assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
 });
 
+test('published automatic fit windows reappear left of the previous fit home and can be dragged to manual', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    const n = state.nodes[1];
+    n.params_values.primary_windows = n.window_editor.primary = [[35,70]];
+    n.params_values.display_from_fit_start = true;
+    n.params_schema.push({name:'window_mode',label:'选窗方式',kind:'select',options:['manual','auto'].map(value=>({value,label:value}))});
+  }, 'root');
+  const auto = [[-55,-20],[-10,25]], x = Array.from({length:201},(_,i)=>i-100);
+  await page.route('**/api/nodes/align/spectrum', route => route.fulfill({json:{
+    x, axes:[], indices:{}, energy_unit:'meV', display:{lo:35,hi:100}, // e.g. last published display before selecting auto
+    curves:{'原始谱':x.map(v=>1+Math.abs(v))},
+  }}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const raw = page.locator('.local-spectrum-plot');
+  const handle = raw.locator('[data-window="0"][data-side="0"]');
+  await handle.waitFor(); assert.equal(await handle.getAttribute('aria-valuenow'),'35');
+  await page.route('**/api/nodes/align/execute', async route => {
+    await route.fulfill({json:{state:await page.evaluate(auto => {
+      const state = structuredClone(APP_STATE), n = state.nodes[1];
+      n.pending = false;
+      n.window_editor = n.params_values.window_mode === 'auto' ? {mode:'auto',primary:auto} :
+        {mode:'manual',primary:n.params_values.primary_windows};
+      return state;
+    }, auto)}});
+  });
+  const mode = page.getByLabel('选窗方式',{exact:true});
+  await mode.selectOption('auto');
+  await page.waitForFunction(() => APP_STATE.nodes[1].window_editor?.mode === 'auto' && !APP_STATE.nodes[1].pending);
+  await handle.waitFor();
+  assert.equal(await raw.locator('.fit-window-band').count(),2);
+  assert.equal(await handle.getAttribute('aria-valuenow'),'-55');
+  const start = await svgPoint(raw,Number(await handle.getAttribute('x'))+6,120);
+  await page.mouse.click(start.x,start.y);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,1,'A click must not leave automatic mode');
+  const patched = page.waitForRequest(r=>r.method()==='PATCH');
+  await dragFrom(page,start,18,0);
+  const {window_mode,primary_windows} = (await patched).postDataJSON().params;
+  assert.equal(window_mode,'manual');
+  assert.equal(await mode.inputValue(),'manual');
+  assert.ok(primary_windows[0][0]>-55 && primary_windows[0][0]<-20);
+  assert.equal(primary_windows[0][1],-20);
+  assert.deepEqual(primary_windows[1],auto[1]);
+});
+
+test('initial display guides mark the finite data edges independently in each enlarged plot', async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum, 'root');
+  const x = Array.from({length:201},(_,i)=>100-i);
+  await page.route('**/align/spectrum', route => route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV', curves:{
+    '原始谱':x.map(e=>e >= -80 && e !== 0 ? Math.abs(e) : null),
+    '残差':x.map(e=>e <= 70 && e >= -55 ? 1 : null),
+  }}}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const raw = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  const ink = raw.locator('[data-curve="原始谱"]');
+  const normal = await ink.getAttribute('d');
+  await raw.press('Enter');
+  for (const [plot, expected] of [[raw,[-80,100]],[residual,[-55,70]]]) {
+    const handles = plot.locator('[data-display-range]');
+    assert.deepEqual(await handles.evaluateAll(nodes=>nodes.map(n=>Number(n.getAttribute('aria-valuenow')))),expected);
+    const bounds = await displayGuidePositions(plot);
+    assert.ok(bounds[0]>48 && bounds[1]<618,'Guides are inside the plot frame without dropping an edge channel');
+  }
+  await page.keyboard.press('Escape');
+  assert.equal(await ink.getAttribute('d'),normal,'Opening and closing the enlarged view does not crop the plot');
+});
+
+const displayGuidePositions = plot => plot.locator('.display-range-boundary').evaluateAll(lines=>lines.map(line=>Number(line.getAttribute('x1'))));
+
+test('enlarged linked spectra use icon tools and draggable disjoint display ranges without writing parameters', async t => {
+  const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
+  const raw = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  const view = page.locator('.spectrum-view');
+  await raw.locator('.plot-frame').waitFor();
+  const chrome = view.locator('.fig-toolbar, .plot-crop');
+  assert.ok((await chrome.all()).length >= 5 && await chrome.first().isVisible());
+  await residual.press('Enter');
+  assert.equal(await view.locator('.fig-toolbar:visible, .plot-crop:visible').count(),0);
+  assert.deepEqual(await raw.locator('.fit-window-label').allTextContents(),['-60 meV','-20 meV','20 meV','60 meV']);
+  assert.deepEqual(await residual.locator('.display-range-label').allTextContents(),['-100 meV','100 meV']);
+  const displayButton = page.getByRole('button',{name:'增加残差显示区间'});
+  const fitButton = page.getByRole('button',{name:'增加拟合区间'});
+  assert.equal(await displayButton.textContent(),''); assert.equal(await fitButton.textContent(),'');
+  const initial = await displayGuidePositions(residual);
+  assert.equal(initial.length,2);
+  assert.ok(initial[0]>48 && initial[1]<618,'A full trace has a small margin on both ends');
+  const rawInk = await raw.locator('[data-curve="原始谱"]').getAttribute('d');
+  const trace = residual.locator('[data-curve="残差"]'), ink = await trace.getAttribute('d');
+  await dragFrom(page,await svgPoint(residual,initial[0],140),60,0);
+  const edge = residual.locator('[data-display-range="0"][data-side="0"]');
+  const value = await edge.getAttribute('aria-valuenow');
+  assert.ok(Number(value)>-100);
+  assert.deepEqual(await displayGuidePositions(raw),initial);
+  assert.equal(await trace.getAttribute('d'),ink,'Display crop clips rather than resampling the curve');
+  assert.equal(await raw.locator('[data-curve="原始谱"]').getAttribute('d'),rawInk);
+  const beforeZoom = await displayGuidePositions(residual);
+  await dragFrom(page,await svgPoint(residual,beforeZoom[0],140),38,0,true);
+  assert.equal(await edge.getAttribute('aria-valuenow'),value,'Ctrl changes the view, not the display interval');
+  assert.notDeepEqual(await displayGuidePositions(residual),beforeZoom);
+  await residual.press('Space');
+  assert.deepEqual(await displayGuidePositions(residual),beforeZoom);
+  await displayButton.click();
+  const rects = await trace.evaluate(path=>{
+    const id = path.getAttribute('clip-path').slice(5,-1);
+    return [...document.getElementById(id).children].map(r=>[r.x.baseVal.value,r.x.baseVal.value+r.width.baseVal.value]);
+  });
+  assert.equal(rects.length,2);
+  assert.ok(rects[0][0]>48 && rects[0][1]<rects[1][0],'Disjoint intervals leave unpainted space');
+  assert.equal(await residual.locator('.display-range-boundary').count(),4);
+  await page.evaluate(()=>renderActiveNode());
+  await residual.locator('.display-range-boundary').nth(3).waitFor({state:'attached'});
+  assert.equal(await displayButton.isVisible(),true,'Selected pane survives a live redraw');
+  assert.equal(requests.filter(([m,url])=>m==='PATCH' || url.endsWith('/execute')).length,0);
+  await raw.focus();
+  await page.getByRole('button',{name:'增加原谱显示区间'}).click();
+  assert.equal(await raw.locator('.display-range-boundary').count(),4,'Initially full range can split into two');
+  const patched = page.waitForRequest(r=>r.method()==='PATCH');
+  await fitButton.click();
+  const params = (await patched).postDataJSON().params;
+  assert.equal(params.window_mode,'manual');
+  assert.deepEqual(params.primary_windows.slice(0,2),[[-60,-20],[20,60]]);
+  assert.equal(params.primary_windows.length,3);
+  assert.ok(params.primary_windows[2][0]<params.primary_windows[2][1]);
+  await page.waitForFunction(()=>!APP_STATE.nodes[1].pending && APP_STATE.nodes[1].window_editor.primary.length===3);
+  await raw.locator('[data-window="2"][data-side="0"]').waitFor();
+  assert.equal(await residual.locator('[data-window]').count(),0);
+  await page.getByRole('button',{name:'关闭放大（Esc）'}).press('Escape');
+  await chrome.first().waitFor();
+  assert.equal(await view.locator('[data-display-range]').count(),0);
+});
+
+test('spectrum marks take priority over intervals, drag along the trace and delete without editing windows', async t => {
+  const {page,requests} = await openFixture(t,undefined,linkedSpectrum,'root');
+  const x = Array.from({length:201},(_,i)=>i-100);
+  await page.route('**/align/spectrum', route => route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV',
+    display:{energy_unit:'eV',x_factor:.001}, curves:{'原始谱':x.map(v=>(v>=-42 && v<=-40)?null:200+v),'残差':x.map(()=>1)},
+  }}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const raw = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
+  await raw.locator('.plot-frame').waitFor(); await raw.press('Enter');
+  assert.deepEqual(await raw.locator('.fit-window-label').allTextContents(),['-0.06 eV','-0.02 eV','0.02 eV','0.06 eV']);
+  const [left,right] = await displayGuidePositions(raw);
+  const at = e => left+(e+100)/200*(right-left);
+  const pos = await svgPoint(raw,at(-39.8),160);
+  await page.mouse.move(pos.x,pos.y);
+  assert.doesNotMatch(await raw.textContent(),/鼠标：/);
+  await page.evaluate(() => document.querySelector('.spectrum-view').setDisplayRanges('spectrum',[[-39,100]]));
+  const mark = page.getByRole('button',{name:'标记曲线点'});
+  await mark.click(); await page.mouse.click(pos.x,pos.y);
+  assert.equal(await mark.getAttribute('aria-pressed'),'false');
+  const marker = raw.locator('.spectrum-point-marker');
+  assert.equal(await marker.locator('text').textContent(),'-39 meV','Missing channels are skipped');
+  const guide = await marker.evaluate(group=>{
+    const dot = group.querySelector('.spectrum-marker-dot'), line = group.querySelector('line');
+    return ['cx','cy'].map(k=>dot.getAttribute(k)).concat(['x1','x2','y1','y2','stroke-dasharray'].map(k=>line.getAttribute(k)));
+  });
+  assert.deepEqual(guide.slice(2),[guide[0],guide[0],guide[1],'290','4 3']);
+  assert.equal(await residual.locator('.spectrum-point-marker').count(),0);
+  await dragFrom(page,await svgPoint(raw,333,150),22,0,true);
+  assert.equal(await marker.locator('text').textContent(),'-39 meV');
+  assert.notEqual(await marker.locator('.spectrum-marker-dot').getAttribute('cx'),guide[0],'Marker tracks the absolute energy while zooming');
+  await raw.press('Space');
+  const fitHandle = raw.locator('[data-window="0"][data-side="1"]');
+  await fitHandle.click({position:{x:4,y:60}});
+  assert.equal(await page.getByRole('button',{name:'删除选中拟合区间'}).isVisible(),true);
+  const dot = await svgPoint(raw,Number(guide[0]),Number(guide[1]));
+  await page.mouse.click(dot.x,dot.y);
+  assert.equal(await marker.getAttribute('aria-pressed'),'true','Clicking the dot on a display edge and inside a fit band selects only the dot');
+  assert.equal(await raw.locator('.selected-plot-range').count(),0);
+  const removeMark = page.getByRole('button',{name:'删除选中标记点'});
+  assert.equal(await removeMark.isVisible(),true);
+  const target = await svgPoint(raw,at(-25),Number(guide[1]));
+  await dragFrom(page,dot,target.x-dot.x,0);
+  assert.ok(Math.abs(parseFloat(await marker.locator('text').textContent())+25)<=1);
+  assert.notEqual(await marker.locator('.spectrum-marker-dot').getAttribute('cy'),guide[1],'The dot follows the curve rather than the pointer Y');
+  assert.equal(await marker.getAttribute('aria-pressed'),'true');
+  await page.keyboard.press('Delete');
+  assert.equal(await marker.count(),0);
+  await mark.click(); await page.mouse.click(pos.x,pos.y);
+  await removeMark.click();
+  assert.equal(await marker.count(),0);
+  assert.equal(await raw.locator('[data-display-range="0"][data-side="0"]').getAttribute('aria-valuenow'),'-0.039');
+  assert.equal(await fitHandle.getAttribute('aria-valuenow'),'-0.02');
+  assert.equal(requests.filter(([m,url])=>m==='PATCH' || url.endsWith('/execute')).length,0);
+});
+
+test('display crop rescales retained data and both range types can be deleted; sidebar edits stay display-only', async t => {
+  const {page,requests} = await openFixture(t,undefined,linkedSpectrum,'root');
+  const x = Array.from({length:201},(_,i)=>i-100), raw = x.map(e=>e < -85 ? 5000 : 10+Math.abs(e)/10);
+  await page.route('**/align/spectrum', route=>route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV',
+    curves:{'原始谱':raw,'拟合谱':raw.map(v=>v-1),'残差':x.map(()=>1)}}}));
+  await page.locator('.workflow-node[data-node-id="align"]').click();
+  const main = page.locator('.local-spectrum-plot'), lower = page.locator('.local-residual-plot');
+  const high = async () => Math.max(...(await main.locator('.plot-y-tick').allTextContents()).map(Number));
+  await main.locator('.plot-frame').waitFor();
+  assert.ok(await high() > 1000);
+  await main.press('Enter');
+  const residualInk = await lower.locator('[data-curve="残差"]').getAttribute('d');
+  await dragFrom(page,await svgPoint(main,(await displayGuidePositions(main))[0],142),60,0);
+  assert.ok(await high() < 100,'Discarded high-intensity channels must not set the Y scale');
+  assert.equal(await lower.locator('[data-curve="残差"]').getAttribute('d'),residualInk);
+  const displayEdge = main.locator('[data-display-range="0"][data-side="0"]');
+  const croppedStart = await displayEdge.getAttribute('aria-valuenow');
+  await page.getByRole('button',{name:'增加原谱显示区间'}).click();
+  assert.equal(await main.locator('.display-range-boundary').count(),4);
+  const extraX = Number(await main.locator('.display-range-boundary').first().getAttribute('x1'));
+  const extra = await svgPoint(main,extraX,235);
+  await page.mouse.click(extra.x,extra.y);
+  await page.getByRole('button',{name:'删除选中显示区间'}).click();
+  assert.equal(await main.locator('.display-range-boundary').count(),2);
+  assert.equal(await displayEdge.getAttribute('aria-valuenow'),croppedStart);
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+
+  const fitSecond = await svgPoint(main,48+(40+100)/200*570,105);
+  await page.mouse.click(fitSecond.x,fitSecond.y);
+  await page.getByRole('button',{name:'删除选中拟合区间'}).waitFor();
+  const patched = page.waitForRequest(r=>r.method()==='PATCH');
+  await page.keyboard.press('Delete');
+  assert.deepEqual((await patched).postDataJSON().params,{window_mode:'manual',primary_windows:[[-60,-20]]});
+  await page.waitForFunction(()=>!APP_STATE.nodes[1].pending && APP_STATE.nodes[1].window_editor.primary.length===1);
+  await page.getByRole('button',{name:'关闭放大（Esc）'}).press('Escape');
+  await page.getByText('显示裁剪区间',{exact:true}).click();
+  const residualRanges = page.getByRole('group',{name:'残差显示区间 (meV)',exact:true});
+  const start = residualRanges.getByRole('spinbutton').first();
+  await start.fill('-10'); await start.press('Enter');
+  const clip = lower.locator('clipPath rect');
+  assert.ok(Number(await clip.getAttribute('x'))>48);
+  assert.ok(await high() < 100,'Sidebar and enlarged crop use the same display ranges');
+  await residualRanges.getByRole('button',{name:'删除残差显示区间 (meV)区间',exact:true}).click();
+  assert.equal(Number(await clip.getAttribute('x')),48,'Deleting the final display range restores the whole view');
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,1,'Only fit-window deletion writes parameters');
+});
+
 test('independent residual crop, narrow Shift handle and fit refresh preserve absolute axes after Ctrl zoom', async t => {
   const {page} = await openFixture(t, undefined, state => {
     linkedSpectrum(state);
@@ -2171,13 +2688,14 @@ test('independent residual crop, narrow Shift handle and fit refresh preserve ab
     n.params_values.display_from_fit_start = true;
   });
   const raw = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
-  await raw.locator('.plot-frame').waitFor(); await raw.press('Enter');
-  const handle = raw.locator('[data-side="1"]');
+  await raw.locator('.plot-frame').waitFor();
+  const handle = raw.locator('[data-window="0"][data-side="1"]');
   const xTicks = plot => plot.locator('.plot-x-tick').allTextContents();
   const yTicks = plot => plot.locator('.plot-y-tick').allTextContents();
   const crop = page.locator('.residual-pane .plot-crop input');
   const rawTicks = await xTicks(raw);
   await crop.first().fill('10'); await crop.last().fill('50'); await crop.last().press('Enter');
+  await raw.press('Enter');
   assert.deepEqual(await xTicks(raw),rawTicks); assert.notDeepEqual(await xTicks(residual),rawTicks);
   const cropped = await xTicks(residual);
   const pointer = async () => svgPoint(raw, Number(await handle.getAttribute('x'))+4,133);
@@ -2194,6 +2712,7 @@ test('independent residual crop, narrow Shift handle and fit refresh preserve ab
   });
   const applied = page.waitForRequest(r=>r.url().endsWith('/params') && r.method()==='PATCH');
   const start = await pointer();
+  const fromX = Number(await handle.getAttribute('x')), scale = await raw.evaluate(svg=>svg.getScreenCTM().a);
   await page.keyboard.down('Shift'); await dragFrom(page,start,25,0); await page.keyboard.up('Shift');
   const [[a,b]] = (await applied).postDataJSON().params.primary_windows;
   await page.keyboard.press('Escape');
@@ -2201,8 +2720,13 @@ test('independent residual crop, narrow Shift handle and fit refresh preserve ab
   await raw.press('Enter');
   assert.ok(a>-40 && Math.abs(b-a-.1)<1e-5,'Shift on the boundary moves both edges by the same energy');
   await page.waitForFunction(()=>document.querySelector('.spectrum-status').textContent.includes('new fit') && !document.querySelector('.plot-title').textContent.includes('预拟合'));
-  assert.deepEqual(await xTicks(raw),x); assert.deepEqual(await yTicks(residual),y);
-  const moved = await pointer(); assert.ok(Math.abs(moved.x-start.x-25)<1.5,'fit boundary stays under the pointer in the zoomed coordinates');
+  assert.deepEqual(await xTicks(raw),x);
+  assert.notDeepEqual(await yTicks(residual),y,'Automatic residual Y recovers if the new trace is entirely outside its old frame');
+  const residualY = await residual.locator('[data-curve="残差"]').getAttribute('d');
+  assert.ok([...residualY.matchAll(/[ML]([\d.-]+),([\d.-]+)/g)].some(([,x,y]) => x>=48 && x<=618 && y>=33 && y<=290),
+    'The fitted residual actually has points inside the cropped plot');
+  const moved = Number(await handle.getAttribute('x'));
+  assert.ok(Math.abs((moved-fromX)*scale-25)<1.5,'fit boundary stays under the pointer in the zoomed coordinates');
   await page.evaluate(()=>renderActiveNode()); await handle.waitFor();
   assert.deepEqual(await xTicks(raw),x); assert.deepEqual(await xTicks(residual),cropped);
   await dragFrom(page,await svgPoint(residual,300,130),22,0,true); assert.notDeepEqual(await xTicks(residual),cropped);
@@ -2347,11 +2871,12 @@ test('fit and residual use independent SVG viewports with fit windows confined t
     assert.ok(Math.abs((a.x - mainBox.x) - (b.x - residualBox.x)) < 1, 'Both plots keep the same energy scale');
   }
   const before = await main.locator('.fit-window-boundary').first().getAttribute('x1');
+  const residualCurve = residual.locator('[data-curve="残差"]'), residualBefore = await residualCurve.getAttribute('d');
   const from = await svgPoint(residual, 160, 65), to = await svgPoint(residual, 220, 65);
   await page.mouse.move(from.x, from.y); await page.mouse.down();
   await page.mouse.move(to.x, to.y, {steps:6}); await page.mouse.up();
-  const after = Number(await main.locator('.fit-window-boundary').first().getAttribute('x1'));
-  assert.ok(Math.abs(after-Number(before)-60)<3,'panning the residual moves the shared X axis');
+  assert.equal(await main.locator('.fit-window-boundary').first().getAttribute('x1'),before,'Residual pan leaves fit X alone');
+  assert.notEqual(await residualCurve.getAttribute('d'),residualBefore,'Residual pan still moves the residual');
   assert.equal(await main.locator('[data-window="0"][data-side="0"]').getAttribute('aria-valuenow'),'-60');
   assert.equal(requests.filter(([method]) => method === 'PATCH').length, 0);
 });
@@ -2361,8 +2886,10 @@ test('a captured fit-window drag stops editing below the fit frame, including on
   const main = page.locator('.local-spectrum-plot'), residual = page.locator('.local-residual-plot');
   const handle = main.locator('[data-window="0"][data-side="0"]');
   await handle.waitFor(); await main.press('Enter');
-  const start = await svgPoint(main, 48 + 40/200*570, 120);
-  const inside = await svgPoint(main, 48 + 50/200*570, 120);
+  const [left,right] = await displayGuidePositions(main);
+  const x = Number(await handle.getAttribute('x'))+4;
+  const start = await svgPoint(main, x, 120);
+  const inside = await svgPoint(main, x+(right-left)/20, 120);
   const outside = await svgPoint(residual, 480, 80);
   await page.mouse.move(start.x,start.y); await page.mouse.down(); await page.mouse.move(inside.x,inside.y);
   const lastInside = Number(await handle.getAttribute('aria-valuenow'));
@@ -2770,6 +3297,100 @@ test('window dragging requests local prefits; release stages the full fit once',
   assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
 });
 
+test('a new automatic fit shows the input trace before candidate discovery and never starts a fit just by opening', async t => {
+  const {page,requests} = await openFixture(t,undefined,state => {
+    linkedSpectrum(state);
+    const n = state.nodes[1];
+    Object.assign(n,{pending:true, fit_input_only:true, fit_waiting:true, window_editor:null, linked_figures:[]});
+    Object.assign(n.params_values,{window_mode:'auto',primary_windows:''});
+  },'root');
+  const candidates = Promise.withResolvers();
+  const request = page.waitForRequest(r=>r.url().endsWith('/fit-windows'));
+  await page.route('**/align/fit-windows', async route => { await candidates.promise; await route.fulfill({json:{primary:[[-60,-20],[20,60]]}}); });
+  try {
+    await page.locator('.workflow-node[data-node-id="align"]').click();
+    await request;
+    await page.locator('[data-curve="原始谱"]').waitFor();
+    assert.equal(await page.locator('[data-curve="残差"], .fit-window-band').count(),0);
+    assert.equal(await page.getByRole('button',{name:'使用当前参数开始拟合'}).isEnabled(),true);
+    assert.ok(!requests.some(([,u])=>/\/(fit-jobs|execute)$/.test(u)));
+  } finally { candidates.resolve(); }
+  await page.locator('.fit-window-band').first().waitFor();
+  assert.equal(await page.getByLabel('主拟合窗 (meV) 第1段起点').inputValue(),'-60');
+  assert.ok(!requests.some(([m,u])=>m==='PATCH' || /\/(fit-jobs|execute)$/.test(u)));
+  await dragFitWindow(page);
+  await page.waitForFunction(()=>!APP_STATE.nodes[1].fit_input_only && APP_STATE.nodes[1].params_values.window_mode==='manual');
+  assert.equal(requests.filter(([,u])=>u.endsWith('/execute')).length,1);
+  await page.getByRole('button',{name:'使用当前参数开始拟合'}).waitFor({state:'detached'});
+});
+
+test('a fit waits for explicitly executed upstream instead of replaying it', async t => {
+  const {page,requests} = await openFixture(t, undefined, state => {
+    linkedSpectrum(state);
+    Object.assign(state.nodes[1], {pending:true, live_fit_blocker:'上游待执行：导入', status_reason:'上游待执行：导入'});
+  });
+  assert.equal(await page.locator('.btn-execute').count(), 0);
+  assert.match(await page.locator('.status-strip').textContent(), /上游待执行/);
+  await page.evaluate(async () => { await Live.schedule(); await Live.drained(); });
+  assert.ok(!requests.some(([,url]) => url.endsWith('/fit-jobs') || url.endsWith('/execute')));
+  await page.locator('.workflow-node[data-node-id="root"]').click();
+  assert.equal(await page.locator('.btn-execute').isEnabled(), true);
+});
+
+for (const withOverview of [false,true]) {
+  test(`fit window release keeps fit and residual visible during staging and publication (overview=${withOverview})`, {timeout:10000}, async t => {
+    const {page,requests} = await openFixture(t,undefined,state => {
+      linkedSpectrum(state);
+      Object.assign(state.nodes[1],{block_id:'zlp_toolbox_pearson',geometry_editor:withOverview});
+    },'root');
+    const allowDraft = Promise.withResolvers(), allowPublished = Promise.withResolvers();
+    const awaitingPublished = Promise.withResolvers();
+    const x = Array.from({length:201},(_,i)=>i-100), raw = x.map(v=>100+Math.abs(v));
+    let reads = 0;
+    await page.route('**/align/spectrum',async route => {
+      const body = route.request().postDataJSON(), draft = Object.hasOwn(body,'primary_windows');
+      const first = ++reads === 1;
+      if (draft) await allowDraft.promise;
+      else if (!first) { awaitingPublished.resolve(); await allowPublished.promise; }
+      const curves = {'原始谱':raw};
+      // Leave a genuine no-result response in one case to check that the old
+      // curves are not mistaken for new science once the server has answered.
+      if (first || draft || withOverview) {
+        curves['拟合谱'] = raw.map(v=>v+(first ? 1 : 2)); curves['残差'] = x.map(()=>first ? -1 : -2);
+      }
+      await route.fulfill({json:{x, indices:{}, axes:[], energy_unit:'meV', preview_only:draft,
+        warnings:first || draft ? [] : ['新版正式曲线'], curves}}).catch(() => {}); // obsolete drafts can be aborted
+    });
+    const finishFit = await holdAlignExecution(t,page);
+    try {
+      await page.locator('.workflow-node[data-node-id="align"]').click();
+      const main = page.locator('.local-spectrum-plot'), fit = main.locator('[data-curve="拟合谱"]');
+      const residual = page.locator('.local-residual-plot [data-curve="残差"]');
+      await residual.waitFor({state:'attached'});
+      if (withOverview) await main.press('Enter');
+      const oldFit = await fit.getAttribute('d'), oldResidual = await residual.getAttribute('d');
+      const executing = page.waitForRequest(r=>r.url().endsWith('/align/execute'));
+      await dragFitWindow(page);
+      await executing;
+      assert.equal(await fit.count(),1,'Staging must not clear the main fit');
+      assert.equal(await residual.count(),1,'Staging must not clear the residual');
+      finishFit();
+      await awaitingPublished.promise;
+      assert.equal(await fit.count(),1,'Fetching the published trace must not clear the main fit');
+      assert.equal(await residual.count(),1,'Fetching the published trace must not clear the residual');
+      assert.equal(await fit.getAttribute('d'),oldFit);
+      assert.equal(await residual.getAttribute('d'),oldResidual);
+      assert.equal(await page.locator('.spectrum-view[data-zoom]').count(),Number(withOverview));
+      allowPublished.resolve();
+      await page.getByText('新版正式曲线',{exact:true}).waitFor();
+      if (withOverview) assert.notEqual(await fit.getAttribute('d'),oldFit);
+      else assert.equal(await page.locator('[data-curve="拟合谱"],[data-curve="残差"]').count(),0,'Real missing results stay missing');
+      assert.equal(requests.filter(([m])=>m==='PATCH').length,1);
+      assert.equal(requests.filter(([,u])=>u.endsWith('/align/execute')).length,1);
+    } finally { finishFit(); allowPublished.resolve(); allowDraft.resolve(); }
+  });
+}
+
 test('a released fit window schedules exactly one full fit without a click', async t => {
   const {page,requests} = await openFixture(t, undefined, linkedSpectrum);
   await dragFitWindow(page);
@@ -2777,8 +3398,8 @@ test('a released fit window schedules exactly one full fit without a click', asy
   assert.equal(requests.filter(([,url]) => url.endsWith('/execute')).length, 1);
 });
 
-test('HAADF gives a non-fit block preview priority without replacing its worker', {timeout:10000}, async t => {
-  const {page} = await openFixture(t, undefined, state => { state.nodes[1].spectrum_preview = true; });
+test('HAADF gives the local preview priority without replacing the fit worker', {timeout:10000}, async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
   const actions = [], started = Promise.withResolvers(), done = Promise.withResolvers();
   let runs = 0;
   await page.route('**/align/fit-jobs/*', async route => {
@@ -2788,7 +3409,7 @@ test('HAADF gives a non-fit block preview priority without replacing its worker'
   await page.route('**/align/execute', async route => {
     runs++; started.resolve(); await done.promise; await route.fallback();
   });
-  await page.evaluate(() => patchNodeParam('align', {max_shift:11}));
+  await page.evaluate(() => patchNodeParam('align', {primary_windows:[[-62,-20],[20,60]]}));
   try {
     await started.promise;
     const p = await svgPoint(page.getByRole('img', {name:'HAADF 局部谱位置图'}), 4.5, 6.5);
@@ -2802,8 +3423,8 @@ test('HAADF gives a non-fit block preview priority without replacing its worker'
   assert.equal(runs,1);
 });
 
-test('a new edit cancels in-flight work before the replacement run; stale reply is ignored', {timeout:10000}, async t => {
-  const {page} = await openFixture(t);
+test('a new edit cancels an in-flight fit before its replacement; stale reply is ignored', {timeout:10000}, async t => {
+  const {page} = await openFixture(t, undefined, linkedSpectrum);
   const started = Promise.withResolvers(), cancelled = Promise.withResolvers(), finish = Promise.withResolvers();
   let runs = 0;
   await page.route('**/align/fit-jobs/*', async route => {
@@ -2831,7 +3452,10 @@ test('a new edit cancels in-flight work before the replacement run; stale reply 
 
 async function dragFitWindow(page, fromEnergy = -40, toEnergy = -30) {
   await page.locator('[data-curve="原始谱"]').waitFor();
-  const svg = page.locator('.local-spectrum-plot'), at = e => 48 + (e + 100) / 200 * 570;
+  const svg = page.locator('.local-spectrum-plot');
+  const guides = await displayGuidePositions(svg);
+  const [left,right] = guides.length === 2 ? guides : [48,618];
+  const at = e => left + (e + 100) / 200 * (right-left);
   const from = await svgPoint(svg, at(fromEnergy), 190), to = await svgPoint(svg, at(toEnergy), 190);
   await page.mouse.move(from.x, from.y); await page.mouse.down();
   await page.mouse.move(to.x, to.y, {steps: 8}); await page.mouse.up();
@@ -2908,6 +3532,7 @@ test('clicking a fit window without dragging creates no draft and keeps the sele
 test('choosing default windows discards a queued manual draft instead of being overridden by it', async t => {
   const {page} = await openFixture(t, undefined, state => {
     const n = state.nodes[1];
+    n.live_fit = true;
     n.params_schema = [{ name: 'window_mode', label: '选窗方式', kind: 'select', options: ['manual','default','auto'].map(value => ({value,label:value})) },
                        { name: 'primary_windows', label: '主拟合窗 (meV)', kind: 'windows' }];
     n.params_values = { window_mode: 'manual', primary_windows: [[-30,30]], alternate_windows: '' };
@@ -2965,7 +3590,7 @@ test('an incompatible drawer entry can be added and edited but not executed', as
   await page.locator('.btn-snap-plus').click();
   await page.locator('.drawer-item.incompatible .drawer-add').click();
   await page.waitForFunction(() => ACTIVE_NODE_ID === 'bad');
-  assert.equal(await page.locator('.btn-execute').count(), 0);
+  assert.equal(await page.locator('.btn-execute').isDisabled(), true);
   assert.match(await page.locator('.status-strip').textContent(), /需要 t 轴/);
   assert.ok(!requests.some(([,url]) => url.endsWith('/execute')));
 });

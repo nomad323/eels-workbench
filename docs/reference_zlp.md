@@ -12,7 +12,7 @@
 
 1. **＋ 起点 → 零峰绑定**，选择参考低损/零峰数据。它和普通导入一样可先积分或做 HAADF 空间对齐。
 2. 在测量谱分支添加 **ZLP Align**，从“零峰绑定参考”选择参考起点或其积分/空间对齐结果。
-3. 新建 Align 的自动模式若发现标尺不含 0，会先暂停等待参考，不把电离边/其它峰自动当零峰。也可明确选择“本谱寻峰”或“仅使用绑定参考”。旧配方已有寻峰参数保留本谱模式。
+3. 未选参考时，默认按寻峰窗在本谱寻找实测零峰，与原能轴是否包含 0 无关。没有实测零峰的测量谱应选择绑定参考，或用「仅使用绑定参考」暂停等待选择；不要对电离边等其它峰使用本谱寻峰。
 4. 全积分参考给出全局零点；未积分参考先以同采集配对 HAADF 匹配到测量网格，再传递局部零点。附加引用参与依赖失效、循环检查、删除、配方及连线插入；可在参考虚线上插入积分步骤。
 
 ### JSON and equation
@@ -23,13 +23,13 @@
 
 它们使用 **`spatial_calibrations`**，不是当前演示数据使用的 `dimensional_calibrations`。读取器现在兼容这两种字段及原 `calibrations`；保留 eV、nm、offset、scale 和序列轴。指定 EELS JSON 的 E 标尺 offset 为 −11.259432968766 eV、scale 为 0.11259432968766 eV/channel；这是标尺元数据，不是本次实测到的峰位置。没有为此读取原始科学 NPY/DM4。
 
-参考实际零峰中心由七点 log-quadratic 寻峰得到。单位换算后：
+参考实际零峰中心由七点 log-quadratic 寻峰得到；原参考能轴不必包含 0，但参考寻峰窗必须覆盖实测零峰。单位换算后：
 
 `E0_reference(i) = offset_reference + center_channel(i) * scale_reference`
 
 `E_target_corrected(j,i) = offset_target + j * scale_target - E0_reference(mapped_position)`
 
-不重复扣 JSON offset，不要求两者色散相同。输出使用共同 affine 能轴：将参考零点的中位数移入输出 offset，局部偏差通过非循环能量插值校正。背景数组（若同形）沿 E 同步校正；不进行空间移动/强度缩放/背景拟合。局部失效处为 NaN，并保留 `zlp_binding_valid`、参考零点场及配准参数。
+不重复扣 JSON offset，不要求两者色散相同。输出使用共同 affine 能轴：从输出 offset 扣除参考零点的中位数，局部偏差通过非循环能量插值校正；不把测量谱移到原标尺的 0 处，也不补测量能区之外的数据。背景数组（若同形）沿 E 同步校正；不进行空间移动/强度缩放/背景拟合。局部失效处为 NaN，并保留 `zlp_binding_valid`、参考零点场及配准参数。
 
 ### Spatial coverage and limits
 

@@ -9,8 +9,7 @@ from pathlib import Path, PurePosixPath
 from threading import RLock
 import uuid
 
-from .import_data import COMBINATIONS, available_files, resolve_import
-from .kernels.npy_io import SYNC_FILE_RE
+from .import_data import COMBINATIONS, available_files, import_name_parts, resolve_import
 
 
 def upload_relative_path(name):
@@ -61,32 +60,48 @@ class DirectoryImportQueue:
             name_set = set(names)
             buckets, unmatched = {}, []
             for name in names:
-                match = SYNC_FILE_RE.match(name)
-                if not match:
+                parsed = import_name_parts(name)
+                if not parsed:
                     unmatched.append(name)
                     continue
-                key = ((match["prefix"] or "").casefold(), match["mode"].casefold(), match["acq_id"])
-                bucket = buckets.setdefault(key, {"eels": [], "haadf": [], "names": [], "roles": set()})
-                role = "haadf" if match["kind"].upper() == "HAADF" else "eels"
+                key, role, ext = parsed
+                bucket = buckets.setdefault(key, {"names": [], "roles": set()})
                 bucket["names"].append(name)
                 bucket["roles"].add(role)
-                if match["ext"].lower() != "json":
-                    bucket[role].append(name)
-            if unmatched and (not buckets or any(Path(name).suffix.lower() in (".npy", ".dm4") for name in unmatched)):
-                # Only numbered groups infer data roles. The manual group can
-                # combine independently renamed files from this same directory.
-                buckets[("", "import", "")] = {"eels": [], "haadf": [], "names": names}
-            for key, bucket in sorted(buckets.items(), key=lambda item: (item[0][1], int(item[0][2] or 0), item[0][0])):
+                bucket.setdefault(role + "_json" if ext == "json" else role, []).append(name)
+            split_roles = set()
+            if combination == "paired":
+                for key, bucket in buckets.items():
+                    present = {base for base in bases if bucket.get(base)}
+                    if key[1] == "suffix" and len(present) == 1:
+                        split_roles.update(present)
+            has_unmatched_data = any(Path(name).suffix.lower() in (".npy", ".dm4") for name in unmatched)
+            if len(split_roles) == 2 or has_unmatched_data or (unmatched and not buckets):
+                # The manual group can combine independently renamed files from this directory.
+                buckets[("", "import", "")] = {"names": names}
+            for key in sorted(buckets, key=lambda k: (k[1] == "import", k[1], int(k[2] or 0), k[0])):
+                bucket = buckets[key]
                 if key[1] != "import" and not bucket["roles"].intersection(bases):
                     continue
                 group_id = "directory_" + uuid.uuid5(uuid.NAMESPACE_URL, repr((relative, combination, key))).hex
                 previous = self.groups.get(group_id, {})
-                files = {base: bucket[base][0] for base in bases if len(bucket[base]) == 1}
+                files = {base: bucket[base][0] for base in bases if len(bucket.get(base, ())) == 1}
+                if key[1] == "suffix":
+                    # Expose an identified JSON even before its data arrives. If
+                    # data exist, resolve_import pairs only a same-stem sidecar.
+                    for base in bases:
+                        role = base + "_json"
+                        if not bucket.get(base) and len(bucket.get(role, ())) == 1:
+                            files[role] = bucket[role][0]
                 files.update(previous.get("manual_files", {}))
                 allowed = sorted((set(bucket["names"]) | set(previous.get("selection", {}).get("available", []))) & name_set)
                 selection = resolve_import(directory, combination=combination, files=files, allow_uncalibrated=True, _available=allowed)
+                if key[1] == "suffix":
+                    label = key[0] or "无前缀"
+                else:
+                    label = f"{key[0] + '_' if key[0] else ''}{key[1].capitalize()} {key[2]}".strip()
                 self.groups[group_id] = {"group_id": group_id, "directory": directory, "relative_directory": relative,
-                    "acq_id": key[2], "label": f"{relative} · {key[0] + '_' if key[0] else ''}{key[1].capitalize()} {key[2]}".strip(),
+                    "acq_id": key[2], "label": f"{relative} · {label}",
                     "selection": selection, "dataset_key": previous.get("dataset_key", ""),
                     "manual_files": previous.get("manual_files", {})}
         self.scanned[combination] = self.revision

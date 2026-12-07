@@ -43,7 +43,7 @@ const PARAM_LABELS = {
   axes_mode: "积分轴", agg_mode: "聚合", weight_mode: "显示权重", norm_mode: "显示缩放",
   transform_mode: "变换", method: "方法",
   override_dispersion: "色散 (0=标尺)", rows: "扫描行", search_lo_pct: "寻峰起点 (%)",
-  search_hi_pct: "寻峰终点 (%)", rezero_axis: "零峰归零", zoom_halfwidth: "显示半宽",
+  search_hi_pct: "寻峰终点 (%)", zoom_halfwidth: "显示半宽",
   subrange_lo_pct: "裁切起点 (%)", subrange_hi_pct: "裁切终点 (%)",
   view_e_lo_pct: "显示起点 (%)", view_e_hi_pct: "显示终点 (%)", log_y: "Log Y",
   center_pct: "窗中心 (%)", width_pct: "窗宽 (%)", n_regions: "分区数", normalize: "归一化",
@@ -95,8 +95,9 @@ let playing = false, editingPointer = null;
 const Live = liveExecution({
   target: () => {
     const n = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
-    if (playing || editingPointer !== null || !n || n.is_endpoint || n.execution_blocker) return null;
-    return n.pending || n.released || n.can_export === false ? n.node_id : null;
+    if (playing || editingPointer !== null || !n?.live_fit || n.fit_waiting || n.pinned || n.live_fit_blocker || n.execution_blocker) return null;
+    if (n.fit_input_only && !document.getElementById(`card-${n.node_id}`)?.querySelector('.spectrum-view[data-ready]')) return null;
+    return n.pending || n.released ? n.node_id : null;
   },
   settledWrites: () => API_WRITE_QUEUE.catch(() => {}),
   publish: state => applyState(state, ACTIVE_NODE_ID, false, true),
@@ -187,14 +188,14 @@ function applyState(state, preferredNode = null, schedule = true, liveResult = f
     ACTIVE_NODE_ID = nodes[0]?.node_id || null;
   }
 
-  const controlsKey = n => n && JSON.stringify([n.block_id, n.params_values, n.params_schema, n.energy_axis,
+  const controlsKey = n => n && JSON.stringify([n.block_id, n.params_values, n.params_schema, n.energy_axis, n.q_background_size, n.fit_input_only,
     n.params_values?.window_mode !== 'manual' && n.window_editor?.primary]);
   const keepControls = liveResult && controlsKey(APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID)) ===
     controlsKey(nodes.find(n => n.node_id === ACTIVE_NODE_ID));
   APP_STATE = state;
   renderExportSettings();
   renderScratchTree(nodes);
-  renderActiveNode(keepControls);
+  renderActiveNode(keepControls, liveResult);
   renderExportSlides(state.export_cart || []);
   if (schedule) Live.schedule();
 }
@@ -214,17 +215,21 @@ function selectActiveNode(nodeId) {
   Live.schedule();
 }
 
-function renderActiveNode(keepControls = false) {
+function renderActiveNode(keepControls = false, keepFitTrace = false) {
   syncTreeActions();
   const root = document.getElementById("active-node-root");
   const previousCard = root.querySelector(".block-card");
-  const zoomedPlot = previousCard?.querySelector(".spectrum-view")?.dataset.zoom;
+  const previousSpectrum = previousCard?.querySelector('.spectrum-view');
+  const zoomedPlot = previousSpectrum?.dataset.zoom;
   const inspector = document.getElementById("node-inspector");
   const sameNode = previousCard?.id === `card-${ACTIVE_NODE_ID}`;
   const scrollTop = sameNode ? inspector.querySelector(".params-panel")?.scrollTop || 0 : 0;
   const openSections = sameNode ? Array.from(inspector.querySelectorAll("details[open]")).map(el => el.className) : [];
   const node = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID);
   const storage = document.getElementById("control-storage");
+  const viewSource = node && JSON.stringify([APP_STATE.active_dataset?.group_key, node.dataset?.group_key, node.block_id]);
+  const sameSource = sameNode && previousCard.viewSource === viewSource;
+  const previousTrace = keepFitTrace && sameSource && node?.live_fit ? previousSpectrum?.snapshotFitTrace() : null;
   keepControls = keepControls && sameNode && !!node;
   if (!keepControls) storage.appendChild(document.getElementById("dataset-controls"));
   previousCard?.querySelectorAll('.spectrum-view,.geometry-editor,.curve-preview').forEach(view => view.dispose?.());
@@ -238,8 +243,7 @@ function renderActiveNode(keepControls = false) {
     root.textContent = "积木树为空。请选择文件并应用导入，或从“＋起点”开始。";
     return;
   }
-  const viewSource = JSON.stringify([APP_STATE.active_dataset?.group_key, node.dataset?.group_key, node.block_id]);
-  const { preview, controls } = buildBlockCardDOM(node, sameNode && previousCard.viewSource === viewSource ? previousCard.views : {}, keepControls);
+  const { preview, controls } = buildBlockCardDOM(node, sameSource ? previousCard.views : {}, keepControls);
   preview.viewSource = viewSource;
   root.appendChild(preview);
   if (!keepControls) inspector.appendChild(controls);
@@ -256,7 +260,9 @@ function renderActiveNode(keepControls = false) {
       if (applied) registerRow.append(applied);
     }
   }
-  if (sameNode && zoomedPlot) preview.querySelector(".spectrum-view")?.openZoom(zoomedPlot);
+  const mountedSpectrum = preview.querySelector('.spectrum-view');
+  if (sameNode && zoomedPlot) mountedSpectrum?.openZoom(zoomedPlot);
+  if (previousTrace) mountedSpectrum?.carryFitTrace(previousTrace);
 
   if (node.is_root && !keepControls) ImportUI.sync(node.node_id, node.dataset, node.params_values);
   inspector.querySelectorAll("details").forEach(el => {
@@ -584,10 +590,13 @@ function finishEdgeCurrent(pulse) {
 
 function syncTreeStatus(button, node) {
   // Staging a field on blur must not replace the tree button being clicked.
-  button.title = `${node.title} · ${node.node_id}${node.status_reason ? " · " + node.status_reason : ""}`;
+  const fitNote = node.live_fit ? ' · 实时拟合 · 结果常驻' : node.retained_for_fit ? ' · 保留为实时拟合的输入' : '';
+  button.title = `${node.title} · ${node.node_id}${fitNote}${node.status_reason ? " · " + node.status_reason : ""}`;
   button.parentElement.classList.toggle("is-released", !!node.released);
   button.parentElement.classList.toggle("is-running", !!node.running);
-  const label = node.running ? "执行中" : node.released ? "已释放" : ({pending:"待执行", blocked:"暂不可执行", needs_review:"⚠ 需复核"})[node.status] || (node.is_temporary ? "临时块" : "");
+  const flag = button.querySelector('.checkpoint-flag');
+  if (flag) flag.title = node.pinned ? '存档点（已固定结果）' : '存档点（尚未执行）';
+  const label = node.running ? "执行中" : node.released ? "已释放" : ({pending:node.live_fit ? '待拟合' : '待执行', blocked:"暂不可执行", needs_review:"⚠ 需复核"})[node.status] || (node.live_fit ? "实时拟合" : node.is_temporary ? "临时块" : "");
   let badge = button.querySelector(".node-status");
   if (button.isConnected && label !== (badge?.textContent || "")) scheduleTreeLayout();
   if (label) {
@@ -613,7 +622,7 @@ function buildBranchDOM(node, context) {
   button.appendChild(title);
   if (node.checkpoint) {
     const flag = element("span", "checkpoint-flag", "⚑");
-    flag.setAttribute("aria-label", "存档点"); flag.title = node.pinned ? "存档点（已生效）" : "存档点";
+    flag.setAttribute("aria-label", "存档点"); flag.title = "存档点";
     button.appendChild(flag);
   }
   if (node.is_root && node.dataset?.eels_file) {
@@ -830,10 +839,17 @@ function buildBlockCardDOM(node, views = {}, keepControls = false) {
     const datasetControls = document.getElementById("dataset-controls");
     panel.appendChild(datasetControls);
   }
+  const geometry = node.geometry_editor ? GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch)) : null;
+  const overview = node.live_fit && node.spectrum_preview ? geometry : null;
   if (node.spectrum_preview) gallery.appendChild(SpectrumView.create(node,
     (windows, dragging) => stageWindows(node.node_id, windows, dragging), fig => figureToolbar(node,fig),
-    Live.priority, views.spectrum ??= {}, () => layoutGallery(gallery)));
-  if (node.geometry_editor) gallery.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch)));
+    Live.priority, views.spectrum ??= {}, first => {
+      layoutGallery(gallery);
+      if (first && node.fit_input_only && ACTIVE_NODE_ID === node.node_id) Live.schedule();
+    },
+    windows => document.getElementById(`param-${node.node_id}-primary_windows`)?.setValues(windows),
+    (pane, ranges) => document.getElementById(displayRangesId(node.node_id,pane))?.setValues(ranges), overview));
+  if (geometry && !overview) gallery.appendChild(geometry);
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
@@ -845,6 +861,7 @@ function buildBlockCardDOM(node, views = {}, keepControls = false) {
     (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node, spec, value));
   });
   panel.appendChild(pBox);
+  if (node.live_fit && node.spectrum_preview) panel.appendChild(displayRangesControls(node));
   if (["auto_partition","eels_image_partition"].includes(node.block_id) && node.params_values?.omitted_areas?.length) {
     const restore = element("button", "btn", "恢复已移除的区域端口：" + node.params_values.omitted_areas.join("、"));
     restore.title = "不改变分区数；重新执行分区后生成空端口（不恢复已删除的下游）";
@@ -876,8 +893,46 @@ function buildBlockCardDOM(node, views = {}, keepControls = false) {
     smith.onclick = () => openSmithModal(node);
     actions.append(plus, smith);
   }
+  if (!node.live_fit || node.fit_input_only) {
+    const run = element('button', 'btn btn-execute', '▶');
+    run.type = 'button';
+    run.setAttribute('aria-label', node.live_fit ? '使用当前参数开始拟合' : '补算所需上游，只执行到当前积木');
+    syncExecuteButton(run, node);
+    run.onclick = () => executeSelected(node.node_id, run);
+    actions.append(run);
+  }
   head.appendChild(actions);
   return { preview: card, controls: shell };
+}
+
+function syncExecuteButton(button, node) {
+  if (!button || !node) return;
+  const blocker = node.live_fit ? node.live_fit_blocker || node.execution_blocker : node.execution_blocker;
+  button.disabled = playing || !!blocker || (node.live_fit && !node.fit_waiting);
+  button.title = blocker || button.getAttribute('aria-label');
+}
+
+async function executeSelected(id, button) {
+  if (playing) return;
+  playing = true;
+  button.disabled = true;
+  Live.stop();
+  const task = ProjectStatus.begin('正在执行当前块及所需上游…');
+  try {
+    await Live.drained();
+    await flushExportUpdates();
+    const result = await followExecution(`/api/nodes/${encodeURIComponent(id)}/execute`, id);
+    applyState(result.state, id);
+    task.end('当前块执行结束');
+  } catch (err) {
+    try { applyState((await apiFetch('/api/workflow/state')).state, ACTIVE_NODE_ID); } catch (_) {}
+    task.end('执行失败：' + err.message, true);
+    showToast('执行失败：' + err.message, 4000);
+  } finally {
+    playing = false;
+    syncExecuteButton(document.querySelector('.btn-execute'), APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID));
+    Live.schedule();
+  }
 }
 
 // Display units are local to the controls. Neither PATCHes nor saved recipes change units.
@@ -925,7 +980,7 @@ function buildParamControlDOM(node, spec, value) {
   const tBadge = document.createElement("span");
   tBadge.className = "tier-tag" + (spec.tier === "light" ? "" : " tier-heavy");
   tBadge.textContent = "●";
-  tBadge.title = spec.tier === "light" ? "显示参数；提交后自动更新" : "计算参数；提交后自动计算到当前块";
+  tBadge.title = `${spec.tier === 'light' ? '显示参数' : '计算参数'}；${node.live_fit ? '提交后自动拟合' : '点击 ▶ 后应用'}`;
   valWrap.appendChild(tBadge);
 
   const valDisplay = document.createElement("span");
@@ -942,6 +997,11 @@ function buildParamControlDOM(node, spec, value) {
         if (spec.name === "primary_windows") stageWindows(nodeId, windows || [], false);
         else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" });
       } }));
+    return row;
+  }
+  if (spec.kind === "q_background_ranges") {
+    row.appendChild(ImageLineEditor.qRangesControl(controlId, node.q_background_size, value,
+      ranges => patchNodeParam(nodeId, { [spec.name]: ranges })));
     return row;
   }
   if (["axes", "multiselect", "node_refs", "figure_refs"].includes(spec.kind)) {
@@ -1100,6 +1160,23 @@ function numericControl(nodeId, spec, value, label, store) {
   return input;
 }
 
+const displayRangesId = (id, pane) => `display-ranges-${id}-${pane}`;
+function displayRangesControls(node) {
+  const section = element('details','display-ranges-controls');
+  section.append(element('summary','panel-title','显示裁剪区间'));
+  const unit = node.energy_axis?.display || 'meV', factor = unit === 'eV' ? .001 : 1;
+  const step = FitWindowUI.channelStep(node.energy_axis,unit,node.window_editor?.x,factor);
+  for (const [pane, label] of [['spectrum','原谱＋拟合'],['residual','残差']]) {
+    const fullLabel = `${label}显示区间 (${unit})`;
+    section.append(element('div','param-label',fullLabel), FitWindowUI.intervals({id:displayRangesId(node.node_id,pane),
+      label:fullLabel, value:[], factor, step, onCommit: ranges => {
+        const view = document.getElementById(`card-${node.node_id}`)?.querySelector('.spectrum-view');
+        if (!view?.setDisplayRanges(pane,ranges || [])) showToast('显示区间须在实测能区内、递增且互不重叠。');
+      }}));
+  }
+  return section;
+}
+
 function stageWindows(nodeId, windows, dragging) {
   Live.stop();
   document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.previewWindows(windows);
@@ -1111,8 +1188,31 @@ function stageWindows(nodeId, windows, dragging) {
   }
 }
 
+function syncSearchInputs(node, keys) {
+  for (const key of keys) {
+    const control = document.getElementById(`param-${node.node_id}-${key}`);
+    if (!control) continue;
+    const value = node.params_values[key];
+    control.value = value;
+    const input = control.closest('.param-row')?.querySelector('input[type=number]');
+    if (input) { input.value = value; input.setCommitted(value); }
+  }
+}
+
 async function patchNodeParam(nodeId, patch) {
   const mounted = document.getElementById(`card-${nodeId}`);
+  const zlp = APP_STATE.nodes.find(n => n.node_id === nodeId && n.block_id === 'zlp_energy_align');
+  const searchKeys = zlp ? Object.keys(patch).filter(key => /^(reference_)?search_(lo|hi)_pct$/.test(key)) : [];
+  if (searchKeys.length) {
+    const prefix = searchKeys[0].startsWith('reference_') ? 'reference_' : '';
+    const values = {...zlp.params_values, ...patch};
+    if (values[`${prefix}search_lo_pct`] >= values[`${prefix}search_hi_pct`]) {
+      syncSearchInputs(zlp, searchKeys);
+      mounted?.querySelector('.geometry-editor')?.updateSearch(zlp.params_values);
+      showToast('寻峰起点须小于终点。');
+      return false;
+    }
+  }
   try {
     const res = await apiFetch(`/api/nodes/${encodeURIComponent(nodeId)}/params`, {
       method: "PATCH", body: JSON.stringify({params:patch}), statusText:"正在暂存参数…",
@@ -1122,15 +1222,24 @@ async function patchNodeParam(nodeId, patch) {
     const active = APP_STATE.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
     renderScratchTree(APP_STATE.nodes);
     if (!active) return true;
+    // Fit-window edits do not change the q overview or its handles.
+    const fitWindowEdit = active.live_fit && patch.window_mode === 'manual' && 'primary_windows' in patch;
     // Keep focus, sliders, and published plots mounted while staging ordinary edits.
     if (active.node_id === nodeId && (!mounted?.isConnected ||
         previous.geometry_editor !== active.geometry_editor || JSON.stringify(previous.params_schema) !== JSON.stringify(active.params_schema) ||
-        active.geometry_editor || active.stitch_editor || 'omitted_areas' in patch || 'vacuum_dataset_key' in patch ||
+        (active.geometry_editor && !fitWindowEdit && (!zlp || previous.params_values.ref_node_id !== active.params_values.ref_node_id)) ||
+        active.stitch_editor || 'omitted_areas' in patch || 'vacuum_dataset_key' in patch ||
+        'background_scope' in patch || 'background_q_ranges' in patch ||
         ('window_mode' in patch && patch.window_mode !== "manual"))) {
-      renderActiveNode();
+      renderActiveNode(false, fitWindowEdit);
     } else {
       const reason = document.querySelector("#node-inspector .status-strip");
       if (reason) { reason.textContent = active.status_reason; reason.hidden = active.status === "ok" || !active.status_reason; }
+      if (active.node_id === nodeId && searchKeys.length) {
+        syncSearchInputs(active, searchKeys);
+        mounted?.querySelector('.geometry-editor')?.updateSearch(active.params_values);
+      }
+      syncExecuteButton(document.querySelector('.btn-execute'), active);
       syncTreeActions(); syncVisibleFigureControls();
     }
     Live.schedule();
@@ -1183,17 +1292,22 @@ function replaceSelectedNode() {
   openBlockDrawer(node.parent_id, null, { ...node, datasetSignature: rootDatasetSignature() });
 }
 
+let outputActionPending = false;
+
 function syncTreeActions() {
   const node = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
   const release = document.getElementById("btn-release");
   release.hidden = !node?.can_release || !!node.running;
-  release.disabled = release.hidden;
+  release.disabled = release.hidden || outputActionPending;
   const checkpoint = document.getElementById("btn-checkpoint");
+  const canSet = node?.can_checkpoint ?? (!!node?.shape?.length && !node.pending && !node.unavailable);
   checkpoint.textContent = node?.checkpoint ? "解除存档" : "设为存档点";
-  checkpoint.disabled = !node || node.is_endpoint || (!node.checkpoint && (!node.shape?.length || node.pending || node.unavailable));
+  checkpoint.disabled = outputActionPending || !node || node.running || node.is_endpoint || (!node.checkpoint && !canSet);
+  checkpoint.title = node?.checkpoint ? (node.pinned ? "解除固定后，结果恢复普通释放规则" : "移除此尚未生效的存档标记") :
+    canSet ? "固定当前块的结果，不会释放当前块" : "请先在此块点 ▶ 执行，生成可存档的结果";
   const replace = document.getElementById("btn-replace-selected");
   replace.disabled = !canReplaceNode(node);
-  replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；重置参数并自动更新";
+  replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；重置当前块参数";
   document.getElementById("btn-delete-selected").disabled = !node || !(node.can_delete ?? node.block_id !== "partition_area");
   const empty = !APP_STATE?.nodes.length;
   document.getElementById("btn-clear-tree").disabled = empty;
@@ -1369,7 +1483,7 @@ async function openBlockDrawer(parentId, edge = null, replacement = null) {
     if (!groups.some(([key]) => key === ACTIVE_DRAWER_CAT)) ACTIVE_DRAWER_CAT = groups[0]?.[0] || null;
     document.getElementById("drawer-modal-title").textContent = replacement ? "替换选中积木" : parentId === null ? "新增独立起点" : edge ? "在连线中插入步骤" : "选择要拼接的积木块";
     document.getElementById("drawer-upstream-info").textContent = replacement ?
-      `替换「${blockLabel(replacement)}」 · 保留位置、后续连接和下游设置；当前块参数重置，旧图件勾选清除，自动计算当前块。输入轴 [${(data.upstream_axes || []).join(", ")}]` :
+      `替换「${blockLabel(replacement)}」 · 保留位置、后续连接和下游设置；当前块参数重置，旧图件勾选清除。普通块需点 ▶，拟合块实时更新。输入轴 [${(data.upstream_axes || []).join(", ")}]` :
       parentId === null ? "新起点独立选择数据；不替换已有起点或分支。可先使用相同文件，再在导入中切换。" :
       `${edge ? `插入 ${parentId} → ${edge.child_id} · 只改这一条连线` : `追加 / 分叉于 ${parentId}`} · 输入轴 [${(data.upstream_axes || []).join(", ")}]`;
     renderDrawerTabs();
@@ -1453,7 +1567,7 @@ function renderDrawerGrid() {
           body: JSON.stringify(replacement ? { block_id: blk.block_id } : { parent_id: parentId, block_id: blk.block_id, ...(edge || {}) }) });
         closeBlockDrawer();
         applyState(res.state, res.replaced_node_id || res.added_node_id);
-        showToast(replacement ? `已替换为：${blockLabel(blk)}；自动更新` : `已拼接积木：${blockLabel(blk)}`);
+        showToast(replacement ? `已替换为：${blockLabel(blk)}` : `已拼接积木：${blockLabel(blk)}`);
       } catch (err) { showToast((replacement ? "替换失败: " : "拼接失败: ") + err.message, 3500); }
       finally { submitting = false; add.disabled = false; }
     });
@@ -1628,6 +1742,10 @@ function figureDownloadName(disposition, node, slotId, target, format) {
 }
 
 async function downloadFigure(nodeId, slotId, target, button) {
+  if (button.closest('.spectrum-view[data-fit-refreshing]')) {
+    showToast('正在更新此位置的拟合曲线，请稍后导出。');
+    return;
+  }
   button.dataset.exporting = "true";
   button.disabled = true;
   const dataset = rootDatasetSignature();
@@ -1639,7 +1757,7 @@ async function downloadFigure(nodeId, slotId, target, button) {
     await flushExportUpdates();
     if (rootDatasetSignature() !== dataset) throw new Error("数据来源已切换，请重新选择图件");
     const node = APP_STATE.nodes.find(n => n.node_id === nodeId);
-    if (node?.pending) throw new Error("图件待更新，请等当前块完成自动计算");
+    if (node?.pending) throw new Error(node.live_fit ? '图件待更新，请等实时拟合完成' : '图件待更新，请先点 ▶ 执行当前块');
     const format = APP_STATE?.export_settings?.[`${target}_format`] || (target === "image" ? "png" : "npy");
     const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}${query}`);
     if (!response.ok) throw new Error((await response.json()).detail || "图件数据导出失败");
@@ -1685,7 +1803,7 @@ function downloadBlob(blob, filename) {
 }
 
 // Poll a small immutable progress projection only during an explicit run. Never read live arrays.
-async function followExecution(url) {
+async function followExecution(url, requestedNode = null) {
   const base = APP_STATE, workspace = document.querySelector(".workspace");
   const priority = [...document.querySelectorAll("#tree-canvas-root .workflow-node")]
     .map(b => [b.getBoundingClientRect().y, b.dataset.nodeId]).sort((a,b) => a[0]-b[0]).map(a=>a[1]);
@@ -1714,6 +1832,7 @@ async function followExecution(url) {
   }
   timer = setTimeout(poll,80);
   try {
+    if (requestedNode) setTreeFlow(requestedNode);
     return await apiFetch(url, {method:"POST", body:JSON.stringify({priority}), allowZip:true,statusText:"正在执行流程…"});
   } finally {
     controller.abort(); clearTimeout(timer); workspace.inert = false;
@@ -1728,7 +1847,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // must not replace its slider/geometry SVG before pointerup commits it.
   document.addEventListener('pointerdown', e => {
     if (!e.isPrimary || e.button || e.ctrlKey || !e.target.closest(
-      '.params-box input[type=range], .geometry-editor svg, [data-stitch-edit], .local-spectrum-plot [data-window]')) return;
+      '.params-box input[type=range], .geometry-editor svg:not([data-readonly]), [data-stitch-edit], .local-spectrum-plot [data-window]')) return;
     editingPointer = e.pointerId;
     Live.stop();
   }, true);
@@ -1764,22 +1883,32 @@ document.addEventListener("DOMContentLoaded", () => {
   ImportUI.init({ api: apiFetch, state: applyState, status: ProjectStatus.set });
   document.getElementById("btn-close-block-info").onclick = () => document.getElementById("block-info-dialog").close();
   document.getElementById("btn-release").onclick = async event => {
-    const nid = ACTIVE_NODE_ID, button = event.currentTarget;
-    button.disabled = true;
+    if (event.currentTarget.disabled || outputActionPending) return;
+    const nid = ACTIVE_NODE_ID;
+    outputActionPending = true;
+    syncTreeActions();
     try {
       await flushExportUpdates();
       const res = await apiFetch(`/api/nodes/${encodeURIComponent(nid)}/release`, {method:"POST"});
       applyState(res.state, ACTIVE_NODE_ID, false);
       showToast("已释放当前块的结果；保留导出勾选和 PPT 页码。");
-    } catch (e) { showToast(e.message,4000); syncTreeActions(); }
-  };
-  document.getElementById("btn-checkpoint").onclick = async () => {
-    const n = APP_STATE.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
-    if (!n.checkpoint && !confirm("固定此块输出并封存上游路径？已释放的导入起点须解除存档并重新上传后才能恢复。")) return;
-    try {
-      const res = await apiFetch(`/api/nodes/${encodeURIComponent(n.node_id)}/checkpoint?enabled=${!n.checkpoint}`, {method:"PUT"});
-      applyState(res.state,n.node_id);
     } catch (e) { showToast(e.message,4000); }
+    finally { outputActionPending = false; syncTreeActions(); }
+  };
+  document.getElementById("btn-checkpoint").onclick = async event => {
+    if (event.currentTarget.disabled || outputActionPending) return;
+    const n = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+    if (!n) return;
+    const enabled = !n.checkpoint;
+    if (enabled && !confirm("固定当前块的结果并封存上游路径？当前块不会释放；已消费的上游结果可能释放，若释放了导入起点，恢复它须先解除存档并重新上传。")) return;
+    outputActionPending = true;
+    syncTreeActions();
+    try {
+      const res = await apiFetch(`/api/nodes/${encodeURIComponent(n.node_id)}/checkpoint?enabled=${enabled}`, {method:"PUT"});
+      applyState(res.state, ACTIVE_NODE_ID);
+      showToast(enabled ? "已设为存档点，当前块的结果已固定。" : "已解除存档，结果恢复普通释放规则。");
+    } catch (e) { showToast(e.message,4000); }
+    finally { outputActionPending = false; syncTreeActions(); }
   };
   document.getElementById("btn-replace-selected").onclick = replaceSelectedNode;
   document.getElementById("btn-delete-selected").onclick = () => deleteNode(ACTIVE_NODE_ID);
@@ -1844,6 +1973,11 @@ document.addEventListener("DOMContentLoaded", () => {
       try { applyState((await apiFetch("/api/workflow/state")).state, ACTIVE_NODE_ID); } catch (_) {}
       task.end("Play 失败：" + err.message, true); showToast(err.message, 4500);
     }
-    finally { playing = false; button.disabled = false; }
+    finally {
+      playing = false;
+      button.disabled = false;
+      syncExecuteButton(document.querySelector('.btn-execute'), APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID));
+      // Play may leave a fit pending, but never starts a second run implicitly.
+    }
   };
 });

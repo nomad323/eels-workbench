@@ -46,6 +46,33 @@ class DirectoryQueueTests(unittest.TestCase):
         with patch("workbench.import_queue.available_files", side_effect=AssertionError("unchanged cache must not rescan")):
             self.assertEqual(result, self.cache.summary("paired"))
 
+    def test_suffixes_match_all_four_roles_with_or_without_a_prefix(self):
+        names = {"eels": "eElS.NPY", "eels_json": "EELS.json", "haadf": "HAADF.npy", "haadf_json": "haadf.JSON"}
+        prefixed = dict(eels="Sample-EELS.npy", eels_json="Sample_EELS.json",
+                        haadf="sample HAADF.npy", haadf_json="sample HAADF.json")
+        self.stage("run", *names.values(), *prefixed.values(), "q__axis.npy")
+        groups = self.cache.summary("paired")["groups"]
+        ready = [g for g in groups if g["selection"]["complete"]]
+        self.assertEqual([g["selection"]["files"] for g in ready], [names, prefixed])
+        self.assertTrue(all("q__axis.npy" not in g["selection"]["available"] for g in ready))
+        for mode in ("eels", "haadf"):
+            self.assertEqual(self.cache.summary(mode)["ready_count"], 2)
+
+    def test_suffix_groups_remain_isolated_and_do_not_guess_formats_or_json(self):
+        self.stage("run/first", "A-EELS.npy", "A-EELS.dm4", "A-EELS.json", "A-HAADF.npy", "A_HAADF.json", "A.HAADF.json")
+        self.stage("run/first", "B-EELS.npy", "C-HAADF.npy")
+        self.stage("run/second", "B-HAADF.npy", "A-EELS.json")
+        groups = self.cache.summary("paired")["groups"]
+        self.assertEqual(len(groups), 6)
+        self.assertTrue(all(not g["selection"]["complete"] for g in groups))
+        manual = next(g for g in groups if g["label"] == "run/first · Import")
+        self.assertTrue(self.cache.resolve(manual["group_id"], {"eels": "B-EELS.npy", "haadf": "C-HAADF.npy"})["complete"])
+        ambiguous = next(g["selection"] for g in groups if g["label"] == "run/first · a")
+        self.assertEqual(ambiguous["files"], dict(eels="", eels_json="", haadf="A-HAADF.npy", haadf_json=""))
+        json_only = next(g["selection"] for g in groups if g["label"] == "run/second · a")
+        self.assertEqual(json_only["files"]["eels_json"], "A-EELS.json")
+        self.assertEqual(json_only["files"]["eels"], "")
+
     def test_subdirectories_and_prefixes_do_not_cross_pair_same_number(self):
         self.stage("run/one", "Sequence Synchronized EELS 129.npy")
         self.stage("run/two", "Sequence Synchronized HAADF 129.dm4")

@@ -284,7 +284,7 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
                     "node_id": "n_zlp",
                     "block_id": "zlp_energy_align",
                     "parent_id": last_spatial,
-                    "params": {"search_lo_pct": 2.0, "search_hi_pct": 35.0, "rezero_axis": True, "zoom_halfwidth": 15.0},
+                    "params": {"search_lo_pct": 2.0, "search_hi_pct": 35.0, "zoom_halfwidth": 15.0},
                     "checked_figures": {"zlp_aligned_spectra": 1},
                 },
                 {

@@ -32,12 +32,19 @@ class ForwardTests(unittest.TestCase):
             params.setdefault('register_members', False)  # Core-loss fixture.
         return self.g.add_child_block(parent,block,params).node_id
 
-    def test_live_cancel_drops_private_intermediate_without_consuming_input(self):
+    def test_live_fit_cancels_cleanly_and_never_runs_manual_upstream(self):
         from workbench.fit_jobs import FitCancelled, FitJob
         g, root = self.g, self.r
         upstream = self.add(root, 'spatial_pooling')
-        target = self.add(upstream)
+        target = self.add(upstream, 'powerlaw_background', primary_windows=[[410000,425000]])
         job, private = FitJob(), []
+        with self.assertRaisesRegex(ValueError, '只有背底拟合'):
+            g.live_execute(upstream, job)
+        with self.assertRaisesRegex(ValueError, '上游待执行'):
+            g.live_execute(target, job)
+        self.assertEqual(set(g.cached_packets), {root})
+        g.execute_subtree(upstream)
+        source = g.cached_packets[upstream]
         publish = WorkbenchEngine._publish_node
         def interrupt(staged, node):
             publish(staged, node)
@@ -49,15 +56,62 @@ class ForwardTests(unittest.TestCase):
         gc.collect()
         self.assertEqual(len(private), 1)
         self.assertIsNone(private[0]())
-        self.assertFalse(g.nodes[upstream].consumed)
-        self.assertEqual(set(g.cached_packets), {root})
+        self.assertFalse(g.nodes[target].consumed)
+        self.assertIs(g.cached_packets[upstream], source)
+        self.assertNotIn(target, g.cached_packets)
         job = FitJob()
         with job.computing():
-            self.assertEqual(g.live_execute(target, job)['update']['recomputed_nodes'], [upstream, target])
+            self.assertEqual(g.live_execute(target, job)['update']['recomputed_nodes'], [target])
             leaf = g.cached_packets[target]
-            self.assertEqual(g.live_execute(root, job)['update']['recomputed_nodes'], [])
+            self.assertEqual(g.live_execute(target, job)['update']['recomputed_nodes'], [])
             self.assertIs(g.cached_packets[target], leaf)
-            self.assertEqual(g.export_node, root)
+            self.assertEqual(g.export_node, upstream)
+
+    def test_fit_and_inputs_outlive_consumption_and_play_but_not_deletion(self):
+        from workbench.fit_jobs import FitJob
+        g, root = self.g, self.r
+        source = self.add(root, 'spatial_pooling')
+        fit = self.add(source, 'powerlaw_background', primary_windows=[[410000,425000]])
+        downstream = self.add(fit)
+        unrelated = self.add(root, 'haadf_row_align')
+        g.execute_all()
+        self.assertEqual(set(g.cached_packets), {root, source, fit})
+        self.assertFalse(g.nodes[fit].released or g.nodes[source].released)
+        self.assertTrue(g.nodes[downstream].released and g.nodes[unrelated].released)
+        g.execute_subtree(unrelated)
+        old_fit, old_input = g.cached_packets[fit], g.cached_packets[source]
+        self.assertIs(g.cached_results[fit].raw_input.data, old_input.data)
+        self.assertTrue(g._can_export_result(fit))
+        with self.assertRaisesRegex(ValueError, '不可释放'):
+            g.release_leaf(fit)
+        g.update_node_params(source, {'pool_mode':'mean'})
+        with self.assertRaisesRegex(ValueError, '上游待执行'):
+            g.live_execute(fit, FitJob())
+        self.assertIs(g.cached_packets[fit], old_fit)
+        g.execute_subtree(source)
+        self.assertIs(g.cached_packets[fit], old_fit)  # only a stale preview, not exportable
+        self.assertFalse(g._can_export_result(fit))
+        g.execute_subtree(unrelated)
+        g.update_node_params(fit, {'primary_windows': [[411000,426000]]})
+        job = FitJob()
+        with job.computing():
+            g.live_execute(fit, job)
+        self.assertIsNot(g.cached_packets[fit], old_fit)
+        self.assertEqual(g.export_node, unrelated)
+        self.assertIn(downstream, g.dirty_nodes)
+        self.assertTrue(g._can_export_result(fit))
+        with zipfile.ZipFile(io.BytesIO(build_figure_data_export(g,fit,'linked_fit','npy'))) as z:
+            self.assertTrue(any(name.endswith('.npy') for name in z.namelist()))
+        g.delete_subtree(downstream)
+        endpoint = g.add_endpoint().node_id
+        g.execute_all()
+        self.assertIn(fit, g.nodes[endpoint].consumed)
+        self.assertIn(fit, g.cached_packets)  # producer remains resident even as a Play leaf
+        self.assertFalse(g.nodes[fit].released)
+        g.delete_subtree(fit)
+        self.assertNotIn(fit, g.cached_packets)
+        g.release_leaf(source)  # obsolete graph retention doesn't leak
+        self.assertNotIn(source, g.cached_packets)
 
     def test_fork_export_window_and_all_consumers_including_refs(self):
         g, r = self.g,self.r
@@ -93,8 +147,10 @@ class ForwardTests(unittest.TestCase):
         cp = self.add(a)
         tail = self.add(cp)
         g.execute_subtree(cp)
-        g.set_checkpoint(cp,True)
         pinned = g.cached_packets[cp]
+        g.set_checkpoint(cp,True)
+        self.assertIs(g.cached_packets[cp],pinned)
+        self.assertFalse(g.nodes[cp].released)
         self.assertIn(r,g.cached_packets)  # other unconsumed branch remains usable
         self.assertNotIn(a,g.cached_results)
         with self.assertRaisesRegex(ValueError,'存档'):
@@ -106,6 +162,9 @@ class ForwardTests(unittest.TestCase):
         self.assertTrue(g.nodes[r].upload_after)
         self.assertEqual(g.execute_subtree(tail)['recomputed_nodes'],[tail])
         self.assertIs(g.cached_packets[cp],pinned)
+        self.assertEqual(g.export_node,tail)
+        self.assertTrue(g._can_export_result(cp))
+        self.assertTrue(build_figure_data_export(g,cp,'integrated_eels_1d','npy'))
         with patch.object(g,'_evaluate',side_effect=AssertionError('must not replay sealed inputs')):
             self.assertEqual(g.execute_subtree(cp)['resumed_checkpoint'],cp)
             self.assertEqual(g.export_node,cp)
@@ -126,6 +185,23 @@ class ForwardTests(unittest.TestCase):
         g.execute_subtree(tail)
         self.assertTrue(g.nodes[cp].pinned)
         self.assertEqual(g.execute_subtree(tail)['recomputed_nodes'],[tail])
+
+    def test_checkpoint_cannot_pin_an_already_released_result_but_survives_later_play(self):
+        g, r = self.g, self.r
+        leaf = self.add(r)
+        g.execute_all()
+        self.assertTrue(g.nodes[leaf].released)
+        with self.assertRaisesRegex(ValueError, '先点 ▶ 执行'):
+            g.set_checkpoint(leaf, True)
+        self.assertFalse(g.nodes[leaf].checkpoint or g.nodes[leaf].pinned)
+        g.execute_subtree(leaf)
+        packet = g.cached_packets[leaf]
+        g.set_checkpoint(leaf, True)
+        g.execute_all()
+        state = next(n for n in g.serialize_state()['nodes'] if n['node_id'] == leaf)
+        self.assertTrue(state['pinned'] and state['can_export'])
+        self.assertFalse(state['can_release'] or state['released'])
+        self.assertIs(g.cached_packets[leaf], packet)
 
     def test_automatic_join_priority_and_release_during_run_not_at_return(self):
         g,r = self.g,self.r

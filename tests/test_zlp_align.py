@@ -50,6 +50,34 @@ class ZLPAlignTests(unittest.TestCase):
                 self.assertEqual(aligned.axes, axes)
                 self.assertEqual(aligned.data.shape, packet.data.shape)
 
+    def test_single_spectrum_defines_zero_at_the_detected_subchannel_without_shifting_samples(self):
+        for scale, offset in [(0.2, 10.0), (0.2, -40.0), (-0.2, 40.0)]:
+            with self.subTest(scale=scale, offset=offset):
+                packet = self.make_packet(28.4, ["E"])
+                packet.coords["E"] = AxisCoord(scale, offset, "eV")
+                packet.data[[0, -1]] = np.nan
+                packet.background = packet.data * 0.1
+                fitted, valid = centers(packet.data, 3, 45)
+                self.assertTrue(valid)
+                aligned = _compute_zlp_align(packet, self.params(), {})
+                np.testing.assert_array_equal(aligned.data, packet.data)
+                np.testing.assert_array_equal(aligned.background, packet.background)
+                np.testing.assert_allclose(aligned.axis_values("E"), (np.arange(128) - fitted) * scale, atol=1e-14)
+                self.assertEqual(packet.coords["E"].offset, offset)
+                self.assertEqual(aligned.coords["E"].scale, scale)
+                self.assertTrue(aligned.meta["zlp_axis_rezeroed"])
+                self.assertEqual(aligned.meta["zlp_shift_eV"], 0.0)
+
+    def test_only_relative_drift_is_applied_when_old_axis_excludes_zero(self):
+        packet = self.make_packet([22.3, 28.4, 34.1], ["q", "E"])
+        packet.coords["E"].offset = 12.0
+        aligned = _compute_zlp_align(packet, self.params(), {})
+        np.testing.assert_array_equal(aligned.data[1], packet.data[1])
+        np.testing.assert_array_equal(aligned.meta["zlp_valid"], [True, True, True])
+        self.assert_zero_peaks(aligned)
+        self.assertTrue(np.isnan(aligned.data[0, 0]))
+        self.assertTrue(np.isnan(aligned.data[2, -1]))
+
     def test_each_q_and_spatial_position_is_independently_aligned(self):
         for peaks, axes in [
             ([22.3, 25.7, 30.2, 35.4], ["q", "E"]),
@@ -118,10 +146,8 @@ class ZLPAlignTests(unittest.TestCase):
         expected = EnergyShift.prepare(128, np.where(valid, peaks, ref), ref).apply(np.moveaxis(pkt.background, 1, -1))
         np.testing.assert_array_equal(out.background, np.moveaxis(expected, -1, 1))
 
-    def test_channel_fallback_and_optional_rezero(self):
+    def test_channel_fallback(self):
         packet = self.make_packet([24.2, 30.7], ["q", "E"])
-        no_rezero = _compute_zlp_align(packet, self.params(rezero_axis=False), {})
-        self.assertEqual(no_rezero.coords["E"].offset, -9.0)
         packet.coords.pop("E")
         aligned = _compute_zlp_align(packet, self.params(), {})
         self.assertNotIn("E", packet.coords)
@@ -129,6 +155,29 @@ class ZLPAlignTests(unittest.TestCase):
         channels, valid = centers(aligned.data, 3, 70)
         self.assertTrue(np.all(valid))
         np.testing.assert_allclose(channels + aligned.coords["E"].offset, 0, atol=0.1)
+
+    def test_old_alignment_options_load_with_new_zeroing_rule(self):
+        packet = self.make_packet(28.4, ["E"])
+        packet.coords["E"].offset = 12.0
+        legacy = {"alignment_mode": "auto", "rezero_axis": False, "search_hi_pct": 40.0}
+        self.assert_zero_peaks(_compute_zlp_align(packet, self.params(**legacy), {}))
+        with tempfile.TemporaryDirectory() as folder:
+            engine = WorkbenchEngine(folder, manual_execution=True)
+            engine.load_recipe_dict({"nodes": [
+                {"node_id": "source", "block_id": "ingest_synchronized"},
+                {"node_id": "aligned", "parent_id": "source", "block_id": "zlp_energy_align", "params": legacy},
+            ]})
+            node = engine.serialize_state()["nodes"][1]
+            schema = {p["name"]: p for p in node["params_schema"]}
+            self.assertEqual([entry["value"] for entry in schema["alignment_mode"]["options"]], ["local", "binding"])
+            self.assertNotIn("rezero_axis", schema)
+            for values in (node["params_values"], engine.export_recipe_dict()["nodes"][1]["params"]):
+                self.assertEqual(values["alignment_mode"], "local")
+                self.assertEqual(values["search_hi_pct"], 40.0)
+                self.assertNotIn("rezero_axis", values)
+            engine.update_node_params("aligned", legacy)
+            self.assertEqual(engine.nodes["aligned"].params, node["params_values"])
+        self.assertEqual(legacy, {"alignment_mode": "auto", "rezero_axis": False, "search_hi_pct": 40.0})
 
     def test_failed_q_peak_retains_warning_and_validity_mask(self):
         packet = self.make_packet([24.2, 30.7], ["q", "E"])

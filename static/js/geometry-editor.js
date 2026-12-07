@@ -6,6 +6,26 @@ window.GeometryEditor = {create(node, commit) {
   box.append(msg, bar); msg.textContent = '正在读取边界原图…';
   const abort = new AbortController(); box.dispose = () => abort.abort();
   const p = node.params_values;
+  let searchValues = p, energySelection = [null,null], energyKey, latestOverview, lineGuide;
+  box.updateSearch = values => { searchValues = values; box.drawSearch?.(values); };
+  function mountLine(guide) {
+    lineGuide = guide;
+    box.querySelector('svg')?.remove(); bar.replaceChildren();
+    delete box.updateOverview; delete box.drawEnergyRanges;
+    ImageLineEditor(box,msg,bar,guide.search_window ? {...node,params_values:searchValues} : node,guide,commit);
+    box.drawEnergyRanges?.(...energySelection);
+  }
+  box.setOverview = guide => {
+    if (latestOverview === guide) return;
+    latestOverview = guide;
+    if (lineGuide?.background_overview && !box.updateOverview?.(guide)) mountLine(guide);
+  };
+  box.setEnergyRanges = (ranges,unit) => {
+    const key = JSON.stringify([ranges,unit]);
+    if (key === energyKey) return;
+    energyKey = key; energySelection = [ranges,unit];
+    box.drawEnergyRanges?.(...energySelection);
+  };
   const ns = 'http://www.w3.org/2000/svg';
   function svg(tag, attrs) {
     const n = document.createElementNS(ns, tag);
@@ -18,7 +38,10 @@ window.GeometryEditor = {create(node, commit) {
       const res = await fetch(`/api/nodes/${encodeURIComponent(node.node_id)}/geometry-editor`,{signal:abort.signal});
       const data = await res.json(); if (!res.ok) throw Error(data.detail || res.statusText);
       if (!box.isConnected) return;
-      if (['eels_image_clip','eels_image_partition'].includes(node.block_id)) { ImageLineEditor(box,msg,bar,node,data,commit); return; }
+      if (typeof data.axis === 'string') {
+        mountLine(data.background_overview && latestOverview || data);
+        return;
+      }
       const [h,w] = data.shape, k = Number(p.n_regions), vertical = p.direction === 'vertical';
       const bands = p.one_direction;
       const ranges = (data.grid || []).map(c => {

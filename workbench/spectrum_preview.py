@@ -12,6 +12,7 @@ import numpy as np
 from matplotlib import colormaps
 from matplotlib.image import imsave
 
+from .background_scope import OUTSIDE, RANGES, selected_q
 from .kernels.npy_io import AxisCoord, to_jsonable
 from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
 
@@ -207,10 +208,15 @@ def _finish_preview(result, pkt, params, include_image, haadf_cache, notes, *, h
     return to_jsonable(dict(result, warnings=warnings, note="；".join(notes + warnings)))
 
 
+def outside_q_background(pkt, indices):
+    ranges = pkt.meta.get(RANGES)
+    return bool(ranges and 'q' in indices and selected_q(ranges, indices['q']) is None)
+
+
 def local_display_curves(pkt, raw, indices, raw_indices, *, background):
     curves = {"原始谱": local_curve(raw, raw.data, indices if raw_indices is None else raw_indices)}
     extrapolated = np.zeros(len(pkt.axis_values("E")), bool)
-    if background and pkt.background is not None and not pkt.meta.get("unavailable"):
+    if background and pkt.background is not None and not pkt.meta.get("unavailable") and not outside_q_background(pkt, indices):
         from .fit_display import full_background_curve
         scientific_bg = local_curve(pkt, pkt.background, indices)
         view_bg = full_background_curve(pkt, indices)
@@ -238,7 +244,8 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
     residual_label = "Counts / Intensity (a.u.)"
     if "残差" in curves:
         curves["残差"], residual_label = apply_energy_display_weight(native_x, curves["残差"], params.get("weight_mode", "none"))
-    windows = pkt.meta.get("window_editor", {}).get("primary", [])
+    skipped = background and outside_q_background(pkt, indices)
+    windows = [] if skipped else (pkt.meta.get("window_editor") or {}).get("primary", [])
     display_lo = max(float(np.min(x)), min(a for a, _ in windows)) if params.get("display_from_fit_start") and windows else float(np.min(x))
     result = dict(indices=indices, x=x, curves=curves, energy_unit=unit,
                   display=dict(x_factor=display_factor, channel_step=abs(coord.scale * factor) if coord else 1.,
@@ -249,6 +256,9 @@ def spectrum_preview(pkt, raw, requested, *, background=True, include_image=True
                   axes=[dict(name=a, size=pkt.data.shape[pkt.axes.index(a)],
                              value=indices[a]) for a in indices])
     notes = ["局部 EELS（位置与 q 均显式选择，未积分）" if "q" in pkt.axes else "局部 EELS（未做空间积分）"]
+    if skipped:
+        result["background_skipped"] = OUTSIDE
+        notes.append(OUTSIDE)
     if np.any(extrapolated):
         notes.append("窗外模型为显示外推，不改变下游科学数组/有效域")
     return _finish_preview(result, pkt, params, include_image, haadf_cache, notes,

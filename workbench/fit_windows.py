@@ -99,12 +99,14 @@ def _runs(mask):
     return zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
 
 
-def resolve_windows(pkt, params, *, positive_only=False):
+def resolve_windows(pkt, params, *, positive_only=False, diagnostics=True):
     """Return meV windows, editor diagnostics and nonfatal selection warnings."""
     e, factor = energy_mev(pkt)
-    y = pooled_spectrum(pkt)
     primary = parse_windows(params.get("primary_windows"), "主拟合窗")
     mode = params.get("window_mode", "manual")  # absent key = explicit legacy semantics
+    # The initial view only needs bounds. Default and explicit windows do not
+    # require an integrated spectrum; automatic selection still uses real data.
+    y = pooled_spectrum(pkt) if diagnostics or (mode == 'auto' and primary is None) else None
     if mode not in ("split", "default", "manual", "auto", "legacy"):
         raise ValueError("未知选窗方式")
     notes = []

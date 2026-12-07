@@ -69,6 +69,17 @@ class ImportDataTests(unittest.TestCase):
             self.assertTrue(result['match_attempted'])
             self.assertEqual(result['files'], expected)
 
+    def test_suffix_anchors_match_only_their_own_sample(self):
+        expected = dict(eels='run5EELS.npy', eels_json='run5_EELS.JSON',
+                        haadf='run5-HAADF.npy', haadf_json='run5-HAADF.json')
+        for name in [*expected.values(), 'run6HAADF.npy', 'EELS.npy']:
+            (self.folder / name).touch()
+        for anchor in expected.values():
+            with self.subTest(anchor=anchor):
+                result = self.resolve(anchor=anchor)
+                self.assertTrue(result['complete'])
+                self.assertEqual(result['files'], expected)
+
     def test_reported_129_npy_json_and_haadf_dm4_pair_and_decode_without_haadf_json(self):
         eels = 'Sequence Synchronized EELS 129.npy'
         sidecar = 'Sequence Synchronized EELS 129.json'

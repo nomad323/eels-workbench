@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 from threading import RLock
 
+from .background_scope import MODE, OUTSIDE, RANGES, SEGMENTED, q_size, scoped_input, scoped_ranges, selected_q
 from .block_spec import BLOCK_REGISTRY, BlockResult
 from .forward import ForwardExecution
 from .fit_jobs import fit_checkpoint
@@ -22,7 +23,7 @@ from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
 from .plotting import energy_display_scale
 from .spectrum_preview import preview_mode
-from .image_lines import LINE_BLOCKS, PARTITION_BLOCKS, PARTITION, selected_axis, source_guides
+from .image_lines import LINE_BLOCKS, PARTITION_BLOCKS, PARTITION, fit_residual_guide, selected_axis, source_guides, zlp_search_guide
 from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
 
@@ -57,6 +58,7 @@ class GraphNode:
     has_executed: bool = False  # Survives cache invalidation, not loading a different recipe.
     execution_error: str = ""
     select_first_output: bool = False
+    fit_edited: bool = False  # session-only: merely opening a new fit does not start a whole-data fit
 
     def to_dict(self):
         return {"node_id": self.node_id, "block_id": self.block_id, "parent_id": self.parent_id,
@@ -320,13 +322,15 @@ class WorkbenchEngine(ForwardExecution):
                     params["window_mode"] = "manual"
                 elif block_id in ("pearson_background", "powerlaw_background") and any("win_" in k or k == "use_advisor_hint" for k in override_params):
                     params["window_mode"] = "legacy"
-            if block_id == "zlp_energy_align" and "alignment_mode" not in override_params and not override_params.get("ref_node_id"):
-                params["alignment_mode"] = "local"  # old authored search parameters remain authoritative
             if block_id == "cross_branch_compare" and "ref_node_id" in override_params and "ref_node_ids" not in override_params:
                 params["ref_node_ids"] = [override_params["ref_node_id"]] if override_params["ref_node_id"] else []
                 params.pop("ref_node_id", None)
         if block_id in ("haadf_row_align", "frame_stack"):
             params.pop("trim_empty", None)  # retired; auto-trim is part of producing the node's grid
+        if block_id == "zlp_energy_align":
+            params.pop("rezero_axis", None)
+            if params.get("alignment_mode") == "auto":
+                params["alignment_mode"] = "local"
         nid = explicit_id or f"n_{uuid.uuid4().hex[:6]}"
         if nid in self.nodes:
             raise ValueError(f"重复节点 ID: {nid}")
@@ -532,24 +536,20 @@ class WorkbenchEngine(ForwardExecution):
             self.execute_dirty()
 
     def live_execute(self, node_id, job):
-        """Compute a selected frontier privately; readers keep the last complete preview.
-
-        A cancelled attempt must not consume edges, release inputs, pin a checkpoint,
-        or publish even a successfully computed upstream step from its private run.
-        """
+        """Recompute only a background fit on its already-published inputs, off-lock."""
         with self._lock:
+            node = self.nodes[node_id]
+            if not self.manual_execution or node.block_id not in linked_output.FIT_BLOCKS:
+                raise ValueError('只有背底拟合块支持实时计算，其他块请点 ▶ 执行')
+            reason = self._live_fit_blocker(node, self._sealed())
+            if reason:
+                raise ValueError(reason)
             revision = self._graph_revision
             staged = self.snapshot()
         if node_id not in staged.dirty_nodes and node_id in staged.cached_results:
-            reason = staged._button_blockers(staged._topological_order())[node_id]
-            if reason:
-                raise ValueError(reason)
-            # A resident preview (including a checkpoint) needs no new operator run.
-            staged.export_node = node_id
-            staged._release_consumed()
             info = {'recomputed_nodes': [], 'skipped': {}}
         else:
-            info = staged.execute_subtree(node_id)
+            info = staged._forward_run(node_id, fit_only=True)
         return self._publish_interactive(staged, revision, info, job)
 
     def _publish_interactive(self, staged, revision, info, job):
@@ -594,6 +594,10 @@ class WorkbenchEngine(ForwardExecution):
                 new_params.pop("ref_node_id")
             if node.block_id in ("haadf_row_align", "frame_stack") and "trim_empty" in new_params:
                 new_params = {k: v for k, v in new_params.items() if k != "trim_empty"}
+            if node.block_id == "zlp_energy_align":
+                new_params = {k: v for k, v in new_params.items() if k != "rezero_axis"}
+                if new_params.get("alignment_mode") == "auto":
+                    new_params["alignment_mode"] = "local"
             if node.block_id in PARTITION_BLOCKS and {'n_regions', 'direction', 'line_axis'} & new_params.keys():
                 new_params = {'cuts': [], **new_params}
             if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
@@ -610,6 +614,8 @@ class WorkbenchEngine(ForwardExecution):
             self._topological_order()
             if self.manual_execution:
                 if changed:
+                    if node.block_id in linked_output.FIT_BLOCKS:
+                        node.fit_edited = True
                     affected = {node_id} | self._descendants_of(node_id)
                     self.dirty_nodes.update(affected)
                     for nid in affected:
@@ -630,10 +636,37 @@ class WorkbenchEngine(ForwardExecution):
             self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
             return {"mode": "heavy_subtree", "recomputed_nodes": self.execute_dirty()}
 
+    def _background_guide_source(self, node):
+        result = self.cached_results.get(node.node_id)
+        return self.cached_packets.get(node.parent_id) or (result and result.raw_input)
+
+    @staticmethod
+    def _zlp_search_input(node):
+        ref_id = node.params.get('ref_node_id')
+        return ref_id or (node.parent_id if node.params.get('alignment_mode') != 'binding' else None)
+
     def geometry_editor(self, node_id):
         from .spectrum_preview import raster_view
         with self._lock:
             node = self.nodes[node_id]
+            if node.block_id == 'zlp_energy_align':
+                source_id = self._zlp_search_input(node)
+                reference = bool(node.params.get('ref_node_id'))
+                source = self.cached_packets.get(source_id)
+                guide = None
+                if source_id is not None and source_id not in self.dirty_nodes:
+                    if (source is not None and 'E' in source.axes and not source.meta.get('unavailable')
+                            and (not reference or (source.meta.get('source_role') == 'alignment_reference'
+                                                   and not source.meta.get('zlp_axis_rezeroed')))):
+                        guide = zlp_search_guide(source)
+                    elif source is None:
+                        result = self.cached_results.get(node_id)
+                        detached = (result.line_guides or {}).get('E') if result else None
+                        if detached and detached['source_id'] == source_id:
+                            guide = detached['guide']
+                if guide is None:
+                    raise ValueError('请先执行含 E 轴的上游或参考，获取寻峰输入谱')
+                return {**guide, 'search_reference': reference, 'search_window': True}
             if node.block_id in LINE_BLOCKS:
                 source = self.cached_packets.get(node.parent_id)
                 result = self.cached_results.get(node_id)
@@ -646,12 +679,20 @@ class WorkbenchEngine(ForwardExecution):
                 else:
                     raise ValueError('请先执行上游，获取输入网格')
                 return {**guides[axis], 'axis': axis}
-            if node.block_id != 'auto_partition':
+            if node.block_id in linked_output.FIT_BLOCKS:
+                published = self.cached_packets.get(node_id)
+                source = published if published is not None else self._background_guide_source(node)
+                if not q_size(source) or 'E' not in source.axes:
+                    raise ValueError('请先执行上游，获取含 q 和 E 轴的输入网格')
+            elif node.block_id == 'auto_partition':
+                meta = self.cached_packets[node_id].meta
+                image = meta['partition_guide']
+                return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'], 'haadf_guide':meta['partition_haadf_guide'],
+                        'image':raster_view(image,cmap='magma')['data_url'],'shape':list(image.shape)}
+            else:
                 raise ValueError('此节点没有分区编辑器')
-            meta = self.cached_packets[node_id].meta
-            image = meta['partition_guide']
-            return {'cuts':meta['partition_cuts'], 'grid':meta['partition_grid'], 'haadf_guide':meta['partition_haadf_guide'],
-                    'image':raster_view(image,cmap='magma')['data_url'],'shape':list(image.shape)}
+        # The snapshot is read-only. Rasterize the local plane outside the graph lock.
+        return fit_residual_guide(source, published=published is not None)
 
     def figure_curve_preview(self, node_id, slot_id):
         with self._lock:
@@ -666,43 +707,112 @@ class WorkbenchEngine(ForwardExecution):
                             "series": [{**style, "label": c["label"], "y": fig.data_arrays[c["display"]]}
                                        for c, style in zip(fig.data_description["curves"], styles)]})
 
-    def spectrum_preview(self, node_id, indices=None, primary_windows=None):
+    def _initial_fit_source(self, node):
+        if (not self.manual_execution or node.block_id not in linked_output.FIT_BLOCKS
+                or node.parent_id in self.dirty_nodes):
+            return None
+        source = self.cached_packets.get(node.parent_id)
+        return source if source is not None and 'E' in source.axes and not source.meta.get('unavailable') else None
+
+    def initial_fit_windows(self, node_id):
+        """Discover candidates without running a fit or holding the graph lock."""
+        from .fit_windows import energy_mev, parse_windows, resolve_windows
+        with self._lock:
+            node = self.nodes[node_id]
+            raw = self._initial_fit_source(node)
+            if raw is None:
+                raise ValueError('请先执行含 E 轴的上游')
+            params, block_id = deepcopy(node.params), node.block_id
+        ranges = scoped_ranges(raw, params)
+        if ranges == []:
+            return {'primary': [], 'reason': '请先添加 q 选区'}
+        primary = parse_windows(params.get('primary_windows'))
+        mode = params.get('window_mode')
+        if primary is not None:
+            energy_mev(raw)  # Verify candidate units before plotting them on this input.
+            return {'primary': primary}
+        if mode == 'legacy':
+            return {'primary': []}  # don't reinterpret old percentage windows as calibrated candidates
+        if block_id == 'powerlaw_background':
+            from .blocks.spectral_blocks import powerlaw_absolute_windows
+            e, _ = energy_mev(raw)
+            return {'primary': powerlaw_absolute_windows(e, params, primary) or []}
+        source = scoped_input(raw, ranges) if mode == 'auto' else raw
+        _, editor, _ = resolve_windows(source, params, positive_only=block_id == 'zlp_power', diagnostics=False)
+        return {'primary': editor['primary'], 'reason': editor.get('reason')}
+
+    def spectrum_preview(self, node_id, indices=None, primary_windows=None, *, overview_key=False):
+        overview = {} if overview_key is not False else None
+        base = self._spectrum_preview(node_id, indices, primary_windows, overview)
+        if overview:
+            key = overview['key']
+            base['overview_key'] = key
+            if key != overview_key:
+                # Render the accepted output position outside the graph lock.
+                base['eq_overview'] = fit_residual_guide(overview['packet'], overview['position'],
+                                                        published=overview['published'], include_contrast=True)
+        return base
+
+    def _spectrum_preview(self, node_id, indices, primary_windows, overview):
         from .spectrum_preview import local_curve, select_indices, spectrum_preview
         with self._lock:
             node = self.nodes[node_id]
             definition = BLOCK_REGISTRY[node.block_id]
-            packet = self.cached_packets[node_id]
+            packet = self.cached_packets.get(node_id)
+            input_only = packet is None
+            if input_only:
+                packet = self._initial_fit_source(node)
+                if packet is None:
+                    raise KeyError(node_id)
             mode = preview_mode(node.block_id, packet)
             if not mode:
                 raise ValueError("此积木不支持局部谱预览")
             output_view = mode == 'output'
             parent_id = node.published_parent if self.manual_execution else node.parent_id
             raw = packet
-            if parent_id and not output_view:
+            if parent_id and not output_view and not input_only:
                 published = self.cached_results.get(node_id)
                 raw = (published and published.raw_input) or self.cached_packets.get(parent_id)
                 if raw is None:
                     raise ValueError('原始拟合输入不可用，请重新执行该块')
             selected = select_indices(packet, indices or {})
             raw_selected = pretrim_indices(packet, selected) if raw is not packet and not packet.meta.get('unavailable') else selected
-            params = deepcopy(node.published_params if self.manual_execution else node.params)
+            if overview is not None and mode == 'fit' and 'q' in packet.axes:
+                fixed = tuple((a,i) for a,i in selected.items() if a not in ('q', 'E'))
+                key = str(hash((self._graph_revision,id(packet),input_only,fixed)))
+                overview.update(packet=packet, position=selected, published=not input_only, key=key)
+            params = deepcopy(node.published_params if self.manual_execution and not input_only else node.params)
             params.setdefault('haadf_cmap',params.get('cmap','magma'))
-            base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id) and not output_view, params=params,
+            base = spectrum_preview(packet, raw, selected, background=bool(node.parent_id) and not output_view and not input_only,
+                                    params={**params, 'display_from_fit_start': False} if input_only else params,
                                     raw_indices=raw_selected, momentum_map=output_view or definition.block_id == 'ingest_synchronized',
                                     haadf_cache=self._haadf_preview_cache)
+            if input_only:
+                base['fit_input_only'] = True
+            ranges = scoped_ranges(packet, params) if input_only and primary_windows is not None else None
+            if ranges and selected_q(ranges, selected['q']) is None:
+                base['background_skipped'] = OUTSIDE
             pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
-            scope_note = "；Pearson 使用上游均谱拟合形状，再按当前位置缩放（与正式计算一致）" if pooled_pearson else ""
+            pool_label = 'q 选区内' if (ranges if input_only else packet.meta.get(RANGES)) else '上游'
+            scope_note = f'；Pearson 使用{pool_label}均谱拟合形状，再按当前位置缩放（与正式计算一致）' if pooled_pearson else ''
             base["fit_scope"] = "local_qe_map" if "eq_map" in base else "pooled_shape_local_scale" if pooled_pearson else "local_trace"
             base["note"] += scope_note
-            # Only a successfully computed current packet owns this pooled input.
-            # A paused packet may merely inherit another upstream fit's metadata.
-            pooled = packet.meta.get("pearson_raw_1d") if pooled_pearson and not packet.meta.get("unavailable") else None
+            # A paused full-grid packet may merely inherit another upstream fit's metadata.
+            pooled = None
+            if pooled_pearson and not input_only and not packet.meta.get("unavailable"):
+                pooled = packet.meta.get("pearson_raw_1d")
+            elif pooled_pearson and not input_only and packet.meta.get(RANGES):
+                pooled = packet.meta.get("pearson_raw_1d")
+                if pooled is None:
+                    pooled = (packet.meta.get("window_editor") or {}).get("y")
             if primary_windows is None:
                 return base
             if not node.parent_id or not any(p.name == "primary_windows" for p in definition.params):
                 raise ValueError("此积木不支持临时拟合窗")
             if not isinstance(primary_windows, list):
                 raise ValueError("临时拟合区间须为起点/终点列表")
+            if base.get('background_skipped') or ranges == [] or (not input_only and packet.meta.get(RANGES) == []):
+                return {**base, 'preview_only': True}
             trace = raw.copy_with(data=local_curve(raw, raw.data, raw_selected), axes=["E"],
                                   haadf=None, masks={}, series={}, background=None,
                                   meta={key: raw.meta[key] for key in ("source_role",) if key in raw.meta})
@@ -721,11 +831,12 @@ class WorkbenchEngine(ForwardExecution):
         # Fit only the necessary 1D inputs outside the graph lock. Pooled Pearson
         # must use the same pooled shape/local scale as its formal full-packet fit.
         # No official params, caches, science arrays or descendants are changed.
-        params.update(primary_windows=primary_windows or "", window_mode="manual")
+        # The local trace already represents one selected q; it has no q axis.
+        params.update(primary_windows=primary_windows or "", window_mode="manual", **{MODE: 'all'})
         try:
             if pooled_pearson:
                 from .blocks.spectral_blocks import _preview_pearson_bg
-                output = _preview_pearson_bg(raw, trace, params, pooled=pooled)
+                output = _preview_pearson_bg(scoped_input(raw, ranges), trace, params, pooled=pooled)
             else:
                 output = definition.compute_fn(trace, params, ctx)
             preview = spectrum_preview(output, trace, {}, params=params)
@@ -877,10 +988,15 @@ class WorkbenchEngine(ForwardExecution):
         # Align/stack finalize their own grids before returning from compute.
         # Ingest and display-only steps do not change scientific support.
         if (not output.meta.get('unavailable') and not defn.is_root and defn.category not in ('advisor', 'output')
-                and node.block_id not in (PARTITION, 'spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')):
+                and node.block_id not in (PARTITION, 'spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')
+                and not (node.block_id in linked_output.FIT_BLOCKS and node.params.get(MODE) == SEGMENTED)):
             output = trim_nan_lines(output, node.block_id, ctx)
         display = self._display_packet(node, output, packets)
         guides = source_guides(parent) if self.manual_execution and node.block_id in LINE_BLOCKS else None
+        if self.manual_execution and node.block_id == 'zlp_energy_align' and not output.meta.get('unavailable'):
+            source_id = self._zlp_search_input(node)
+            if source_id is not None:
+                guides = {'E': {'guide': zlp_search_guide(packets[source_id]), 'source_id': source_id}}
         if output.meta.get('nan_line_all_missing'):
             return BlockResult(output, [], {}, "needs_review", "; ".join(display.warnings),
                                value_stats=ctx.get('output_value_stats'), line_guides=guides)
@@ -954,6 +1070,11 @@ class WorkbenchEngine(ForwardExecution):
             return ''
         ok, reason = BLOCK_REGISTRY[node.block_id].check_compatibility(self.cached_packets.get(node.parent_id))
         return '' if ok else reason
+
+    def _live_fit_blocker(self, node, sealed):
+        if node.node_id in sealed:
+            return '存档路径已锁定；请先解除存档'
+        return self._execution_blocker(node) or node.execution_error
 
     def _button_blockers(self, order):
         blockers = {}
@@ -1085,6 +1206,7 @@ class WorkbenchEngine(ForwardExecution):
         order = self._topological_order()
         sealed = self._sealed()
         blockers = self._button_blockers(order) if self.manual_execution else {}
+        retained = self._fit_residents() if self.manual_execution else set()
         outgoing = self._outgoing()
         for nid in order:
             result = self.cached_results.get(nid)
@@ -1148,11 +1270,28 @@ class WorkbenchEngine(ForwardExecution):
                 _, unit = energy_display_scale(coord.offset + coord.scale * np.asarray(ends), coord.unit)
                 energy_axis = dict(native=coord.unit, display=unit, channel_step=float(abs(coord.scale)))
             values = dict(node.params)
+            q_fit = node.block_id in linked_output.FIT_BLOCKS
+            q_input_size = q_size(source) if q_fit else None
+            q_edit = q_fit and values.get(MODE) == SEGMENTED
+            q_guide = self._background_guide_source(node) if q_fit else None
             blocked = (self._descendants_of(nid) | {nid, node.parent_id}
                        if any(p["kind"] in ("node_ref", "node_refs") for p in cat["params"]) else set())
             schema = []
             for spec in cat["params"]:
                 spec = dict(spec)
+                if q_fit and ((spec['name'] == MODE and source is not None and q_input_size is None and not q_edit)
+                              or (spec['name'] == RANGES and not q_edit)):
+                    spec['kind'] = 'hidden'
+                if node.block_id == 'zlp_energy_align':
+                    name = spec['name']
+                    reference = bool(values.get('ref_node_id'))
+                    if name in ('search_lo_pct', 'search_hi_pct') and (reference or values.get('alignment_mode') == 'binding'):
+                        spec['kind'] = 'hidden'
+                    if name in ('reference_search_lo_pct', 'reference_search_hi_pct'):
+                        if reference:
+                            spec['advanced'] = False
+                        else:
+                            spec['kind'] = 'hidden'
                 if spec['name'] == 'line_axis' and parent and node.block_id in LINE_BLOCKS:
                     spec['options'] = [dict(value=a, label=a) for a in parent.axes]
                     if not values['line_axis'] and 'E' in parent.axes:
@@ -1247,11 +1386,16 @@ class WorkbenchEngine(ForwardExecution):
                         pass  # Authored axis may not exist on this sample.
                 schema.append(spec)
             pending = self.manual_execution and nid in self.dirty_nodes
+            live_fit = self.manual_execution and q_fit
+            fit_input_only = not result and self._initial_fit_source(node) is not None
+            fit_waiting = live_fit and not node.has_executed and not node.fit_edited
+            live_blocker = self._live_fit_blocker(node, sealed) if live_fit else ''
             blocker = blockers.get(nid, '')
             reason = blocker or node.execution_error or ('结果已释放；可修改流程勾选，回算后可导出' if node.released else '')
             status = 'blocked' if reason else 'pending' if pending or not result else result.status
             if pending:
-                reason = (reason or '待执行') + (' · 显示上次执行结果' if result else ' · 尚无结果')
+                reason = (reason or live_blocker or ('请调整参数或点 ▶ 开始拟合' if fit_waiting else '待实时拟合' if live_fit else '待执行')) + (
+                    ' · 显示上次执行结果' if result else ' · 仅输入预览' if fit_input_only else ' · 尚无结果')
             dataset = self.datasets.get(node.params.get('dataset_key')) if node.params.get('dataset_key') else self.active_dataset
             nodes_ui.append({
                 "node_id": nid, "parent_id": node.parent_id, "block_id": node.block_id,
@@ -1262,15 +1406,19 @@ class WorkbenchEngine(ForwardExecution):
                 "is_root": defn.is_root, "is_temporary": defn.is_temporary,
                 'dataset': dataset.to_summary() if defn.is_root and dataset and not node.params.get('awaiting_source') else None,
                 'released': node.released, 'consumed': sorted(node.consumed), 'checkpoint': node.checkpoint,
-                'can_release': self._can_release_leaf(nid, outgoing[nid], sealed),
-                'pinned': node.pinned, 'can_export': bool(result and (not self.manual_execution or
-                                                     (self.export_node == nid and not pending))),
+                'live_fit': live_fit, 'live_fit_blocker': live_blocker, 'fit_input_only': fit_input_only, 'fit_waiting': fit_waiting,
+                'retained_for_fit': nid in retained,
+                'can_release': self._can_release_leaf(nid, outgoing[nid], sealed, retained),
+                'pinned': node.pinned, 'can_checkpoint': self._can_set_checkpoint(nid), 'can_export': self._can_export_result(nid),
                 'pending': pending, 'execution_blocker': blocker or node.execution_error,
                 'published_from_fit_start': node.published_params.get('display_from_fit_start', False) if node.published_params is not None else None,
                 "params_schema": schema, "params_values": to_jsonable(values), "energy_axis": energy_axis,
-                "spectrum_preview": bool(result and preview_mode(node.block_id, result.packet)),
+                "spectrum_preview": fit_input_only or bool(result and preview_mode(node.block_id, result.packet)),
                 'linked_figures': linked,
-                'geometry_editor': bool((node.block_id in LINE_BLOCKS and
+                'q_background_size': q_input_size,
+                'geometry_editor': bool((q_size(q_guide) and 'E' in q_guide.axes) or
+                                        (node.block_id == 'zlp_energy_align' and self._zlp_search_input(node)) or
+                                        (node.block_id in LINE_BLOCKS and
                                          ((node.parent_id in self.cached_packets and 'E' in parent.axes) or result and result.line_guides)) or
                                         (result and node.block_id=='auto_partition' and values['method']=='manual' and 'partition_guide' in result.packet.meta)),
                 "stitch_editor": result.packet.meta.get("stitch_editor") if result and result.figures and node.block_id == "spectrum_stitch" else None,

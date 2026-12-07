@@ -77,12 +77,15 @@ class ReferenceAlignmentTests(unittest.TestCase):
         np.testing.assert_array_equal(target.data, before)
         self.assertIsNone(out.background)
         self.assertFalse(out.meta["zlp_binding"]["intensity_used_for_background"])
-        with self.assertRaisesRegex(ValueError, "参考标尺不含零点"):
-            bind_reference(target, {"ref_node_id": "r"}, {"node_packets": {"r": ref.copy_with(coords={"E": AxisCoord(20., 5000., "meV")})}})
+        # Reference origin need not be inside its measured band: use its actual peak.
+        off_zero = ref.copy_with(coords={"E": AxisCoord(20., 5000., "meV")})
+        rebased = bind_reference(target, {"ref_node_id": "r", "rezero_axis": False}, {"node_packets": {"r": off_zero}})
+        np.testing.assert_array_equal(rebased.data, before)
+        self.assertAlmostEqual(rebased.coords["E"].offset, 5792., places=10)
 
-    def test_no_zero_target_can_add_align_and_choose_reference_without_fitting_an_edge_as_zero(self):
+    def test_explicit_binding_mode_waits_for_reference_without_fitting_target(self):
         target = packet(np.arange(70.) * 5 + 12000, np.arange(70.) + 10)
-        params = BLOCK_REGISTRY["zlp_energy_align"].default_params()
+        params = {**BLOCK_REGISTRY["zlp_energy_align"].default_params(), "alignment_mode": "binding"}
         paused = _compute_zlp_align(target, params, {})
         self.assertTrue(paused.meta["unavailable"])
         configured = _compute_zlp_align(target, {**params, "ref_node_id": "r"}, {"node_packets": {"r": reference()}})
@@ -141,8 +144,6 @@ class ReferenceAlignmentTests(unittest.TestCase):
             bind_reference(target, {"ref_node_id": "r"}, {"node_packets": {"r": ref}})
         with self.assertRaisesRegex(ValueError, "校能前"):
             bind_reference(target, {"ref_node_id": "r"}, {"node_packets": {"r": ref.copy_with(meta={**ref.meta, "zlp_axis_rezeroed": True})}})
-        with self.assertRaisesRegex(ValueError, "启用"):
-            bind_reference(target, {"ref_node_id": "r", "rezero_axis": False}, {"node_packets": {"r": ref}})
 
     def test_sequence_binding_matches_each_frame_and_broadcasts_an_explicitly_integrated_frame(self):
         rng = np.random.default_rng(98)

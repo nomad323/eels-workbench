@@ -1,6 +1,7 @@
 """Actual local HTTP roundtrips against isolated synthetic demo data; no httpx/TestClient dependency."""
 from __future__ import annotations
 
+from base64 import b64decode
 import importlib
 import io
 import json
@@ -98,7 +99,47 @@ class WorkflowHTTPTests(unittest.TestCase):
                 update = self.request(f'/api/nodes/{child}/execute', {})['update']
                 self.assertEqual(update['recomputed_nodes'], [current, child])  # reuse the unsealed import
 
-    def test_live_block_pause_cancel_and_atomic_publication(self):
+    def test_initial_fit_preview_reads_trace_and_auto_candidates_without_executing(self):
+        from workbench.fit_windows import resolve_windows
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            stem = folder / 'Sequence Synchronized EELS 853'
+            e = np.arange(-70., 71.)
+            data = np.arange(8., 14.).reshape(2, 3, 1) * np.exp(-e**2 / 400.)
+            np.save(stem.with_suffix('.npy'), data)
+            stem.with_suffix('.json').write_text(json.dumps({'spatial_calibrations': [
+                {'offset': 0., 'scale': 1., 'units': 'px'}] * 2 + [{'offset': -70., 'scale': 1., 'units': 'meV'}]}))
+            graph = WorkbenchEngine(directory, manual_execution=True)
+            root = graph.add_root_block(item=scan_synchronized_directory(folder)[0], apply_import=True).node_id
+            pkt = graph.cached_packets[root]
+            with patch.object(self.module, 'engine', graph):
+                added = self.request('/api/nodes', {'parent_id':root, 'block_id':'zlp_exppoly2', 'params':{'window_mode':'auto'}})
+                fit = added['added_node_id']
+                node = next(n for n in added['state']['nodes'] if n['node_id'] == fit)
+                self.assertTrue(node['spectrum_preview'] and node['fit_waiting'] and node['fit_input_only'])
+                self.assertFalse(node['can_export'])
+                path = f'/api/nodes/{fit}'
+                before = graph.export_recipe_dict()
+                with patch.object(graph, '_evaluate', side_effect=AssertionError('preview cannot execute a node')):
+                    raw = self.request(path + '/spectrum', {'x':1, 'y':0})
+                    self.assertTrue(raw['fit_input_only'])
+                    self.assertEqual(set(raw['curves']), {'原始谱'})
+                    np.testing.assert_allclose(raw['curves']['原始谱'], data[0,1])
+                    auto = self.request(path + '/fit-windows')['primary']
+                    self.assertTrue(auto)
+                    self.assertEqual(auto, resolve_windows(pkt, graph.nodes[fit].params)[0])
+                    prefit = self.request(path + '/spectrum', {'indices':{'x':1, 'y':0}, 'primary_windows':auto})
+                    self.assertTrue(prefit['preview_only'])
+                    self.assertEqual(set(prefit['curves']), {'原始谱','拟合谱','残差'})
+                self.assertNotIn(fit, graph.cached_packets)
+                self.assertEqual(graph.export_recipe_dict(), before)
+                response = self.request(path + '/execute', {})
+                node = next(n for n in response['state']['nodes'] if n['node_id'] == fit)
+                self.assertFalse(node['fit_waiting'] or node['fit_input_only'] or node['pending'])
+                self.assertEqual(node['window_editor']['primary'], auto)
+
+    def test_live_fit_pause_cancel_and_atomic_publication(self):
         from concurrent.futures import ThreadPoolExecutor
         from workbench.block_spec import BLOCK_REGISTRY
         from workbench.fit_jobs import fit_checkpoint
@@ -106,15 +147,16 @@ class WorkflowHTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             graph = WorkbenchEngine(directory, manual_execution=True)
             root = graph.add_root_block(item=next(iter(self.engine.datasets.values())), apply_import=True).node_id
-            align = graph.add_child_block(root, 'haadf_row_align').node_id
-            graph.execute_subtree(align)
-            path = f'/api/nodes/{align}'
-            definition = BLOCK_REGISTRY['haadf_row_align']
+            fit = graph.add_child_block(root, 'powerlaw_background', {'primary_windows': [[410000,425000]]}).node_id
+            graph.execute_subtree(fit)
+            path = f'/api/nodes/{fit}'
+            definition = BLOCK_REGISTRY['powerlaw_background']
             original = definition.compute_fn
             with patch.object(self.module, 'engine', graph), ThreadPoolExecutor(1) as pool:
-                for outcome, shift in [('cancel', 4), ('conflict', 5), ('resume', 6)]:
-                    self.request(path + '/params', {'params': {'max_shift': shift}}, 'PATCH')
-                    published = graph.cached_results[align]
+                for outcome, start in [('cancel', 411000), ('conflict', 412000), ('resume', 413000)]:
+                    windows = [[start,425000]]
+                    self.request(path + '/params', {'params': {'primary_windows': windows}}, 'PATCH')
+                    published = graph.cached_results[fit]
                     entered, proceed = threading.Event(), threading.Event()
                     def gated(*args):
                         entered.set()
@@ -133,19 +175,19 @@ class WorkflowHTTPTests(unittest.TestCase):
                             preview = self.request(path + '/spectrum', {})
                             self.assertIn('indices', preview)
                             self.assertFalse(task.done())
-                            self.assertIs(graph.cached_results[align], published)
+                            self.assertIs(graph.cached_results[fit], published)
                             if outcome != 'resume':
-                                self.request(path + '/params', {'params': {'max_shift': 7}}, 'PATCH')
+                                self.request(path + '/params', {'params': {'primary_windows': [[414000,425000]]}}, 'PATCH')
                             control('cancel' if outcome == 'cancel' else 'resume', 3)
                             response = task.result(10)
                             self.assertEqual(compute.call_count, 1)
                             if outcome == 'resume':
-                                self.assertEqual(response['update']['recomputed_nodes'], [align])
-                                self.assertEqual(graph.nodes[align].published_params['max_shift'], shift)
+                                self.assertEqual(response['update']['recomputed_nodes'], [fit])
+                                self.assertEqual(graph.nodes[fit].published_params['primary_windows'], windows)
                             else:
                                 self.assertEqual(response, {'cancelled' if outcome == 'cancel' else 'superseded': True})
-                                self.assertIs(graph.cached_results[align], published)
-                                self.assertIn(align, graph.dirty_nodes)
+                                self.assertIs(graph.cached_results[fit], published)
+                                self.assertIn(fit, graph.dirty_nodes)
                         finally:
                             proceed.set(); control('cancel', 4)
 
@@ -170,6 +212,52 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertTrue(state[leaf]['released'])
                 self.assertFalse(state[leaf]['can_export'] or state[leaf]['can_release'])
                 self.assertTrue(state[leaf]['figures'][0]['historical'])
+
+    def test_zlp_window_editor_uses_unshifted_source_before_and_after_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for acq, n, peak, offset, scale in [(1, 100, 27, 4.8, -.01), (2, 121, 60, -1.2, .02)]:
+                stem = folder / f'Sequence Synchronized EELS {acq}'
+                np.save(stem.with_suffix('.npy'), 10 + 5000 * np.exp(-.5 * ((np.arange(n) - peak) / 3) ** 2))
+                stem.with_suffix('.json').write_text(json.dumps({'spatial_calibrations': [
+                    {'offset': offset, 'scale': scale, 'units': 'eV'}]}))
+            main, ref = scan_synchronized_directory(folder)
+            graph = WorkbenchEngine(folder, manual_execution=True)
+            root = graph.add_root_block(item=main, apply_import=True).node_id
+            source = graph.add_child_block(root, 'eels_image_clip', {}).node_id
+            graph.execute_subtree(source)
+            align = graph.add_child_block(source, 'zlp_energy_align', {}).node_id
+            bound = graph.add_root_block('ingest_zlp_reference', ref, apply_import=True).node_id
+            with patch.object(self.module, 'engine', graph):
+                path = f'/api/nodes/{align}'
+                def visibility(state):
+                    node = next(n for n in state['nodes'] if n['node_id'] == align)
+                    return node['geometry_editor'], {p['name'] for p in node['params_schema']
+                        if p['kind'] != 'hidden' and 'search_' in p['name']}
+
+                self.assertEqual(visibility(graph.serialize_state()), (True, {'search_lo_pct', 'search_hi_pct'}))
+                before = graph.export_recipe_dict()
+                guide = self.request(path + '/geometry-editor')
+                self.assertTrue(guide['search_window'])
+                self.assertFalse(guide['search_reference'])
+                self.assertEqual(guide['grid'], [dict(axis='E', size=100, offset=4.8, scale=-.01, unit='eV')])
+                self.assertEqual(np.argmax(guide['profile']), 27)
+                self.assertEqual(graph.export_recipe_dict(), before)
+                self.assertNotIn(align, graph.cached_packets)
+                done = self.request(path + '/execute', {})
+                self.assertEqual(done['update']['recomputed_nodes'], [align])
+                self.assertNotIn(source, graph.cached_packets)
+                self.assertEqual(self.request(path + '/geometry-editor'), guide)
+                self.assertNotEqual(graph.cached_packets[align].coords['E'].offset, 4.8)
+                staged = self.request(path + '/params', {'params': {'ref_node_id': bound}}, method='PATCH')
+                self.assertEqual(staged['update']['recomputed_nodes'], [])
+                self.assertEqual(visibility(staged['state']), (True, {'reference_search_lo_pct', 'reference_search_hi_pct'}))
+                reference = self.request(path + '/geometry-editor')
+                self.assertTrue(reference['search_reference'])
+                self.assertEqual(reference['grid'][0]['offset'], -1.2)
+                self.assertEqual(np.argmax(reference['profile']), 60)
+                waiting = self.request(path + '/params', {'params': {'ref_node_id': '', 'alignment_mode': 'binding'}}, method='PATCH')
+                self.assertEqual(visibility(waiting['state']), (False, set()))
 
     def test_active_editors_and_recipe_file_management_over_http(self):
         original = self.engine.export_recipe_dict()
@@ -400,7 +488,7 @@ class WorkflowHTTPTests(unittest.TestCase):
             spatial = [{'scale': -.5, 'offset': 2, 'units': 'nm'}, {'scale': .25, 'offset': -1, 'units': 'nm'}]
             haadf_json.write_text(json.dumps({'dimensional_calibrations': spatial}), encoding='utf-8')
             eels_json.write_text(json.dumps({'dimensional_calibrations': spatial + [
-                {'scale': .2, 'offset': -.2, 'units': '1/nm'}, {'scale': .1, 'offset': -1.5, 'units': 'eV'}]}),
+                {'scale': .2, 'offset': -.2, 'units': '1/nm'}, {'scale': .1, 'offset': 8.5, 'units': 'eV'}]}),
                 encoding='utf-8')
             item = PairedAcquisitionItem('test_zlp_exports', 'Acquire', '0', 'EELS Image', eels, eels_json, haadf, haadf_json)
             graph.register_datasets([item])
@@ -409,6 +497,9 @@ class WorkflowHTTPTests(unittest.TestCase):
                 {'node_id': 'source', 'block_id': 'ingest_synchronized', 'parent_id': None},
                 {'node_id': 'aligned', 'block_id': 'zlp_energy_align', 'parent_id': 'source'}]})
             aligned = graph.cached_packets['aligned']
+            self.assertFalse(aligned.meta.get('unavailable'))
+            self.assertTrue(np.all(graph.cached_packets['source'].axis_values('E') > 0))
+            self.assertTrue(np.any(aligned.axis_values('E') < 0))
             files = {}
             with patch.multiple(self.module, engine=graph, DATA_DIR=session, IMPORT_QUEUE=None):
                 for kind in ('EELS', 'HAADF'):
@@ -503,6 +594,94 @@ class WorkflowHTTPTests(unittest.TestCase):
             invalid.exception.close()
         finally:
             self.engine.load_recipe_dict(recipe)
+
+    def test_4d_fit_overview_follows_haadf_but_numeric_exports_keep_the_field(self):
+        from scipy.io import loadmat
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            e = 100. + np.arange(20)
+            amplitudes = np.arange(1., 19.).reshape(2, 3, 3, 1)
+            data = amplitudes * (e / 100.) ** -2
+            data[...,17] += amplitudes[...,0]
+            data[...,18] -= amplitudes[...,0]/2
+            data[0, 2, 1, 0] = np.nan
+            haadf = np.arange(6.).reshape(2, 3)
+            stem = path / 'Acquire Synchronized EELS Image 42'
+            np.save(stem.with_suffix('.npy'), data)
+            stem.with_suffix('.json').write_text(json.dumps({'dimensional_calibrations': [
+                {'units':'nm'}, {'units':'nm'}, {'units':'1/Å','scale':.2}, {'units':'eV','offset':100.}]}))
+            np.save(path / 'Acquire Synchronized HAADF 42.npy', haadf)
+            graph = WorkbenchEngine(path, manual_execution=True)
+            item, = scan_synchronized_directory(path)
+            root = graph.add_root_block(item=item, apply_import=True).node_id
+            point = quote(json.dumps({'y':1,'x':0,'q':2}))
+            eels_axes = ['y','x','q','E']
+
+            def check_export(node, slot, axes, arrays):
+                for fmt in ('npy','mat','txt'):
+                    with self.subTest(format=fmt):
+                        payload = self.request(f'/api/nodes/{node}/figures/{slot}/export?format={fmt}&indices={point}',binary=True)
+                        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                            meta = json.loads(archive.read(next(n for n in archive.namelist() if n.endswith('.json'))))
+                            self.assertEqual(meta['description']['signal']['axes'],axes)
+                            if fmt != 'npy':
+                                member = next(n for n in archive.namelist() if n.endswith('.'+fmt))
+                                body = archive.read(member)
+                            for name, expected in arrays.items():
+                                info = meta['arrays'][name]
+                                self.assertEqual(info['shape'],list(expected.shape))
+                                if fmt == 'npy':
+                                    actual = np.load(io.BytesIO(archive.read(info['npy_file'])))
+                                elif fmt == 'mat':
+                                    actual = loadmat(io.BytesIO(body))[name]
+                                else:
+                                    start = info['txt_data_start_line']
+                                    lines = body.decode().splitlines()[start:start+info['txt_rows']]
+                                    actual = np.loadtxt(lines,delimiter='\t').reshape(info['shape'])
+                                np.testing.assert_array_equal(actual,expected)
+
+            with patch.object(self.module,'engine',graph):
+                # The import becomes ineligible for direct export after executing a successor.
+                check_export(root,'linked_eels',eels_axes,{'data':data})
+                fit = graph.add_child_block(root, 'powerlaw_background', {'primary_windows':[[102000,115000]],
+                    'background_scope':'q_segments','background_q_ranges':[[0,2]]}).node_id
+                waiting = self.request(f'/api/nodes/{fit}/spectrum', {'indices':{'y':0,'x':2,'q':0},'overview_key':None})
+                self.assertIn('暂无正式拟合残差',waiting['eq_overview']['status'])
+                self.assertNotIn('contrast',waiting['eq_overview'])
+            self.assertFalse(graph.execute_subtree(fit)['skipped'])
+            output = graph.cached_packets[fit]
+            before = graph.export_recipe_dict()
+            with patch.object(self.module,'engine',graph):
+                endpoint = f'/api/nodes/{fit}/spectrum'
+                first = self.request(endpoint, {'indices':{'y':0,'x':2,'q':0},'overview_key':None})
+                key = first['overview_key']
+                second = self.request(endpoint, {'indices':{'y':1,'x':0,'q':1},'overview_key':key})
+                for response, (y,x) in [(first,(0,2)), (second,(1,0))]:
+                    self.assertIsNotNone(response['haadf'])
+                    guide = response['eq_overview']
+                    self.assertEqual(guide['fixed'],{'y':y,'x':x})
+                    self.assertEqual([axis['axis'] for axis in guide['grid']],['q','E'])
+                    contrast = guide['contrast']
+                    values = np.frombuffer(b64decode(contrast['values_f64le']),dtype='<f8').reshape(3,20)
+                    np.testing.assert_array_equal(values[:2],output.data[y,x,:2])
+                    self.assertTrue(np.isnan(values[2]).all(),'Raw q passthrough must not be painted as residual')
+                    self.assertGreater(values[0,17],0)
+                    self.assertLess(values[0,18],0)
+                    self.assertEqual(len(b64decode(contrast['palette_rgba8'])),256*4)
+                self.assertNotEqual(key, second['overview_key'])
+                q_only = self.request(endpoint, {'indices':{'y':1,'x':0,'q':2},'overview_key':second['overview_key']})
+                self.assertNotIn('eq_overview',q_only)
+                self.assertEqual(q_only['overview_key'],second['overview_key'])
+                for slot, axes, arrays in [
+                    ('linked_fit',eels_axes,{'data':data,'background':output.background}),
+                    ('linked_residual',eels_axes,{'data':output.data}),
+                    ('linked_haadf',['y','x'],{'data':haadf}),
+                ]:
+                    with self.subTest(slot=slot):
+                        check_export(fit,slot,axes,arrays)
+                self.assertEqual(graph.export_recipe_dict(),before)
+                self.assertIs(graph.cached_packets[fit],output)
 
     @unittest.skipUnless(os.getenv('EELS_TEST_LARGE_HTTP') == '1', 'opt-in multi-GiB Linux disk test')
     def test_reported_shape_over_real_multipart_and_pooling(self):
@@ -657,10 +836,13 @@ class WorkflowHTTPTests(unittest.TestCase):
             buffer = io.BytesIO(); np.save(buffer, np.ones((2, 3, 8)))
             haadf = Path(temporary) / 'synthetic.dm4'
             synthetic_dm4(haadf, np.arange(6.).reshape(2, 3), units=['nm', 'nm'])
-            files = {}
-            for number in (129, 130):
-                files[f'run/Sequence Synchronized EELS {number}.npy'] = buffer.getvalue()
-                files[f'run/Sequence Synchronized HAADF {number}.dm4'] = haadf.read_bytes()
+            files = {
+                'run/Sequence Synchronized EELS 129.npy': buffer.getvalue(),
+                'run/Sequence Synchronized HAADF 129.dm4': haadf.read_bytes(),
+                'run/sample-EELS.NPY': buffer.getvalue(),
+                'run/sample_EELS.json': b'{"dispersion": 0.01, "energy_unit": "eV"}',
+                'run/sample HAADF.dm4': haadf.read_bytes(),
+            }
             with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, IMPORT_QUEUE=None):
                 with patch('numpy.load', side_effect=AssertionError('directory staging must not decode')):
                     result = multipart('/api/imports/upload-directory', files, {'combination': 'paired'})
@@ -688,10 +870,13 @@ class WorkflowHTTPTests(unittest.TestCase):
                 selection = self.request('/api/imports/resolve', selected)
                 self.assertEqual(selection['files']['eels_json'], extra)
                 self.assertEqual(self.request('/api/imports/queue')['groups'][0]['selection']['files']['eels_json'], extra)
-                # Applying a second ID replaces the current root, not a new root or batch.
+                # A suffix-named sample can be applied without any manual role selection.
+                self.assertEqual(groups[1]['selection']['files'], {
+                    'eels': 'sample-EELS.NPY', 'eels_json': 'sample_EELS.json', 'haadf': 'sample HAADF.dm4'})
                 second = self.request('/api/imports/apply', {'group_id': groups[1]['group_id'], 'node_id': root})
                 self.assertEqual(second['node_id'], root)
                 self.assertEqual(len(second['state']['nodes']), 1)
+                self.assertEqual(isolated.cached_packets[root].coords['E'].unit, 'eV')
                 self.assertEqual(self.request('/api/imports/queue')['ready_count'], 2)
                 with self.assertRaises(HTTPError) as error:
                     multipart('/api/imports/upload-directory', {'../escape.npy': b'bad'}, {'combination': 'paired'})
@@ -948,7 +1133,8 @@ class WorkflowHTTPTests(unittest.TestCase):
             catalog = self.request("/api/root-catalog")["blocks"]
             self.assertIn("ingest_zlp_reference", [b["block_id"] for b in catalog])
             ref = self.request("/api/roots", {"block_id": "ingest_zlp_reference", "group_key": items["811"].group_key})["added_node_id"]
-            pending = self.request("/api/nodes", {"parent_id": "main", "block_id": "zlp_energy_align"})
+            pending = self.request("/api/nodes", {"parent_id": "main", "block_id": "zlp_energy_align",
+                                                  "params": {"alignment_mode": "binding"}})
             align = pending["added_node_id"]
             self.assertTrue(next(n for n in pending["state"]["nodes"] if n["node_id"] == align)["unavailable"])
             applied = self.request(f"/api/nodes/{align}/params", {"params": {"ref_node_id": ref}}, method="PATCH")["state"]
@@ -1092,7 +1278,13 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.request(f'/api/nodes/{cp}/execute',{})
                 size_url = f'/api/nodes/{cp}/figures/integrated_eels_1d'
                 self.assertEqual(self.request(size_url+'/image-size')['bytes'],len(self.request(size_url+'/export?format=png',binary=True)))
-                self.request(f'/api/nodes/{cp}/checkpoint?enabled=true', method='PUT')
+                pinned = self.request(f'/api/nodes/{cp}/checkpoint?enabled=true', method='PUT')['state']
+                checkpoint = next(n for n in pinned['nodes'] if n['node_id'] == cp)
+                self.assertTrue(checkpoint['pinned'] and checkpoint['checkpoint'] and checkpoint['can_export'])
+                self.assertFalse(checkpoint['released'] or checkpoint['can_release'])
+                with self.assertRaises(HTTPError) as refused:
+                    self.request(f'/api/nodes/{cp}/release', {})
+                self.assertEqual(refused.exception.code, 400); refused.exception.close()
                 self.assertFalse((directory/filename).exists())
                 self.assertIn(cp,graph.cached_results)
                 self.request(f'/api/nodes/{cp}/checkpoint?enabled=false', method='PUT')

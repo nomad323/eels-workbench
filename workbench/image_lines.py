@@ -1,11 +1,14 @@
 """Manual channel-edge selections on the named input grid (no feature detection)."""
+from base64 import b64encode
+
+from matplotlib import colormaps
 import numpy as np
 
 from .block_spec import ParamSpec
 from .kernels.large_arrays import copy_output
 from .kernels.npy_io import AxisCoord, to_jsonable
 from .scratch_blocks.spatial_crop import integer, transform_companions, transformed_meta
-from .spectrum_preview import haadf_coordinate, haadf_display_axes, raster_view
+from .spectrum_preview import haadf_coordinate, haadf_display_axes, local_curve, raster_view, select_indices
 
 CLIP = 'eels_image_clip'
 PARTITION = 'eels_image_partition'
@@ -77,6 +80,15 @@ def render(pkt, params, ctx):
         'needs_review' if pkt.warnings else 'ok', '; '.join(pkt.warnings)
 
 
+def zlp_search_guide(pkt):
+    """One detached spectrum on the unshifted grid, not the entire input array."""
+    fixed = select_indices(pkt, {})
+    trace = local_curve(pkt, pkt.data, fixed)
+    coord = pkt.coords.get('E', AxisCoord(unit='ch'))
+    return dict(axis='E', grid=[dict(axis='E', size=len(trace), **coord.to_dict())],
+                fixed=fixed, profile=to_jsonable(trace), title='EELS')
+
+
 def source_guides(pkt, axis=None):
     """Capture only 1D/2D source views for editing even after the input is released."""
     axes = pkt.axes
@@ -107,3 +119,33 @@ def source_guides(pkt, axis=None):
             guide['profile'] = to_jsonable(sample)
         guides.update(dict.fromkeys(plane, guide))
     return guides
+
+
+def fit_residual_guide(pkt, position=None, *, published=False, include_contrast=False):
+    """One signed q×E slice on the current fit grid, never raw passthrough."""
+    plane = ('q', 'E')
+    fixed = {a:i for a,i in select_indices(pkt,position or {}).items() if a not in plane}
+    shape = dict(zip(pkt.axes,pkt.data.shape))
+    grid = [dict(axis=a,size=shape[a],**pkt.coords.get(a,AxisCoord(unit='ch')).to_dict()) for a in plane]
+    available = published and pkt.background is not None and not pkt.meta.get('unavailable')
+    status = ''
+    if available:
+        selection = tuple(fixed.get(a,slice(None)) for a in pkt.axes)
+        remaining = [a for a in pkt.axes if a in plane]
+        order = tuple(remaining.index(a) for a in plane)
+        data, background = (array[selection].transpose(order) for array in (pkt.data,pkt.background))
+        # Scoped fits pass raw data through the other q rows. They are not residuals.
+        sample = np.where(np.isfinite(background),data,np.nan)
+        if not np.isfinite(sample).any():
+            status = '此位置无有效拟合残差'
+    else:
+        sample = np.full([shape[a] for a in plane],np.nan)
+        status = '暂无正式拟合残差'
+    cmap = 'viridis'
+    guide = dict(axis='q',background_overview=True,title='残差 E–q 总图',grid=grid,fixed=fixed,
+                 image=raster_view(sample,cmap=cmap)['data_url'],status=status)
+    if include_contrast and not status:
+        # Only one detached q×E slice crosses the preview API, not the parent cube.
+        guide['contrast'] = dict(values_f64le=b64encode(sample.astype('<f8',copy=False).tobytes()).decode('ascii'),
+                                 palette_rgba8=b64encode(colormaps[cmap](np.arange(256),bytes=True).tobytes()).decode('ascii'))
+    return guide

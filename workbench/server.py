@@ -604,13 +604,25 @@ def api_geometry_editor(node_id: str):
         raise HTTPException(status_code=400,detail=str(exc)) from exc
 
 
+@app.get('/api/nodes/{node_id}/fit-windows')
+def api_initial_fit_windows(node_id: str):
+    try:
+        return engine.initial_fit_windows(node_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/nodes/{node_id}/spectrum")
 def api_spectrum_preview(node_id: str, indices: dict[str, Any]) -> dict[str, Any]:
     try:
-        if "indices" in indices or "primary_windows" in indices:
-            if set(indices) - {"indices", "primary_windows"}:
-                raise ValueError("临时预览仅接受位置和主拟合区间")
-            return engine.spectrum_preview(node_id, indices.get("indices", {}), indices.get("primary_windows"))
+        if any(key in indices for key in ("indices", "primary_windows", "overview_key")):
+            if set(indices) - {"indices", "primary_windows", "overview_key"}:
+                raise ValueError("临时预览仅接受位置、主拟合区间和总图缓存标记")
+            key = indices.get("overview_key")
+            if key is not None and (not isinstance(key, str) or len(key) > 64):
+                raise ValueError("总图缓存标记无效")
+            return engine.spectrum_preview(node_id, indices.get("indices", {}), indices.get("primary_windows"),
+                                           overview_key=key if "overview_key" in indices else False)
         return engine.spectrum_preview(node_id, indices)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="节点或上游数据不存在") from exc

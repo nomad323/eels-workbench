@@ -1,7 +1,9 @@
-"""Session execution frontier. Only graph/slot metadata survives consuming a result."""
+"""Session execution frontier with retained inputs for live background fitting."""
 from __future__ import annotations
 
 from time import monotonic_ns
+
+from .spectrum_preview import FIT_BLOCKS
 
 
 class ForwardExecution:
@@ -25,19 +27,20 @@ class ForwardExecution:
         if self._sealed().intersection(ids):
             raise ValueError('此路径受存档点保护；请先解除存档')
 
+    def _can_set_checkpoint(self, nid):
+        packet = self.cached_packets.get(nid)
+        return (self.nodes[nid].block_id != 'export_sink' and packet is not None
+                and nid not in self.dirty_nodes and not packet.meta.get('unavailable'))
+
     def set_checkpoint(self, nid, enabled):
         with self._transaction():
             n = self.nodes[nid]
             if n.block_id == 'export_sink':
                 raise ValueError('终点不能作为存档点')
-            if enabled and not n.checkpoint:
-                if nid not in self.cached_packets or nid in self.dirty_nodes or self.cached_packets[nid].meta.get('unavailable'):
-                    raise ValueError('请先执行此块，只有有效输出可以存档')
-                n.pinned = True
-            elif not enabled:
-                n.pinned = False
-            n.checkpoint = enabled
-            # The transaction applies edge consumption after the pin changes.
+            if enabled and not self._can_set_checkpoint(nid):
+                raise ValueError('请先点 ▶ 执行此块，只有仍驻留的有效结果可以存档')
+            # Set the pin before consumption can release upstream results.
+            n.checkpoint = n.pinned = enabled
 
     def _drop_output(self, nid):
         self.cached_packets.pop(nid, None)
@@ -57,20 +60,39 @@ class ForwardExecution:
         if self.export_node == nid:
             self.export_node = None
 
-    def _can_release_leaf(self, nid, children, sealed):
-        return (self.manual_execution and nid not in sealed and nid in self.cached_results
+    def _fit_residents(self):
+        # Re-derive from the graph: deleting/replacing a fit or changing its
+        # reference must not permanently retain an obsolete input branch.
+        retained = set()
+        for nid, node in self.nodes.items():
+            if node.block_id in FIT_BLOCKS:
+                retained.add(nid)
+                retained.update(self._dependencies(node))
+        return retained
+
+    def _can_export_result(self, nid):
+        node = self.nodes[nid]
+        return nid in self.cached_results and (not self.manual_execution or
+               (nid not in self.dirty_nodes and (node.pinned or nid == self.export_node or node.block_id in FIT_BLOCKS)))
+
+    def _can_release_leaf(self, nid, children, sealed, retained):
+        return (self.manual_execution and nid not in sealed and nid not in retained and nid in self.cached_results
                 and self.nodes[nid].block_id != 'export_sink'
                 and all(child.block_id == 'export_sink' for child in children))
 
     def release_leaf(self, nid):
         with self._lock:
-            if not self._can_release_leaf(nid, self._outgoing()[nid], self._sealed()):
+            retained = self._fit_residents()
+            if nid in retained:
+                raise ValueError('实时拟合及其直接输入保留在本次会话，不可释放')
+            if not self._can_release_leaf(nid, self._outgoing()[nid], self._sealed(), retained):
                 raise ValueError('只能释放未封存、仍有结果且没有处理后继的末端块')
             self._release_output(nid)
             self._graph_revision += 1
 
     def _release_consumed(self, *, delivered=None):
         sealed = self._sealed()
+        retained = self._fit_residents()
         outgoing = {nid: [] for nid in self.nodes}
         for nid, n in self.nodes.items():
             deps = self._dependencies(n)
@@ -86,13 +108,13 @@ class ForwardExecution:
             if all(child.block_id == 'export_sink' for child in collectors):
                 for child in collectors:
                     child.consumed.add(delivered)
-                if not self.nodes[delivered].pinned:
+                if delivered not in retained and not self.nodes[delivered].pinned:
                     self._release_output(delivered)
         for nid, children in outgoing.items():
             n = self.nodes[nid]
             # An unsealed import is a reusable source, not an intermediate. A leaf
             # with no readers has no consumption event in a manual session.
-            if n.pinned or (nid not in sealed and (not n.parent_id or nid == self.export_node)):
+            if nid in retained or n.pinned or (nid not in sealed and (not n.parent_id or nid == self.export_node)):
                 continue
             if children and all(nid in child.consumed for child in children):
                 if nid in self.cached_results:
@@ -111,8 +133,12 @@ class ForwardExecution:
         if getattr(self, 'progress_listener', None):
             self.progress_listener(self.progress)
 
-    def _forward_run(self, target=None, visit=None, priority=()):
-        """No run-wide rollback snapshot: it would keep every old mmap alive. Commit one step at a time."""
+    def _forward_run(self, target=None, visit=None, priority=(), *, fit_only=False):
+        """Advance explicit runs one step at a time; a live fit only updates its own result.
+
+        Live fits run on a private snapshot, use ready inputs and do not move the
+        manual export frontier. Explicit runs avoid snapshots that retain old mmaps.
+        """
         with self._lock:
             if not self.nodes or self.active_dataset is None:
                 raise ValueError('请先应用导入数据')
@@ -126,12 +152,13 @@ class ForwardExecution:
                     self._graph_revision += 1
                     return {'recomputed_nodes': [], 'skipped': {}, 'resumed_checkpoint': target}
                 self._require_editable([target])
-                reason = self._button_blockers(self._topological_order())[target]
+                reason = (self._live_fit_blocker(self.nodes[target], sealed) if fit_only
+                          else self._button_blockers(self._topological_order())[target])
                 if reason:
                     raise ValueError(reason)
             scope = set(self.nodes) - sealed if whole else {target}
             # Each input path stops independently at its nearest clean resident packet.
-            if not whole and self.nodes[target].block_id != 'export_sink':
+            if not whole and not fit_only and self.nodes[target].block_id != 'export_sink':
                 frontier = [target]
                 while frontier:
                     for dep in self._dependencies(self.nodes[frontier.pop()]):
@@ -153,14 +180,17 @@ class ForwardExecution:
                 if whole or self.nodes[nid].block_id != 'export_sink':
                     self.nodes[nid].consumed.clear()
                 self.nodes[nid].released = False
-                self._drop_output(nid)
+                if not fit_only:
+                    self._drop_output(nid)
                 self.dirty_nodes.add(nid)
             if not whole:
                 # Replay reconstructs a missing result, not a new version of it.
                 # Reopen the target's output edges without invalidating resident
                 # descendants on the other side. Changed inputs still invalidate
-                # descendants, but keep a manual leaf's last preview (never a clean input).
+                # descendants, but keep resident fit inputs and the last preview of
+                # a fit or manual leaf (none of these are clean inputs while dirty).
                 outgoing = self._outgoing()
+                retained = self._fit_residents()
                 for nid in self._descendants_of(target) - sealed:
                     child = self.nodes[nid]
                     if pure_replay and child.block_id != 'export_sink':
@@ -170,10 +200,12 @@ class ForwardExecution:
                             child.consumed.discard(target)
                         continue
                     self.dirty_nodes.add(nid)
+                    child.execution_error = ''
                     child.consumed.difference_update(scope)
-                    if nid in self.cached_results and not self._can_release_leaf(nid, outgoing[nid], sealed):
+                    if nid in self.cached_results and nid not in retained and not self._can_release_leaf(nid, outgoing[nid], sealed, retained):
                         self._release_output(nid)
-            self.export_node = None
+            if not fit_only:
+                self.export_node = None
             self._release_consumed()  # retire the previous preview only after reopening needed inputs
             done, skipped = [], {}
             self._graph_revision += 1
@@ -188,7 +220,9 @@ class ForwardExecution:
                     urgent.discard(nid)
                     node = self.nodes[nid]
                     scope.remove(nid)
-                    self.export_node = None
+                    previous_export = self.export_node
+                    if not fit_only:
+                        self.export_node = None
                     node.released = False
                     self._progress(nid)
                     deps = self._dependencies(node)
@@ -199,10 +233,13 @@ class ForwardExecution:
                     if not reason:
                         try:
                             self._publish_node(node)
+                            if fit_only:
+                                self.export_node = previous_export
                         except (ValueError, FloatingPointError) as exc:
                             reason = str(exc)
                     if reason:
-                        self._discard_result(nid)
+                        if not fit_only:
+                            self._discard_result(nid)
                         node.execution_error = skipped[nid] = reason
                         last = None
                         continue

@@ -140,9 +140,10 @@ def write_figure_data(archive, stem, figure, formats, context):
 def _get_figure(engine, node_id, slot, fmt, indices=None):
     node = engine.nodes[node_id]
     if engine.manual_execution and node_id in engine.dirty_nodes:
-        raise ValueError('当前图件尚未按最新设置执行，请等当前块完成自动更新')
-    if engine.manual_execution and (node_id != engine.export_node or node_id not in engine.cached_results):
-        raise ValueError('已进入下一步或结果已释放；请重新选中此块，等自动更新后导出')
+        action = '请等实时拟合完成' if node.block_id in linked_output.FIT_BLOCKS else '请先点 ▶ 执行当前块'
+        raise ValueError(f'当前图件尚未按最新设置执行；{action}')
+    if engine.manual_execution and not engine._can_export_result(node_id):
+        raise ValueError('已进入下一步或结果已释放；请重新执行此块后导出')
     result = engine.cached_results[node_id]
     if slot in linked_output.slots(node.block_id, result.packet):
         return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices,

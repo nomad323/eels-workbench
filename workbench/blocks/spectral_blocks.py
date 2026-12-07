@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
+from ..background_scope import RANGES, register_background
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import (
     FiniteCellKK,
@@ -19,6 +20,17 @@ from ..fit_display import display_range
 from ..plotting import make_image_figure, make_spectra_figure
 
 
+def powerlaw_absolute_windows(e_mev, params, primary):
+    if primary is not None or params.get("window_mode") == "manual":
+        return primary
+    # Split the declared legacy starting support, not a new experimental window.
+    ends = [float(e_mev[0] + float(params.get(key, default)) / 100. * (e_mev[-1] - e_mev[0]))
+            for key, default in (("win_lo_pct", 32.), ("win_hi_pct", 46.))]
+    a, b = sorted(ends)
+    midpoint = (a + b) / 2
+    return [[a, midpoint], [midpoint, b]]
+
+
 def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不参与背景拟合")
@@ -31,19 +43,12 @@ def _compute_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     absolute = params.get("window_mode", "legacy") != "legacy" or primary is not None
     if absolute:
         e_mev, factor = energy_mev(pkt)
-        if primary is None and params.get("window_mode") == "manual":
+        primary = powerlaw_absolute_windows(e_mev, params, primary)
+        if primary is None:
             reason = "请添加至少一个绝对能量拟合区间"
             editor = dict(x=e_mev, y=pooled_spectrum(pkt), mode="manual", primary=[], energy_unit="meV")
             return pkt.copy_with(background=None, series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor},
                                  warnings=pkt.warnings + [reason])
-        if primary is None:
-            # Split the declared legacy starting support; expose absolute bounds,
-            # not a new unreviewed experimental pre-edge window.
-            ends = [float(e_mev[0] + float(params.get(key, default)) / 100. * (e_mev[-1] - e_mev[0]))
-                    for key, default in (("win_lo_pct", 32.), ("win_hi_pct", 46.))]
-            a, b = sorted(ends)
-            midpoint = (a + b) / 2
-            primary = [[a, midpoint], [midpoint, b]]
         windows = [(a / factor, b / factor) for a, b in primary]
         lo_e, hi_e = min(a for a, _ in windows), max(b for _, b in windows)
     elif use_hint and "bg_window" in pkt.advisor_hints:
@@ -160,7 +165,7 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
     return figs, metrics, status, reason
 
 
-register_block(
+register_background(
     BlockDefinition(
         block_id="powerlaw_background",
         title="C·E^(−r)",
@@ -332,6 +337,12 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         data = np.moveaxis(pkt.data, (pkt.axes.index(other_ax), pkt.axes.index("E")), (-2, -1))
         dims = tuple(range(data.ndim - 2))
         map_2d = reduce_array(data, dims, 'display_mean') if dims else data
+        if ranges := pkt.meta.get(RANGES):
+            # This diagnostic is a residual map, not the mixed scientific output.
+            masked = np.full_like(map_2d, np.nan)
+            for a, b in ranges:
+                masked[a:b] = map_2d[a:b]
+            map_2d = masked
         figs.append(
             make_image_figure(
                 map_2d,
@@ -354,7 +365,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_block(
+register_background(
     BlockDefinition(
         block_id="pearson_background",
         title="Pearson VII 弹性峰包络扣除",

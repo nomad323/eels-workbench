@@ -1,6 +1,7 @@
 """Lazy export targets of linked plots. Reading state never renders or copies a cube."""
 import numpy as np
 
+from .background_scope import OUTSIDE, RANGES
 from .fit_display import display_range
 from .kernels.nan_lines import grid_selector, pretrim_indices
 from .kernels.npy_io import AxisCoord
@@ -55,7 +56,12 @@ def _fit_image(pkt, raw, params, slot, indices, title):
     e = pkt.axis_values('E')
     windows = None
     ylabel = None
-    if slot == FIT:
+    skipped = '残差' not in curves
+    if skipped:
+        title += f'（{OUTSIDE}）'
+        if slot == RESIDUAL:
+            curves = {'有符号残差': np.full_like(e, np.nan)}
+    elif slot == FIT:
         del curves['残差']
         factor = 1000. if pkt.coords.get('E') and pkt.coords['E'].unit == 'eV' else 1.
         windows = [(lo / factor, hi / factor, '#3B82F6') for lo, hi in pkt.meta.get('window_editor', {}).get('primary', [])]
@@ -69,7 +75,7 @@ def _fit_image(pkt, raw, params, slot, indices, title):
     if extrapolated.any():
         title += '（含显示外推）'
     return make_spectra_figure(e, curves, slot_id=slot, title=title, e_label=pkt.axis_label('E'),
-        e_range=display_range(pkt, params), shaded_windows=windows, y_label_override=ylabel,
+        e_range=None if skipped else display_range(pkt, params), shaded_windows=windows, y_label_override=ylabel,
         log_y=slot == FIT and scale == 'log')
 
 
@@ -137,4 +143,9 @@ def make_export(block, pkt, params, slot, formats, indices=None, *, raw=None):
             fig.data_description['array_meanings'] = {'data': '全部位置原谱（当前节点网格）', 'background': '正式拟合背景，不含显示外推'}
         elif slot == RESIDUAL:
             fig.data_description['array_meanings']['data'] = '全部位置的正式有符号残差，不含显示权重或外推。'
+        if slot in (FIT, RESIDUAL) and (ranges := pkt.meta.get(RANGES)):
+            fig.data_description['background_q_ranges'] = ranges
+            key, note = ('background', 'q 选区外没有拟合，背景为 NaN。') if slot == FIT else (
+                'data', '仅 q 选区内是扣背底结果，区外为未扣背底的输入值。')
+            fig.data_description['array_meanings'][key] += note
     return fig

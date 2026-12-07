@@ -1,4 +1,5 @@
 """Category-only changes must not rewrite scientific operators or legacy recipes."""
+from inspect import unwrap
 import tempfile
 import unittest
 
@@ -21,7 +22,8 @@ class BlockCategoryTests(unittest.TestCase):
                               ("powerlaw_background", "spectral"), ("zlp_energy_align", "geometry")]:
             with self.subTest(block=bid):
                 self.assertEqual(BLOCK_REGISTRY[bid].to_catalog_item()["category"], category)
-        self.assertIs(BLOCK_REGISTRY["pearson_background"].compute_fn, _compute_pearson_bg)
+        # The q scope is an adapter around the original Pearson operator.
+        self.assertIs(unwrap(BLOCK_REGISTRY["pearson_background"].compute_fn), _compute_pearson_bg)
         self.assertIs(BLOCK_REGISTRY["fourier_kk_transform"].compute_fn, _compute_kk_deconv)
 
     def test_integration_name_restored_in_presentation_only(self):

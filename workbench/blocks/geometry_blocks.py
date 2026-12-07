@@ -218,15 +218,15 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         bound = bind_reference(pkt, params, _ctx)
         bound.meta["zlp_after_mean_spec"] = mean_projection(np.moveaxis(bound.data, bound.axes.index("E"), -1))
         return bound
-    coord = pkt.coords.get("E")
-    e_vals = pkt.axis_values("E")
     mode = params.get("alignment_mode", "local")
-    if mode not in ("auto", "local", "binding"):
+    if mode not in ("auto", "local", "binding"):  # legacy "auto" now means local when no reference is selected
         raise ValueError("未知能量校准模式")
-    if mode == "binding" or (mode == "auto" and coord is not None and coord.unit in ("eV", "meV") and not e_vals.min() <= 0 <= e_vals.max()):
-        reason = "请选择零峰绑定参考；当前测量谱不直接寻零峰。也可明确切换为本谱寻峰。"
+    if mode == "binding":
+        reason = "请选择零峰绑定参考，或切换为本谱寻峰。"
         return pkt.copy_with(series={}, meta={**pkt.meta, "unavailable": True}, warnings=pkt.warnings + [reason])
-    n_ch = len(e_vals)
+    e_axis = pkt.axes.index("E")
+    spectra = np.moveaxis(pkt.data, e_axis, -1)
+    n_ch = spectra.shape[-1]
     frac_lo = float(params.get("search_lo_pct", 5.0)) / 100.0
     frac_hi = float(params.get("search_hi_pct", 45.0)) / 100.0
     lo_ch = max(3, int(round(frac_lo * n_ch)))
@@ -236,8 +236,6 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     if peak_method not in ("log_quadratic", "voigt_4d", "voigt_mle", "cross_correlation"):
         raise ValueError(f"未知寻峰算法: {peak_method}")
 
-    e_axis = pkt.axes.index("E")
-    spectra = np.moveaxis(pkt.data, e_axis, -1)
     if peak_method == "log_quadratic":
         peak_ch, good = centers(spectra, lo_ch, hi_ch)
     elif peak_method == "voigt_mle":
@@ -297,6 +295,7 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     if not np.any(good):
         raise ValueError("在当前搜索区间内未检测到信噪比达标的零损失峰/弹性峰，请调整搜索区间滑块")
 
+    # Keep the measured median peak at its channel; correct only relative drift.
     ref_ch = float(np.nanmedian(peak_ch[good]))
     fill_ch = np.where(good, peak_ch, ref_ch)
     aligned = np.moveaxis(align_energy(spectra, fill_ch, ref_ch, output_dtype=alignment_output_dtype(spectra)), -1, e_axis)
@@ -307,16 +306,15 @@ def _compute_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
         moved_bg = np.moveaxis(background, e_axis, -1)
         background = np.moveaxis(align_energy(moved_bg, fill_ch, ref_ch, output_dtype=alignment_output_dtype(moved_bg)), -1, e_axis)
 
-    # Never mutate the upstream calibration (other branches still use it).
+    # Define zero at that peak on a new energy axis, not at the input axis zero.
     new_coords = pkt.copy_with().coords
-    new_coords.setdefault("E", AxisCoord(1.0, 0.0, "ch"))
-    if bool(params.get("rezero_axis", True)):
-        new_coords["E"].offset = -ref_ch * new_coords["E"].scale
+    energy = new_coords.setdefault("E", AxisCoord(1.0, 0.0, "ch"))
+    energy.offset = -ref_ch * energy.scale
 
     meta = dict(pkt.meta)
-    meta["zlp_shift_eV"] = (peak_ch - ref_ch) * (new_coords["E"].scale if "E" in new_coords else 1.0)
+    meta["zlp_shift_eV"] = (peak_ch - ref_ch) * energy.scale
     meta["zlp_good_fraction"] = float(np.mean(good))
-    meta["zlp_axis_rezeroed"] = bool(params.get("rezero_axis", True))
+    meta["zlp_axis_rezeroed"] = True
     meta["zlp_valid"] = good.copy()
     meta["before_mean_spec"] = mean_projection(spectra)
     meta["zlp_after_mean_spec"] = mean_projection(np.moveaxis(aligned, e_axis, -1))
@@ -344,7 +342,8 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     after_spec = pkt.meta["zlp_after_mean_spec"]
 
     zoom_width = float(params.get("zoom_halfwidth", 15.0))
-    center_e = 0.0 if (e_vals[0] <= 0 <= e_vals[-1]) else float(e_vals[int(np.nanargmax(after_spec))])
+    # A bound measurement can still be off-zero; display its measured band.
+    center_e = 0.0 if e_vals.min() <= 0 <= e_vals.max() else float(e_vals[int(np.nanargmax(after_spec))])
     figs = []
     if "q" in pkt.axes:
         # Each (position, q) spectrum was aligned independently; average only other axes for display.
@@ -400,27 +399,25 @@ register_block(
         block_id="zlp_energy_align",
         title="ZLP Align",
         category="geometry",
-        summary="EELS：零峰校准；含 q 轴的色散信号：逐位置、逐动量点独立寻峰并归零。七点对数二次寻峰 + 非循环插值，保持原维度；寻峰窗须包含零峰，失败谱会标记需复核。",
-        produces_desc="消除逐位置能量漂移，保持原维度",
+        summary="以测得的零峰为新能轴零点，只校正相对能量漂移。含 q 轴时支持逐位置、逐动量点寻峰；寻峰窗须包含实测零峰，失败谱会标记需复核。",
+        produces_desc="以零峰为能轴原点，保持原维度",
         requires_all_axes=["E"],
         params=[
-            ParamSpec("alignment_mode", "校能模式", kind="select", default="auto", options=[
-                {"value": "auto", "label": "含标尺零点时本谱寻峰，否则等待绑定"},
-                {"value": "local", "label": "明确使用本谱寻峰"},
+            ParamSpec("alignment_mode", "校能模式", kind="select", default="local", options=[
+                {"value": "local", "label": "本谱寻峰"},
                 {"value": "binding", "label": "仅使用绑定参考"}]),
             ParamSpec("peak_method", "寻峰与定心方法", kind="select", default="log_quadratic", options=[
                 {"value": "log_quadratic", "label": "七点对数二次寻峰 (默认)"},
                 {"value": "voigt_4d", "label": "Pseudo-Voigt 泊松最大似然 + 4D 解耦 (小会聚角推荐)"},
                 {"value": "voigt_mle", "label": "逐谱 Pseudo-Voigt 泊松最大似然拟合"},
                 {"value": "cross_correlation", "label": "局部谱带互相关 (备用)"}]),
-            ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="只借用参考零峰能量位置，不拟合/缩放其背景；默认空值为本谱寻峰。"),
+            ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="选中时只借用参考零峰能量位置，不拟合/缩放其背景；未选中时按校能模式处理。"),
             ParamSpec("binding_max_shift", "绑定空间搜索范围 (px)", kind="number", default=10, min_val=0, step=1, advanced=True),
             ParamSpec("binding_min_ncc", "绑定最低 HAADF 相关性", kind="number", default=.2, min_val=0, max_val=1, advanced=True),
             ParamSpec("reference_search_lo_pct", "参考寻峰起点 (%)", kind="number", default=0., min_val=0, max_val=100, advanced=True),
             ParamSpec("reference_search_hi_pct", "参考寻峰终点 (%)", kind="number", default=100., min_val=0, max_val=100, advanced=True),
             ParamSpec("search_lo_pct", "寻峰起点 (%)", kind="slider", tier="heavy", default=2.0, min_val=0.0, max_val=60.0, step=1.0),
             ParamSpec("search_hi_pct", "寻峰终点 (%)", kind="slider", tier="heavy", default=35.0, min_val=5.0, max_val=95.0, step=1.0),
-            ParamSpec("rezero_axis", "零峰归零", kind="checkbox", tier="heavy", default=True),
             ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
         ],
         native_input=True, preserve_float32_output=True, compute_fn=_compute_zlp_align,
