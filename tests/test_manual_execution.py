@@ -25,7 +25,8 @@ class ManualExecutionTests(unittest.TestCase):
         self.root = self.graph.add_root_block(item=self.source, apply_import=True).node_id
 
     def add(self, parent, block):
-        return server.api_add_node(server.AddNodeReq(parent_id=parent, block_id=block))['added_node_id']
+        params = {'register_members': False} if block == 'eels_spatial_integrate' else {}
+        return server.api_add_node(server.AddNodeReq(parent_id=parent, block_id=block, params=params))['added_node_id']
 
     def run_node(self, nid):
         return server.api_execute_node(nid)['update']

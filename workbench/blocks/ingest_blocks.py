@@ -8,7 +8,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.large_arrays import empty_output, tiles
-from ..kernels.npy_io import AxisCoord, parse_sidecar_calibrations
+from ..kernels.npy_io import AxisCoord, parse_signal_calibrations
 from ..packet import DataPacket
 from ..import_data import load_signal
 from ..fit_windows import display_params
@@ -62,7 +62,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
         else:
             notes.append("DM4 使用内置标尺，未用同名 JSON 覆盖其坐标")
 
-    axes, coords, extra = parse_sidecar_calibrations(eels_meta, eels_arr.ndim, paired_item.modality)
+    axes, coords, extra = parse_signal_calibrations(eels_meta, eels_arr.shape, paired_item.modality)
     if len(axes) != eels_arr.ndim or not eels_arr.size:
         raise ValueError("所选组合的数据维度不受支持或数组为空，请检查 EELS/HAADF 类型和文件")
     _reject_zero_scale(coords, "EELS")
@@ -84,7 +84,9 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
                 hmeta = json.loads(Path(paired_item.haadf_json).read_text(encoding="utf-8"))
             elif paired_item.haadf_path != paired_item.eels_path:
                 notes.append("HAADF DM4 使用内置标尺，未用同名 JSON 覆盖其坐标")
-        haxes, hcoords, _ = parse_sidecar_calibrations(hmeta, haadf_arr.ndim, "HAADF")
+        haxes, hcoords, hextra = parse_signal_calibrations(hmeta, haadf_arr.shape, "HAADF")
+        if paired_item.modality != 'HAADF' and hextra.get('legacy_figure_sidecar'):
+            notes.append('已匹配旧版 HAADF 导出 JSON，但其中没有标尺数值；当前按像素坐标导入。')
         if len(haxes) != haadf_arr.ndim:
             raise ValueError("HAADF 维度不受支持，请选择正确的图像数据集")
         _reject_zero_scale(hcoords, "HAADF")
@@ -94,18 +96,13 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     # Optional explicit row selection along axis 0 (matching eels-process --rows rule)
     row_idx = _parse_rows_spec(params.get("rows", "all"), eels_arr.shape[0])
     if row_idx is not None and eels_arr.ndim >= 2:
+        old_len = eels_arr.shape[0]
         eels_arr = _select_rows(eels_arr, row_idx)
-        if axes[0] in coords:
-            coords[axes[0]] = AxisCoord(
-                scale=coords[axes[0]].scale,
-                offset=coords[axes[0]].offset + float(row_idx[0]) * coords[axes[0]].scale,
-                unit=coords[axes[0]].unit,
-            )
+        coords[axes[0]] = coords[axes[0]].selected(old_len, row_idx)
         if haadf_arr is not None and haadf_arr.ndim >= 1 and haadf_arr.shape[0] >= int(np.max(row_idx)) + 1:
+            old_len = haadf_arr.shape[0]
             haadf_arr = _select_rows(haadf_arr, row_idx)
-            if haxes:
-                hc = hcoords[haxes[0]]
-                hcoords[haxes[0]] = AxisCoord(hc.scale, hc.offset + float(row_idx[0]) * hc.scale, hc.unit)
+            hcoords[haxes[0]] = hcoords[haxes[0]].selected(old_len, row_idx)
 
     # Manual calibration override if user typed non-zero override dispersion
     override_disp = float(params.get("override_dispersion", 0.0) or 0.0)
@@ -115,18 +112,21 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
             coords["E"].unit = "eV"
 
     warnings = notes
-    if not extra.get("calibrated", False) and override_disp <= 0:
-        warnings.append("未检测到同名 .json 物理标尺，当前以通道/像素 (ch/px) 模式运行")
+    if extra.get('legacy_figure_sidecar'):
+        warnings.append('已匹配旧版导出 JSON，但其中没有标尺数值；如需保留原标尺，请用新版重新导出。')
+    if not extra.get("calibrated", False) and override_disp <= 0 and not extra.get('legacy_figure_sidecar'):
+        warnings.append("未检测到物理标尺，当前以通道/像素 (ch/px) 模式运行")
     elif "E" in coords and coords["E"].unit not in ("eV", "meV"):
         # Spatial calibration alone must not hide an uncalibrated energy axis.
         warnings.append(f"能量轴没有 eV/meV 标尺（当前单位 {coords['E'].unit}）；需要物理能量的积木将拒绝运行")
 
     if haadf_arr is not None:
-        extra["haadf_native_coordinates"] = [hcoords[a].to_dict() for a in haxes]
+        extra["haadf_native_axes"] = haxes
+        extra["haadf_native_coordinates"] = [hcoords[a].calibration() for a in haxes]
         spatial = [a for a in axes if a not in ("E", "q")]
         if tuple(eels_arr.shape[axes.index(a)] for a in spatial) == haadf_arr.shape:
-            extra["haadf_coordinates"] = {a: hcoords[haxes[i]].to_dict() for i, a in enumerate(spatial)}
-            extra["source_spatial_coordinates"] = {a: coords[a].to_dict() for a in spatial}
+            extra["haadf_coordinates"] = {a: hcoords[haxes[i]].calibration() for i, a in enumerate(spatial)}
+            extra["source_spatial_coordinates"] = {a: coords[a].calibration() for a in spatial}
             for a in spatial:
                 hc, ec = extra["haadf_coordinates"][a], coords[a]
                 if hc["unit"] not in ("px", "ch", "frame") and ec.unit not in ("px", "ch", "frame") and (
@@ -140,7 +140,7 @@ def _compute_ingest( _: DataPacket | None, params: dict[str, Any], ctx: dict[str
     return DataPacket(
         sample_id=f"{paired_item.acq_mode}_{paired_item.acq_id}",
         acq_mode=paired_item.acq_mode,
-        modality=paired_item.modality,
+        modality='EELS Image' if 'q' in axes else paired_item.modality,
         kind=kind,
         axes=axes,
         data=eels_arr,
@@ -159,34 +159,28 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
 
     if pkt.haadf is not None and pkt.haadf.ndim >= 1:
         spatial = [ax for ax in pkt.axes if ax not in ("E", "q")]
-        y_ax, x_ax = (spatial[-2:] if len(spatial) >= 2 else ("y", spatial[0] if spatial else "x"))
         image = pkt.haadf[tuple(n // 2 for n in pkt.haadf.shape[:-2])]
-        if image.ndim == 1:
-            image = image[None, :]
-        yv = pkt.axis_values(y_ax) if y_ax in pkt.axes and image.shape[0] == pkt.data.shape[pkt.axes.index(y_ax)] else None
-        xv = pkt.axis_values(x_ax) if x_ax in pkt.axes and image.shape[1] == pkt.data.shape[pkt.axes.index(x_ax)] else None
-        x_label = pkt.axis_label(x_ax) if x_ax in pkt.coords else "X (px)"
-        y_label = pkt.axis_label(y_ax) if y_ax in pkt.coords else "Y (px)"
-        native = pkt.meta.get("haadf_native_coordinates", [])
+        native = pkt.meta.get('haadf_native_coordinates', [])
+        haadf_axes = pkt.meta.get('haadf_native_axes', []) or (spatial if len(spatial) == pkt.haadf.ndim else [])
+        display = haadf_axes[-image.ndim:] or (['y', 'x'] if image.ndim == 2 else ['x'])
         if native:
-            xc = native[-1]; yc = native[-2] if len(native) >= 2 else dict(offset=0., scale=1., unit="px")
-            xv = xc["offset"] + np.arange(image.shape[1]) * xc["scale"]
-            yv = yc["offset"] + np.arange(image.shape[0]) * yc["scale"]
-            x_label, y_label = f"空间 X ({xc['unit']})", f"空间 Y ({yc['unit']})"
-        figs.append(
-            make_image_figure(
-                image,
-                slot_id="raw_haadf",
-                title=f"{'HAADF' if pkt.modality == 'HAADF' else '同谱 HAADF'} ({pkt.sample_id})",
-                x_vals=xv,
-                y_vals=yv,
-                x_label=x_label,
-                y_label=y_label,
-                cmap=cmap,
-                percentile=pct,
-                local_origin=True,
-            )
-        )
+            cal = [AxisCoord(**c) for c in native[-image.ndim:]]
+        else:
+            cal = [pkt.coords.get(a, AxisCoord(unit='px')) if a in pkt.axes and n == pkt.data.shape[pkt.axes.index(a)]
+                   else AxisCoord(unit='px') for a, n in zip(display, image.shape)]
+        if image.ndim == 1:
+            display = ['y' if display[0] != 'y' else 'x', *display]
+            cal = [AxisCoord(unit='px'), *cal]
+            image = image[None, :]
+        yc, xc = cal
+        fig = make_image_figure(image, slot_id='raw_haadf', export_name='HAADF',
+            title=f"{'HAADF' if pkt.modality == 'HAADF' else '同谱 HAADF'} ({pkt.sample_id})",
+            x_vals=xc.values(image.shape[1]), y_vals=yc.values(image.shape[0]),
+            x_label=f'空间 {display[1].upper()} ({xc.unit})', y_label=f'空间 {display[0].upper()} ({yc.unit})',
+            cmap=cmap, percentile=pct, local_origin=True)
+        if fig.data_arrays:
+            fig.data_description['signal'] = {'axes': display, 'calibrations': [c.calibration() for c in cal]}
+        figs.append(fig)
 
     indices = {a: i for a, i in select_indices(pkt, {}).items() if a != "q"}
     if "q" in pkt.axes and "E" in pkt.axes:
@@ -197,6 +191,7 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
             make_image_figure(
                 eq_map,
                 slot_id="raw_eq_preview",
+                export_name="局部_EELS",
                 title=f"局部动量-能量谱像 ({pkt.sample_id} · {indices})",
                 x_vals=pkt.axis_values("E"),
                 y_vals=pkt.axis_values("q"),
@@ -215,6 +210,7 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
                 e_vals,
                 {"局部原始 EELS": point_spec},
                 slot_id="raw_local_eels",
+                export_name="局部_EELS",
                 title=f"局部原始 EELS ({pkt.sample_id} · {indices})",
                 e_label=pkt.axis_label("E"),
             )
@@ -236,7 +232,7 @@ register_block(
         block_id="ingest_synchronized",
         title="同步采集配对导入",
         category="ingest",
-        summary="按三类统一命名正则自动配对 EELS / EELS Image + 同号 HAADF + 同名 .json 标尺",
+        summary="按采集编号配对同步原始数据，也可按角色复用工作台导出的 NPY 和同名 JSON。",
         produces_desc="输出命名语义轴数据包 [y,x,E] 或 [z,q,E]",
         is_root=True,
         params=display_params(fitting=False) + [

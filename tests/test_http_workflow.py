@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import zipfile
 
@@ -75,7 +75,7 @@ class WorkflowHTTPTests(unittest.TestCase):
             source = next(iter(self.engine.datasets.values()))
             root = graph.add_root_block(item=source, apply_import=True).node_id
             current = graph.add_child_block(root, 'haadf_row_align').node_id
-            child = graph.add_child_block(current, 'eels_spatial_integrate').node_id
+            child = graph.add_child_block(current, 'eels_spatial_integrate', {'register_members': False}).node_id
             graph.execute_subtree(child)
             with patch.object(self.module, 'engine', graph):
                 with patch.object(graph, '_evaluate', side_effect=AssertionError('HTTP replacement must not compute')):
@@ -98,11 +98,62 @@ class WorkflowHTTPTests(unittest.TestCase):
                 update = self.request(f'/api/nodes/{child}/execute', {})['update']
                 self.assertEqual(update['recomputed_nodes'], [current, child])  # reuse the unsealed import
 
+    def test_live_block_pause_cancel_and_atomic_publication(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from workbench.block_spec import BLOCK_REGISTRY
+        from workbench.fit_jobs import fit_checkpoint
+
+        with tempfile.TemporaryDirectory() as directory:
+            graph = WorkbenchEngine(directory, manual_execution=True)
+            root = graph.add_root_block(item=next(iter(self.engine.datasets.values())), apply_import=True).node_id
+            align = graph.add_child_block(root, 'haadf_row_align').node_id
+            graph.execute_subtree(align)
+            path = f'/api/nodes/{align}'
+            definition = BLOCK_REGISTRY['haadf_row_align']
+            original = definition.compute_fn
+            with patch.object(self.module, 'engine', graph), ThreadPoolExecutor(1) as pool:
+                for outcome, shift in [('cancel', 4), ('conflict', 5), ('resume', 6)]:
+                    self.request(path + '/params', {'params': {'max_shift': shift}}, 'PATCH')
+                    published = graph.cached_results[align]
+                    entered, proceed = threading.Event(), threading.Event()
+                    def gated(*args):
+                        entered.set()
+                        if not proceed.wait(5):
+                            raise TimeoutError('test gate')
+                        fit_checkpoint()
+                        return original(*args)
+                    token = self.request(path + '/fit-jobs', {})['token']
+                    def control(action, seq):
+                        self.request(f'{path}/fit-jobs/{token}', dict(action=action, sequence=seq))
+                    with patch.object(definition, 'compute_fn', side_effect=gated) as compute:
+                        task = pool.submit(self.request, path + '/execute', {'job': token})
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            control('pause', 2); proceed.set(); control('resume', 1)
+                            preview = self.request(path + '/spectrum', {})
+                            self.assertIn('indices', preview)
+                            self.assertFalse(task.done())
+                            self.assertIs(graph.cached_results[align], published)
+                            if outcome != 'resume':
+                                self.request(path + '/params', {'params': {'max_shift': 7}}, 'PATCH')
+                            control('cancel' if outcome == 'cancel' else 'resume', 3)
+                            response = task.result(10)
+                            self.assertEqual(compute.call_count, 1)
+                            if outcome == 'resume':
+                                self.assertEqual(response['update']['recomputed_nodes'], [align])
+                                self.assertEqual(graph.nodes[align].published_params['max_shift'], shift)
+                            else:
+                                self.assertEqual(response, {'cancelled' if outcome == 'cancel' else 'superseded': True})
+                                self.assertIs(graph.cached_results[align], published)
+                                self.assertIn(align, graph.dirty_nodes)
+                        finally:
+                            proceed.set(); control('cancel', 4)
+
     def test_open_ended_play_then_manual_replay_and_release_over_http(self):
         with tempfile.TemporaryDirectory() as directory:
             g = WorkbenchEngine(directory, manual_execution=True)
             root = g.add_root_block(item=next(iter(self.engine.datasets.values())), apply_import=True).node_id
-            leaf = g.add_child_block(root, 'eels_spatial_integrate').node_id
+            leaf = g.add_child_block(root, 'eels_spatial_integrate', {'register_members': False}).node_id
             g.toggle_figure_check(leaf,'integrated_eels_1d',True,target='data')
             with patch.object(self.module, 'engine', g):
                 with zipfile.ZipFile(io.BytesIO(self.request('/api/play', {}, binary=True))) as z:
@@ -290,7 +341,8 @@ class WorkflowHTTPTests(unittest.TestCase):
                 with urlopen(self.origin + url + "?format=" + fmt, timeout=60) as response:
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     self.assertIn("application/zip", response.headers["Content-Type"])
-                    self.assertIn(f"EELS_Figure_{fmt}.zip", response.headers["Content-Disposition"])
+                    self.assertEqual(response.headers["Content-Disposition"],
+                                     "attachment; filename*=utf-8\x27\x27" + quote("同步采集配对导入-HAADF.zip"))
                     payload = response.read()
                 with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                     sidecars = [name for name in archive.namelist() if name.endswith(".json")]
@@ -330,6 +382,80 @@ class WorkflowHTTPTests(unittest.TestCase):
         finally:
             self.engine.load_recipe_dict(recipe)
 
+    def test_zlp_zip_npy_and_json_reimport_as_paired_signals_over_http(self):
+        from workbench.kernels.npy_io import PairedAcquisitionItem
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            session = root / 'session'
+            session.mkdir()
+            graph = WorkbenchEngine(root)
+            eels, haadf = root / 'input.npy', root / 'haadf.npy'
+            eels_json, haadf_json = eels.with_suffix('.json'), haadf.with_suffix('.json')
+            energy = np.arange(48) * .1 - 1.5
+            shift = np.linspace(.1, .28, 12).reshape(2, 3, 2, 1)
+            data = 1 + 2000 * np.exp(-((energy + shift) / .28) ** 2)
+            np.save(eels, data)
+            np.save(haadf, np.arange(6, dtype=np.uint16).reshape(2, 3))
+            spatial = [{'scale': -.5, 'offset': 2, 'units': 'nm'}, {'scale': .25, 'offset': -1, 'units': 'nm'}]
+            haadf_json.write_text(json.dumps({'dimensional_calibrations': spatial}), encoding='utf-8')
+            eels_json.write_text(json.dumps({'dimensional_calibrations': spatial + [
+                {'scale': .2, 'offset': -.2, 'units': '1/nm'}, {'scale': .1, 'offset': -1.5, 'units': 'eV'}]}),
+                encoding='utf-8')
+            item = PairedAcquisitionItem('test_zlp_exports', 'Acquire', '0', 'EELS Image', eels, eels_json, haadf, haadf_json)
+            graph.register_datasets([item])
+            graph.set_dataset(item)
+            graph.load_recipe_dict({'nodes': [
+                {'node_id': 'source', 'block_id': 'ingest_synchronized', 'parent_id': None},
+                {'node_id': 'aligned', 'block_id': 'zlp_energy_align', 'parent_id': 'source'}]})
+            aligned = graph.cached_packets['aligned']
+            files = {}
+            with patch.multiple(self.module, engine=graph, DATA_DIR=session, IMPORT_QUEUE=None):
+                for kind in ('EELS', 'HAADF'):
+                    stem = 'ZLP_Align-' + kind
+                    url = self.origin + f'/api/nodes/aligned/figures/linked_{kind.lower()}/export?format=npy'
+                    with urlopen(url, timeout=30) as response:
+                        self.assertEqual(response.headers['Content-Disposition'], f'attachment; filename="{stem}.zip"')
+                        payload = response.read()
+                    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                        # Only upload the two same-stem members, not auxiliary coordinate arrays.
+                        for ext in ('npy', 'json'):
+                            name = f'{stem}.{ext}'
+                            upload_name = name if kind == 'EELS' else f'Detector reference.{ext}'
+                            files[upload_name] = archive.read(name)
+                files['Manually renamed calibration.json'] = files['Detector reference.json']
+
+                boundary = 'workbench-paired-export-boundary'
+                parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{name}"\r\n'
+                         f'Content-Type: application/octet-stream\r\n\r\n'.encode() + payload + b'\r\n'
+                         for name, payload in files.items()]
+                req = Request(self.origin + '/api/upload-files', data=b''.join(parts) + f'--{boundary}--\r\n'.encode(),
+                              headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                with urlopen(req, timeout=30) as response:
+                    self.assertEqual(set(json.load(response)['saved']), set(files))
+
+                selection = {'combination': 'paired', 'files': {'eels': 'ZLP_Align-EELS.npy', 'haadf': 'Detector reference.npy'},
+                             'allow_uncalibrated': False}
+                resolved = self.request('/api/imports/resolve', selection)
+                self.assertTrue(resolved['complete'])
+                self.assertEqual(resolved['files']['eels_json'], 'ZLP_Align-EELS.json')
+                self.assertEqual(resolved['files']['haadf_json'], 'Detector reference.json')
+                # Explicit roles also allow a deliberately renamed calibration file.
+                selection['files']['haadf_json'] = 'Manually renamed calibration.json'
+                applied = self.request('/api/imports/apply', selection)
+                reused = graph.cached_packets[applied['node_id']]
+                self.assertEqual(reused.axes, aligned.axes)
+                self.assertEqual(reused.modality, 'EELS Image')
+                self.assertEqual(reused.coords, aligned.coords)
+                np.testing.assert_array_equal(reused.data, aligned.data)
+                np.testing.assert_array_equal(reused.haadf, aligned.haadf)
+                self.assertTrue(np.isnan(reused.data).any())  # non-wrapping alignment edges
+                self.assertEqual(reused.meta['haadf_coordinates'], aligned.meta['haadf_coordinates'])
+                linked = self.request(f"/api/nodes/{applied['node_id']}/spectrum", {'y': 1, 'x': 1})
+                self.assertIsNotNone(linked['haadf'])
+                self.assertIsNotNone(linked['eq_map'])
+                self.assertFalse(reused.warnings)
+
     def test_local_spectrum_endpoint_and_absolute_background_windows(self):
         recipe = self.engine.export_recipe_dict()
         try:
@@ -360,7 +486,11 @@ class WorkflowHTTPTests(unittest.TestCase):
                                  ('linked_residual', {'data': out.data})]:
                 payload = self.request(f'/api/nodes/{nid}/figures/{slot}/export?format=npy', binary=True)
                 with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-                    meta = json.loads(archive.read(f'{nid}_{slot}.json'))
+                    sidecars = [name for name in archive.namelist() if name.endswith('.json')]
+                    self.assertEqual(len(sidecars), 1)
+                    meta = json.loads(archive.read(sidecars[0]))
+                    self.assertEqual(meta['slot_id'], slot)
+                    self.assertEqual(meta['context']['node_id'], nid)
                     for key, expected in arrays.items():
                         actual = np.load(io.BytesIO(archive.read(meta['arrays'][key]['npy_file'])))
                         np.testing.assert_array_equal(actual, expected)
@@ -611,7 +741,8 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertEqual(len(applied['state']['nodes']), 1)
                 self.assertEqual(applied['state']['nodes'][0]['energy_axis'],
                                  {'native': 'meV', 'display': 'meV', 'channel_step': 1.})
-                child = self.request('/api/nodes', {'parent_id': root, 'block_id': 'eels_spatial_integrate'})['added_node_id']
+                child = self.request('/api/nodes', {'parent_id': root, 'block_id': 'eels_spatial_integrate',
+                                                    'params': {'register_members': False}})['added_node_id']
                 fit_response = self.request('/api/nodes', {'parent_id': root, 'block_id': 'zlp_exppoly2',
                     'params': {'primary_windows': [[-60., -20.], [20., 60.]]}})
                 fit = fit_response['added_node_id']
@@ -703,7 +834,7 @@ class WorkflowHTTPTests(unittest.TestCase):
             isolated = WorkbenchEngine(folder)
             root = isolated.add_root_block(item=scan_synchronized_directory(folder)[0])
             fit = isolated.add_child_block(root.node_id, 'zlp_toolbox_pearson', {'window_mode':'manual'}).node_id
-            child = isolated.add_child_block(fit, 'eels_spatial_integrate').node_id
+            child = isolated.add_child_block(fit, 'eels_spatial_integrate', {'register_members': False}).node_id
             path = f'/api/nodes/{fit}'
             original_fit = PreparedProfile.fit
             with patch.object(self.module, 'engine', isolated), ThreadPoolExecutor(1) as pool:
@@ -773,7 +904,8 @@ class WorkflowHTTPTests(unittest.TestCase):
             root = isolated.add_root_block(item=scan_synchronized_directory(folder)[0])
             with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, ROOT_DIR=Path(temporary)):
                 fit = self.request('/api/nodes', {'parent_id': root.node_id, 'block_id': 'pearson_background'})['added_node_id']
-                child = self.request('/api/nodes', {'parent_id': fit, 'block_id': 'eels_spatial_integrate'})['added_node_id']
+                child = self.request('/api/nodes', {'parent_id': fit, 'block_id': 'eels_spatial_integrate',
+                                                    'params': {'register_members': False}})['added_node_id']
                 packet = isolated.cached_packets[fit]
                 point = {a: 0 for a in packet.axes if a != 'E'}
                 for windows in ([[-35., -8.], [12., 40.]], [[-25., -5.], [15., 35.]]):
@@ -951,7 +1083,12 @@ class WorkflowHTTPTests(unittest.TestCase):
                 selection = dict(combination='eels',files={'eels':filename},allow_uncalibrated=True)
                 root = self.request('/api/imports/apply',selection)['node_id']
                 selection['node_id'] = root
-                cp = self.request('/api/nodes',dict(parent_id=root,block_id='eels_spatial_integrate'))['added_node_id']
+                added = self.request('/api/nodes', dict(parent_id=root, block_id='eels_spatial_integrate'))
+                cp = added['added_node_id']
+                created = next(n for n in added['state']['nodes'] if n['node_id'] == cp)
+                self.assertIs(created['params_values']['register_members'], True)
+                self.assertEqual(next(p for p in created['params_schema'] if p['name'] == 'zlp_method')['kind'], 'select')
+                self.request(f'/api/nodes/{cp}/params', {'params': {'register_members': False}}, method='PATCH')
                 self.request(f'/api/nodes/{cp}/execute',{})
                 size_url = f'/api/nodes/{cp}/figures/integrated_eels_1d'
                 self.assertEqual(self.request(size_url+'/image-size')['bytes'],len(self.request(size_url+'/export?format=png',binary=True)))
@@ -1012,7 +1149,8 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.request("/api/roots", {"block_id": "eels_spatial_integrate"})
             self.assertEqual(error.exception.code, 400)
             error.exception.close()
-            integral = self.request("/api/nodes", {"parent_id": extra_id, "block_id": "eels_spatial_integrate"})["added_node_id"]
+            integral = self.request("/api/nodes", {"parent_id": extra_id, "block_id": "eels_spatial_integrate",
+                                                    "params": {"register_members": False}})["added_node_id"]
             main_integral = next(n for n in selected["nodes"] if n["block_id"] == "eels_spatial_integrate")["node_id"]
             comp = self.request("/api/nodes", {"parent_id": main_integral, "block_id": "cross_branch_compare",
                                                 "params": {"ref_node_ids": [integral]}})["added_node_id"]
@@ -1083,7 +1221,8 @@ class WorkflowHTTPTests(unittest.TestCase):
         for category in ("geometry", "integrate", "partition"):
             self.assertEqual(boot["categories"][category]["label"], "图像处理")
         self.assertNotIn("partition_area", [block["block_id"] for block in catalog["blocks"]])
-        added = self.request("/api/nodes", {"parent_id": areas[0]["node_id"], "block_id": "eels_spatial_integrate"})
+        added = self.request("/api/nodes", {"parent_id": areas[0]["node_id"], "block_id": "eels_spatial_integrate",
+                                            "params": {"register_members": False}})
         nid = added["added_node_id"]
         changed = self.request(f"/api/nodes/{nid}/params", {"params": {"axes": ["x", "E"]}}, method="PATCH")
         result = next(n for n in changed["state"]["nodes"] if n["node_id"] == nid)
@@ -1119,7 +1258,8 @@ class WorkflowHTTPTests(unittest.TestCase):
         raised.exception.close()
         self.assertEqual(self.request("/api/bootstrap")["state"], before)
         inserted = self.request("/api/edges/insert", {"parent_id": areas[1]["node_id"], "child_id": comp_id,
-                                                    "edge_kind": "reference", "block_id": "eels_spatial_integrate"})
+                                                    "edge_kind": "reference", "block_id": "eels_spatial_integrate",
+                                                    "params": {"register_members": False}})
         insert_id = inserted["added_node_id"]
         updated = next(n for n in inserted["state"]["nodes"] if n["node_id"] == comp_id)
         self.assertIn(insert_id, updated["input_ids"])
@@ -1144,7 +1284,8 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.request(f"/api/nodes/{sink['added_node_id']}/params", {"params": {
             "figure_keys": [f"{root['node_id']}::{root['figures'][0]['slot_id']}"]}}, method="PATCH")
         # Route/export contract on a small pooled synthetic spectrum, not physical ZLP validation.
-        pooled = self.request("/api/nodes", {"parent_id": root["node_id"], "block_id": "eels_spatial_integrate"})["added_node_id"]
+        pooled = self.request("/api/nodes", {"parent_id": root["node_id"], "block_id": "eels_spatial_integrate",
+                                            "params": {"register_members": False}})["added_node_id"]
         draft = self.request("/api/nodes", {"parent_id": pooled, "block_id": "zlp_exppoly2"})
         zlp = draft["added_node_id"]
         view = next(n for n in draft["state"]["nodes"] if n["node_id"] == zlp)

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from workbench.fit_jobs import fit_checkpoint
+
 from workbench.block_spec import BlockDefinition, ParamSpec
 from workbench.fit_windows import energy_mev
 from workbench.kernels.vacuum_background import strict_interp
@@ -162,6 +164,7 @@ def compute(pkt, params, ctx):
         windows = [(0, nq)] + ([(i, i + width) for i in starts] if width < nq else [])
         rows = []
         for idx, (start, stop) in enumerate(windows):
+            fit_checkpoint()
             row, y, model = _fit(energy, baseline if idx == 0 else integrate(start, stop), x,
                                  gain_mask, noise_mask, pairs, min_noise, shift)
             rows.append(dict(q_first=start + 1, q_last=stop, **row))  # MATLAB-style inclusive channels

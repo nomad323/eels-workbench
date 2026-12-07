@@ -8,7 +8,7 @@ import numpy as np
 from scipy.io import loadmat
 
 from workbench.figure_data_export import write_figure_data
-from workbench.kernels.npy_io import AxisCoord
+from workbench.kernels.npy_io import AxisCoord, parse_signal_calibrations
 from workbench.linked_output import EELS, FIT, FIT_BLOCKS, HAADF, RESIDUAL, make_export, slots
 from workbench.packet import DataPacket
 
@@ -19,7 +19,7 @@ class LinkedOutputTests(unittest.TestCase):
         a = np.arange(2*3*4*5*6,dtype=float).reshape(2,3,4,5,6)
         a[:,0,0] = np.nan
         self.pkt = DataPacket('synthetic',axes=['E','t','y','x','q'],data=a.transpose(4,0,1,2,3),
-            haadf=a[:,:,:,0,0],coords={'x':AxisCoord(-2.,13.,'nm'),'E':AxisCoord(.1,1.,'eV')})
+            haadf=a[:,:,:,0,0],coords={'x':AxisCoord(-2.,13.,'nm', (0, 1, 3, 4)),'E':AxisCoord(.1,1.,'eV')})
 
     def test_whole_field_roundtrips_all_formats_without_using_cursor_or_copy(self):
         pkt = self.pkt
@@ -38,7 +38,23 @@ class LinkedOutputTests(unittest.TestCase):
             info=meta['arrays']['data']; start=info['txt_data_start_line']; n=info['txt_rows']
             lines=z.read('area.txt').decode().splitlines()
             np.testing.assert_array_equal(np.loadtxt(lines[start:start+n]).reshape(info['shape']),pkt.data)
-            np.testing.assert_array_equal(np.load(io.BytesIO(z.read('area__axis_x.npy'))),[13,11,9,7])
+            np.testing.assert_array_equal(np.load(io.BytesIO(z.read('area__axis_x.npy'))),[13,11,7,5])
+            axes, coords, extra = parse_signal_calibrations(meta, actual.shape, 'EELS')
+            self.assertEqual(axes, pkt.axes)
+            self.assertTrue(extra['calibrated'])
+            for a in pkt.axes:
+                np.testing.assert_array_equal(coords[a].values(actual.shape[axes.index(a)]), pkt.axis_values(a))
+            with self.assertRaisesRegex(ValueError, '文件角色'):
+                parse_signal_calibrations(meta, actual.shape, 'HAADF')
+            with self.assertRaisesRegex(ValueError, '主数组形状'):
+                parse_signal_calibrations(meta, (1,) + actual.shape[1:], 'EELS')
+
+            # Previously downloaded archives had named axes but no inline physical coordinates.
+            del meta['description']['signal']
+            axes, coords, extra = parse_signal_calibrations(meta, actual.shape, 'EELS')
+            self.assertEqual(axes, pkt.axes)
+            self.assertEqual(coords['E'].unit, 'ch')
+            self.assertTrue(extra['legacy_figure_sidecar'])
 
     def test_fit_exports_keep_selected_q_for_images_but_all_named_axes_for_data(self):
         raw = self.pkt

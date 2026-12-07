@@ -86,6 +86,21 @@ class DirectoryQueueTests(unittest.TestCase):
         result = self.cache.resolve(manual["group_id"], {"eels": "arbitrary.npy", "eels_json": "calibration.json"})
         self.assertTrue(result["complete"])
 
+    def test_manual_directory_group_can_pair_a_renamed_companion_without_guessing(self):
+        eels, haadf = "Sequence Synchronized EELS 129", "Renamed detector"
+        self.stage("run", eels + ".npy", eels + ".json", haadf + ".npy", haadf + ".JSON")
+        groups = self.cache.summary("paired")["groups"]
+        manual = next(g for g in groups if not g["acq_id"])
+        numbered = next(g for g in groups if g["acq_id"])
+        self.assertFalse(manual["selection"]["complete"])
+        self.assertFalse(numbered["selection"]["complete"])
+        self.assertNotIn(haadf + ".npy", numbered["selection"]["available"])
+        resolved = self.cache.resolve(manual["group_id"], {"eels": eels + ".npy", "haadf": haadf + ".npy"},
+                                      allow_uncalibrated=False)
+        self.assertTrue(resolved["complete"])
+        self.assertEqual(resolved["files"]["eels_json"], eels + ".json")
+        self.assertEqual(resolved["files"]["haadf_json"], haadf + ".JSON")
+
     def test_switching_the_data_file_does_not_keep_the_previous_sidecar(self):
         self.stage("run", "coreloss.npy", "coreloss.json", "lowloss.npy", "lowloss.json", "bare.npy", "shared.json")
         group, = self.cache.summary("eels")["groups"]

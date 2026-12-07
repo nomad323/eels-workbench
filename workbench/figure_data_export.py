@@ -22,7 +22,9 @@ DATA_FORMATS = {"mat", "txt", "npy"}
 
 
 def safe_name(value):
-    return "".join(c if c.isalnum() or c in "_-" else "_" for c in str(value)).strip("_") or "figure"
+    # Bound UTF-8 byte length for both the download and its auxiliary ZIP members.
+    cleaned = re.sub(r"[^\w-]+", "_", str(value)).strip("_-")
+    return cleaned.encode("utf-8")[:80].decode("utf-8", errors="ignore").rstrip("_-") or "figure"
 
 
 def figure_context(engine, node_id, result, *, dataset=None, root_datasets=None):
@@ -138,9 +140,9 @@ def write_figure_data(archive, stem, figure, formats, context):
 def _get_figure(engine, node_id, slot, fmt, indices=None):
     node = engine.nodes[node_id]
     if engine.manual_execution and node_id in engine.dirty_nodes:
-        raise ValueError('当前图件尚未按最新设置执行，请先点击 ▶')
+        raise ValueError('当前图件尚未按最新设置执行，请等当前块完成自动更新')
     if engine.manual_execution and (node_id != engine.export_node or node_id not in engine.cached_results):
-        raise ValueError('已进入下一步或结果已释放；勾选仅用于保存流程，请重新执行此块后导出')
+        raise ValueError('已进入下一步或结果已释放；请重新选中此块，等自动更新后导出')
     result = engine.cached_results[node_id]
     if slot in linked_output.slots(node.block_id, result.packet):
         return linked_output.make_export(node.block_id,result.packet,node.params,slot,{fmt},indices,
@@ -169,8 +171,8 @@ def build_figure_data_export(engine, node_id, slot_id, data_format, *, destinati
     with engine._lock:
         figure = _get_figure(engine,node_id,slot_id,data_format,indices)
         context = figure_context(engine, node_id, engine.cached_results[node_id])
-        stem = f"{safe_name(node_id)}_{safe_name(slot_id)}"
+        stem = f"{safe_name(context['block_title'])}-{safe_name(figure.export_name or figure.title or slot_id)}"
         buf = io.BytesIO() if destination is None else destination
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
             write_figure_data(archive, stem, figure, {data_format}, context)
-        return buf.getvalue() if destination is None else None
+        return buf.getvalue() if destination is None else f"{stem}.zip"

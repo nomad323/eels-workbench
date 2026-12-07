@@ -126,6 +126,7 @@ class ClearWorkflowReq(BaseModel):
 
 
 class ExecutionReq(BaseModel):
+    job: str | None = None
     priority: list[str] = Field(default_factory=list)
 
 
@@ -555,9 +556,17 @@ def api_release_node(node_id: str):
 @app.post("/api/nodes/{node_id}/execute")
 def api_execute_node(node_id: str, req: ExecutionReq | None = None):
     try:
+        if req and req.job is not None:
+            with fit_jobs.claim(node_id, req.job) as job:
+                result = engine.live_execute(node_id, job)
+            if 'state' in result:
+                reclaim_checkpoint_uploads()
+            return result
         update = engine.execute_subtree(node_id, priority=req.priority if req else ())
         reclaim_checkpoint_uploads()
         return {"update": update, "state": engine.serialize_state()}
+    except FitCancelled:
+        return {'cancelled': True}
     except (ValueError, KeyError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -807,8 +816,8 @@ def api_export_figure_data(node_id: str, slot_id: str, format: str = "mat", indi
                             headers={"Content-Disposition": f'attachment; filename="EELS_Figure.{format}"'})
         with tempfile.NamedTemporaryFile(dir=session_directory(), prefix=".figure-", suffix=".tmp", delete=False) as fp:
             path = Path(fp.name)
-            build_figure_data_export(engine, node_id, slot_id, format, destination=fp, indices=point)
-        return _SessionDownload(path, media_type="application/zip", filename=f"EELS_Figure_{format}.zip")
+            filename = build_figure_data_export(engine, node_id, slot_id, format, destination=fp, indices=point)
+        return _SessionDownload(path, media_type="application/zip", filename=filename)
     except Exception as exc:
         if path is not None:
             path.unlink(missing_ok=True)

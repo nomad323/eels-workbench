@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..fit_jobs import fit_checkpoint
+
 
 def _integer_overlap(shape, dy, dx):
     ny, nx = shape[:2]
@@ -80,6 +82,7 @@ def highpass(a: np.ndarray, valid: np.ndarray, radius: int = 2) -> np.ndarray:
     accum = np.zeros(a.shape, dtype=np.float64)
     count = np.zeros(a.shape, dtype=np.float64)
     for dy in range(-radius, radius + 1):
+        fit_checkpoint()
         for dx in range(-radius, radius + 1):
             overlap = _integer_overlap(a.shape, dy, dx)
             if overlap is not None:
@@ -327,6 +330,7 @@ def estimate_row_shifts_1d(
     # Detrend each row gently to emphasize structural gradients/interfaces
     detrended = np.full_like(img, np.nan)
     for y in range(ny):
+        fit_checkpoint()
         row = img[y]
         finite = np.isfinite(row)
         if np.count_nonzero(finite) < 4:
@@ -372,11 +376,13 @@ def estimate_row_shifts_1d(
         supported = np.isfinite(detrended).any(axis=0)
         ref_prof[supported] = np.nanmedian(detrended[:,supported],axis=0)
         for y in range(ny):
+            fit_checkpoint()
             shifts[y] = best_1d_shift(ref_prof, detrended[y])
     else:
         # Neighbor-chained relative shift with zero-mean drift removal so straight vertical features stay vertical
         rel = np.zeros(ny, dtype=np.float64)
         for y in range(1, ny):
+            fit_checkpoint()
             rel[y] = best_1d_shift(detrended[y - 1], detrended[y]) * damping
         cum = np.cumsum(rel)
         # Remove linear shear trend only if minimal, keep zero-median centering

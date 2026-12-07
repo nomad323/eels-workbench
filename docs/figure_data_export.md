@@ -3,13 +3,13 @@
 ## 使用
 
 1. 选中节点，在目标图件旁找到一对独立入口：**导出图片**、**导出数据**。PPT 勾选及页码也在该图旁，不在参数栏/折叠框中。
-2. 点击按钮立即下载，不要求添加终点或勾选，也不会改变流程勾选。默认图片 PNG、数据 NPY；按钮不写格式或“+ JSON”。图片直接下载，数据仍以 ZIP 附同名 `.json`。
+2. 点击按钮立即下载，不要求添加终点或勾选，也不会改变流程勾选。默认图片 PNG、数据 NPY；按钮不写格式或“+ JSON”。图片直接下载；单图数据 ZIP 用「块名-短图名」，空格换成下划线，例如 `ZLP_Align-EELS.zip`，内含同名主数组和 `.json`。Play 的多图包命名和目录不变。
 3. 格式只在积木树工具栏的 **导出设置** 中选择：图片 PNG/SVG，数据 NPY/MAT/TXT；即时下载与终点流程共用，随自动线保存。
 4. 图片、数据、PPT 的 checkbox 分别控制 **末尾自动导出**，不触发即时下载。PPT 页码不会替图片/数据作选择。
 
 新终点由 Play 按这三个独立勾选收集输出，文件名与 current/batch 范围保留；不勾选数据就不输出其数据文件/JSON，不勾选图片也不会因勾选数据而生成图片。增加终点或调整参数本身不写导出文件。旧配方的显式终点格式/图件选择仍可载入，使用新式勾选或修改全局设置后切换为独立选择契约；不改写原配方文件。
 
-下载前等待已有参数写入，并提交待应用的拟合窗口和显示参数。失败时提示错误，不下载旧结果冒充成功。导出的是**节点图件**：只改变 HAADF 拖点位置的临时局部查看器不会改变节点导出图件；图旁控制对应其上方的节点图件，须与辅助的临时局部查看器区别。
+下载前等待已有参数写入；若结果仍待更新，则须等当前块自动计算完成。失败时提示错误，不下载旧结果冒充成功。导出的是**节点图件**：只改变 HAADF 拖点位置的临时局部查看器不会改变节点导出图件；图旁控制对应其上方的节点图件，须与辅助的临时局部查看器区别。
 
 ## 导出对象与科学边界
 
@@ -64,6 +64,12 @@ import numpy as np
 a = np.load('node_slot.npy', allow_pickle=False)
 ```
 
+### 用 NPY + JSON 复用 EELS / HAADF
+
+解压后只需上传主 `.npy` 和同名 `.json`，无需上传 `__axis_*.npy` 等辅助文件。上传目录后，非采集规范命名可从手动组分别选 EELS 和 HAADF；也可直接使用导入块中各角色的上传按钮。改名不影响联动：EELS 和 HAADF 不必有相同的前缀或编号，JSON 改为不同文件名时手动指定即可。不要把 `__变量名.npy` 当作主数组。
+
+联动 EELS（含拟合图的主谱、残差）、HAADF 与一维积分谱可复用。新版 JSON 的 `description.signal` 记录主数组的 `axes` 及同序 `calibrations`（`scale`、`offset`、`unit` 和有缺口时的 `indices`），随主数组还原，不猜测维序或物理标尺。例如 `(t,y,x,q,E)` 叠谱输出 `(y,x,q,E)`，回导后仍是 `(y,x,q,E)`，不会把 `q` 或空间轴猜成 `t`。旧版可识别的导出 JSON 若只有轴名没有标尺数值，仍能配对，导入会提示以通道/像素标尺使用；需物理标尺时用新版重新导出。只复用主数组，不会重建流程、合入 `background`、掩膜或把当前帧的 HAADF 变成逐帧堆栈，也不替代物理配准检查。
+
 ### JSON
 
 Schema 为 `eels-figure-data-v1`，包含：图件 ID/名称、变量 shape/dtype/文件映射、曲线原名、坐标标签与可确认的单位、显示变换、节点参数、工作流、逐起点来源、样品、provenance、状态和警告。未声明的单位为 `null`，不猜测。JSON 中非有限元数据转为 `null`，但数值文件内的 NaN/Inf 原样保留。不会把可能含大数组的 `packet.meta` 塞入 JSON。
@@ -75,7 +81,7 @@ Schema 为 `eels-figure-data-v1`，包含：图件 ID/名称、变量 shape/dtyp
 - `GET /api/nodes/{node_id}/figures/{slot_id}/export?format=mat|txt|npy`：读取当前已提交图件，不要求 PPT 勾选。未知节点/图件返回 404，无效格式或无数值数据返回 400。
 - 同一路径的 `format=png|svg` 直接返回当前已提交图件图片；即时下载不改变任何勾选。`PATCH /api/export/settings` 更新全局格式，`check-figure` 的 target=ppt/image/data 分别更新独立勾选；旧 API 不带 target 时保留旧行为。
 - 数据 HTTP 与 Play 都先在会话临时目录构建完整 ZIP，失败/下载结束清理临时文件，API 返回 `Cache-Control: no-store`；不写项目结果、不改实验源文件。正常下载/失败清理已有测试；强杀进程仍不承诺清理。
-- 自定义块使用三个标准绘图 helper 即自动支持数值导出；自行创建、没有 `data_arrays` 的 `RenderedFigure` 不从图片反推数据，单图的数据按钮禁用（图片按钮不受影响），终点数值导出明确报错。
+- 自定义块用 `export_name` 指定短图名（如 `EELS` / `HAADF` / `能量漂移`），不重复块名、样品和位置。三个标准绘图 helper 自动支持数值导出；如需复用主信号，只有实际对应命名轴的主数组才在 `data_description` 声明 `signal`。自行创建、没有 `data_arrays` 的 `RenderedFigure` 不从图片反推数据，单图的数据按钮禁用（图片按钮不受影响），终点数值导出明确报错。
 
 初版在 `tests.test_figure_data_export`、`tests.test_workflow_blocks`、`tests.test_http_workflow`、`tests.test_result_previews`、`tests.test_state_efficiency` 中执行 51 项，50 通过、1 项多 GiB HTTP 测试跳过；所选 9 项 Playwright 回归通过。初版一个新增 UI 测试因夹具未提供滑块失败，补齐夹具后复跑通过。
 

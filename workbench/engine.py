@@ -291,7 +291,8 @@ class WorkbenchEngine(ForwardExecution):
             root.checked_figures = {"raw_haadf": 1}
             align = self._create_node("haadf_row_align", root.node_id)
             align.checked_figures = {"aligned_haadf_clean": 1, "haadf_shift_trace": 1}
-            integral = self._create_node("eels_spatial_integrate", align.node_id)
+            # The existing core-loss demo preset intentionally integrates without a ZLP.
+            integral = self._create_node("eels_spatial_integrate", align.node_id, {"register_members": False})
             integral.checked_figures = {"integrated_eels_1d": 2}
             part = self._create_node("auto_partition", align.node_id)
             part.checked_figures = {"partition_haadf_overlay": 1, "partition_region_spectra": 2}
@@ -530,31 +531,59 @@ class WorkbenchEngine(ForwardExecution):
         if not self.manual_execution:
             self.execute_dirty()
 
+    def live_execute(self, node_id, job):
+        """Compute a selected frontier privately; readers keep the last complete preview.
+
+        A cancelled attempt must not consume edges, release inputs, pin a checkpoint,
+        or publish even a successfully computed upstream step from its private run.
+        """
+        with self._lock:
+            revision = self._graph_revision
+            staged = self.snapshot()
+        if node_id not in staged.dirty_nodes and node_id in staged.cached_results:
+            reason = staged._button_blockers(staged._topological_order())[node_id]
+            if reason:
+                raise ValueError(reason)
+            # A resident preview (including a checkpoint) needs no new operator run.
+            staged.export_node = node_id
+            staged._release_consumed()
+            info = {'recomputed_nodes': [], 'skipped': {}}
+        else:
+            info = staged.execute_subtree(node_id)
+        return self._publish_interactive(staged, revision, info, job)
+
+    def _publish_interactive(self, staged, revision, info, job):
+        job.checkpoint()
+        state = staged.serialize_state()
+        # Don't wait on a paused job with the live graph lock held.
+        with job.changed:
+            job.checkpoint()
+            with self._lock:
+                if revision != self._graph_revision:
+                    return {'superseded': True}
+                self.nodes, self.node_order = staged.nodes, staged.node_order
+                self.cached_packets, self.cached_results = staged.cached_packets, staged.cached_results
+                self.dirty_nodes, self._claim_checks = staged.dirty_nodes, staged._claim_checks
+                self.export_node, self.source_barriers = staged.export_node, staged.source_barriers
+                self._graph_revision += 1
+                state['recipe_filename'] = self.recipe_filename
+        return {'update': info, 'state': state}
+
     def interactive_fit(self, node_id, params, job):
         """Stage a complete subtree off-lock. Readers always see a complete published graph."""
         with self._lock:
             if self.manual_execution:
-                raise ValueError('请暂存拟合参数后点击 ▶ 执行')
+                raise ValueError('请先更新拟合参数，再调度当前块的自动计算')
             if (set(params) != {'primary_windows', 'window_mode'} or params['window_mode'] != 'manual' or
                     not any(p.name == 'primary_windows' for p in BLOCK_REGISTRY[self.nodes[node_id].block_id].params)):
                 raise ValueError('交互拟合仅接受当前块的手动主拟合窗')
             revision = self._graph_revision
             staged = self.snapshot()  # shallow science arrays, private graph and result maps
         info = staged.update_node_params(node_id, params)
-        # Validate / build the UI response before publishing, also outside the live graph lock.
-        fit_checkpoint()
-        state = staged.serialize_state()
-        with job.changed:
-            job.checkpoint()
-            with self._lock:
-                if revision != self._graph_revision:
-                    raise ValueError('计算期间工作流已改变，未应用过期结果；请重试')
-                self.nodes, self.node_order = staged.nodes, staged.node_order
-                self.cached_packets, self.cached_results = staged.cached_packets, staged.cached_results
-                self.dirty_nodes, self._claim_checks = staged.dirty_nodes, staged._claim_checks
-                self._graph_revision += 1
-                state['recipe_filename'] = self.recipe_filename
-        return {'update': info, 'state': state}
+        result = self._publish_interactive(staged, revision, info, job)
+        if result.get('superseded'):
+            raise ValueError('计算期间工作流已改变，未应用过期结果；请重试')
+        return result
 
     def update_node_params(self, node_id, new_params):
         with self._transaction():
@@ -794,6 +823,7 @@ class WorkbenchEngine(ForwardExecution):
         return packet if local == packet.warnings else packet.copy_with(warnings=local)
 
     def _evaluate(self, node, packets, dataset, soft_incompatible=False, *, export_slots=None):
+        fit_checkpoint()
         defn = BLOCK_REGISTRY[node.block_id]
         parent = packets.get(node.parent_id) if node.parent_id else None
         if node.block_id == 'export_sink' and self.manual_execution:
@@ -854,6 +884,7 @@ class WorkbenchEngine(ForwardExecution):
         if output.meta.get('nan_line_all_missing'):
             return BlockResult(output, [], {}, "needs_review", "; ".join(display.warnings),
                                value_stats=ctx.get('output_value_stats'), line_guides=guides)
+        fit_checkpoint()
         if export_slots is None or defn.is_temporary:
             figures, metrics, status, reason = defn.render_fn(display, node.params, ctx)
         else:
@@ -1060,6 +1091,7 @@ class WorkbenchEngine(ForwardExecution):
             if result and "E" in result.packet.axes and self.nodes[nid].block_id != "export_sink":
                 ref_candidates.append({"value": nid, "label": f"{self._title(self.nodes[nid])} ({nid})"})
         for nid in order:
+            fit_checkpoint()
             node = self.nodes[nid]
             defn = BLOCK_REGISTRY[node.block_id]
             result = self.cached_results.get(nid)
@@ -1392,6 +1424,8 @@ class WorkbenchEngine(ForwardExecution):
                 if raw['block_id']=='auto_partition':
                     params.setdefault('connected',False)
                     params.setdefault('method','haadf_quantile')
+                if raw['block_id'] == 'eels_spatial_integrate':
+                    params.setdefault('register_members', False)  # Old recipes omitted this when integration did not align.
                 node = self._create_node(raw['block_id'],raw.get('parent_id'),params,raw['node_id'])
                 node.checkpoint = raw.get('checkpoint') is True
                 if node.checkpoint and node.block_id == 'export_sink':

@@ -124,11 +124,17 @@ class AxisCoord:
         gaps = None if np.all(np.diff(index) == 1) else tuple(map(int, index - first))
         return AxisCoord(self.scale, self.offset + first * self.scale, self.unit, gaps)
 
-    def to_dict(self) -> dict[str, Any]:
+    def calibration(self, *, values=False) -> dict[str, Any]:
         result = {"scale": float(self.scale), "offset": float(self.offset), "unit": str(self.unit)}
         if self.indices is not None:
-            result["values"] = self.values(len(self.indices)).tolist()
+            if values:
+                result["values"] = self.values(len(self.indices)).tolist()
+            else:
+                result["indices"] = list(self.indices)
         return result
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.calibration(values=True)
 
 
 def _calibration_number(value: Any, name: str) -> float:
@@ -251,6 +257,67 @@ def parse_sidecar_calibrations(
             extra_info[key] = hw[key]
 
     return axes, coords, extra_info
+
+
+def parse_signal_calibrations(meta, shape, modality):
+    """Read a workbench NPY figure sidecar, or fall back to raw acquisition JSON."""
+    if not isinstance(meta, dict) or meta.get('schema') != 'eels-figure-data-v1':
+        return parse_sidecar_calibrations(meta, len(shape), modality)
+
+    description = meta.get('description')
+    if not isinstance(description, dict):
+        raise ValueError('工作台导出 JSON 缺少图件说明')
+    signal = description.get('signal')
+    legacy = signal is None
+    if legacy:
+        # Older linked exports kept exact coordinates in auxiliary files only.
+        slot = meta.get('slot_id')
+        if description.get('kind') == 'eels_field':
+            axes = description.get('axes')
+        elif slot in ('raw_haadf', 'linked_haadf'):
+            axes = ['x'] if description.get('kind') == 'haadf_profile' else ['y', 'x']
+        elif slot == 'integrated_eels_1d':
+            axes = ['E']
+        else:
+            raise ValueError('该工作台图件未声明可复用的 EELS/HAADF 主数组，请导出相应的 EELS 或 HAADF 数据')
+    elif isinstance(signal, dict):
+        axes = signal.get('axes')
+    else:
+        raise ValueError('工作台导出 JSON 的 signal 格式有误')
+
+    is_haadf = modality.upper() == 'HAADF'
+    units = {'x': 'px', 'y': 'px', 'z': 'px', 't': 'frame', 'q': 'ch', 'E': 'ch'}
+    if (not isinstance(axes, list) or len(axes) != len(shape) or not axes
+            or any(not isinstance(a, str) or a not in units for a in axes) or len(set(axes)) != len(axes)):
+        raise ValueError('工作台导出 JSON 的命名轴与数组维数不符')
+    if (is_haadf and set(axes) & {'E', 'q'}) or (not is_haadf and 'E' not in axes):
+        raise ValueError('工作台导出数据类型与所选文件角色不符，请检查 EELS / HAADF 选择')
+
+    primary, arrays = meta.get('npy_primary_array'), meta.get('arrays')
+    info = arrays.get(primary) if isinstance(arrays, dict) and isinstance(primary, str) else None
+    if not isinstance(info, dict) or info.get('shape') != list(shape):
+        raise ValueError('工作台导出 JSON 与 NPY 主数组形状不符；请选择 ZIP 内的主 .npy，而不是 __变量名.npy')
+    if legacy:
+        return axes, {a: AxisCoord(unit=units[a]) for a in axes}, {
+            'calibrated': False, 'legacy_figure_sidecar': True}
+
+    calibrations = signal.get('calibrations')
+    if not isinstance(calibrations, list) or len(calibrations) != len(shape):
+        raise ValueError('工作台导出 JSON 的标尺条数与数组维数不符')
+    coords = {}
+    for a, n, cal in zip(axes, shape, calibrations):
+        if not isinstance(cal, dict) or not isinstance(cal.get('unit'), str) or not cal['unit']:
+            raise ValueError(f'工作台导出 JSON 的 {a} 轴标尺无效')
+        scale = _calibration_number(cal.get('scale'), f'{a} 轴 scale')
+        offset = _calibration_number(cal.get('offset'), f'{a} 轴 offset')
+        indices = cal.get('indices')
+        if indices is not None and (not isinstance(indices, list) or len(indices) != n
+                                    or any(type(i) is not int for i in indices)):
+            raise ValueError(f'工作台导出 JSON 的 {a} 轴索引与数组长度不符')
+        coords[a] = AxisCoord(scale, offset, cal['unit'], None if indices is None else tuple(indices))
+    return axes, coords, {'calibrated': any(c.unit not in ('ch', 'px', 'frame') or c.scale != 1 or c.offset != 0
+                                             for c in coords.values()),
+                           'calibration_source': 'workbench figure export'}
 
 
 @dataclass

@@ -13,6 +13,7 @@ Backup method (`cross_correlation`):
 from dataclasses import dataclass
 
 import numpy as np
+from .fit_jobs import fit_checkpoint
 from .kernels import zlp_band
 from .kernels import zlp_distribution as zdist
 
@@ -23,7 +24,7 @@ from .scratch_blocks.spatial_crop import integer
 
 
 ZLP_METHODS = {
-    'voigt_mle': 'Pseudo-Voigt 分布最大似然 + 4D 解耦 (默认)',
+    'voigt_mle': 'Pseudo-Voigt 泊松最大似然 + 4D 解耦 (默认)',
     'cross_correlation': '局部 ZLP 带互相关 (备用)',
 }
 
@@ -265,6 +266,7 @@ def _reference_ncc(grid, enabled, config):
     use = np.zeros(grid.shape[:-1], bool)
     groups = {}
     for pos in np.ndindex(grid.shape[:-2]):
+        fit_checkpoint()
         if not enabled[pos].any():
             continue
         a = grid[pos]
@@ -291,6 +293,7 @@ def _reference_ncc(grid, enabled, config):
 
 
 def _fit_voigt_cfg(trace, lo_s, hi_s, cfg, *, seed=None, prior_sigma=None, prior_eta=None):
+    fit_checkpoint()
     return zdist.fit_zlp_voigt_1d(
         trace, lo_s, hi_s,
         seed_ch=seed,
@@ -313,6 +316,7 @@ def _reference_voigt(grid, enabled, config):
     groups = {}
     ne = grid.shape[-1]
     for pos in np.ndindex(grid.shape[:-2]):
+        fit_checkpoint()
         if not enabled[pos].any():
             continue
         a = grid[pos]
@@ -446,6 +450,7 @@ def _match_ncc_groups(groups, grid, use, delta, scores, dq, config):
     opts = config['ncc']
     shared = 0
     for pos, group in groups.items():
+        fit_checkpoint()
         lo, trace, rows, profile = group[:4]
         a = grid[pos]
         start = zlp_band.locate(trace, _trace(a), lo, config)
@@ -546,6 +551,7 @@ def match(ref, data, config):
     unmatched_for_fallback = {}
 
     for pos, (lo, trace_stub, rows, profile, ref_fit, ref_row_fits, ref_anchors) in ref.groups.items():
+        fit_checkpoint()
         a = grid[pos]
         band_w = len(trace_stub)
         guard = max(band_w // 2 + 6, int(np.ceil(3.5 * ref_fit.sigma)))

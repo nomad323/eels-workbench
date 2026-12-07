@@ -99,8 +99,10 @@
       }
     });
     const positionKey = JSON.stringify([node.node_id, node.dataset?.group_key, node.shape]);
-    let data, indices = positions.get(positionKey) || {}, windows = node.pending && node.params_values?.window_mode === 'manual'
-      ? FitWindowUI.parse(node.params_values.primary_windows) : clone(node.window_editor?.primary), draftWindows = null, previewPending = false;
+    const pendingWindows = fitView && node.pending && node.params_values?.window_mode === 'manual';
+    let data, indices = positions.get(positionKey) || {}, windows = pendingWindows
+      ? FitWindowUI.parse(node.params_values.primary_windows) : clone(node.window_editor?.primary);
+    let draftWindows = pendingWindows ? clone(windows) : null, previewPending = !!pendingWindows;
     let drag = null, pointDrag = false, pointPending = false, sequence = 0, timer = null, controller, axisSignature = '';
     function point(event, target) {
       const p = target.createSVGPoint(); p.x = event.clientX; p.y = event.clientY;
@@ -140,7 +142,7 @@
     image.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !event.isPrimary || !data?.haadf) return;
       event.preventDefault(); pointDrag = true; pointPriority(true);
-      if (fitView) pauseLease = setInterval(() => pointPriority(true), 5000);
+      pauseLease = setInterval(() => pointPriority(true), 5000);
       image.setPointerCapture(event.pointerId); selectPoint(event);
     });
     image.addEventListener('pointermove', event => { if (pointDrag) selectPoint(event); });

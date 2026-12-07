@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from workbench.blocks.integrate_blocks import _compute_spatial_integrate as integrate
+from workbench.blocks.integrate_blocks import (
+    _compute_spatial_integrate as integrate, _render_spatial_integrate as render_integral,
+)
 from workbench.blocks.partition_blocks import _compute_auto_partition as partition
 from workbench.kernels.npy_io import AxisCoord
 from workbench.kernels import large_arrays
@@ -151,6 +153,23 @@ class RegisteredReductionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'HAADF'):
             integrate(pkt.copy_with(haadf=None), {'register_members':True,'zlp_method':'cross_correlation','axes':['x']}, {})
 
+    def test_combined_q_and_e_selection_and_single_spatial_member(self):
+        pkt, truth = line()
+        settings = {'register_members': True, 'axes': ['x', 'q', 'E']}
+        out = integrate(pkt, settings, {})
+        self.assertEqual(out.axes, [])
+        np.testing.assert_allclose(out.data, np.nanmean(truth))
+        np.testing.assert_allclose(out.background, 0.2 * out.data)
+        self.assertIsNone(out.meta['integration_alignment']['smile_shift_ch'])
+
+        one = pkt.copy_with(data=pkt.data[:1], background=pkt.background[:1],
+                            haadf=pkt.haadf[:1], masks={'q_area': pkt.masks['q_area'][:1]})
+        settings['axes'] = ['x', 'q']
+        out = integrate(one, settings, {})
+        self.assertEqual(out.axes, ['E'])
+        np.testing.assert_allclose(out.data, np.nanmean(one.data, axis=(0, 1)))
+        self.assertIn('未应用', render_integral(out, settings, {})[1]['积分前对齐'])
+
     def test_partition_means_use_exact_area_membership_and_keep_area_source(self):
         pkt, truth = line()
         out = partition(pkt, dict(register_members=True, connected=False, method='spatial_position', n_regions=2), {})
@@ -185,8 +204,25 @@ class RegisteredReductionTests(unittest.TestCase):
         np.testing.assert_allclose(out.background,out.data*.2,atol=1e-12)
         self.assertFalse(out.masks['q'][2:-2,10].any())
         self.assertTrue(out.masks['q'][2:-2,9].all())
-        via_integral = integrate(seq, {**settings,'register_members':True,'axes':['t'],'agg_mode':'sum_valid'}, {})
+        opts = {**settings, 'register_members': True, 'axes': ['t'], 'agg_mode': 'sum_valid'}
+        via_integral = integrate(seq, opts, {})
         np.testing.assert_array_equal(via_integral.data, out.data)
+        np.testing.assert_array_equal(via_integral.background, out.background)
+        metrics = render_integral(via_integral, opts, {})[1]
+        self.assertIn('跨 t（同叠谱）：Pseudo-Voigt 泊松最大似然', metrics['积分前对齐'])
+
+        # An upstream frame stack is not evidence of alignment by this integral.
+        plain = integrate(via_integral, {'axes': ['q']}, {})
+        self.assertIs(plain.meta['frame_stack'], via_integral.meta['frame_stack'])
+        self.assertEqual(render_integral(plain, {}, {})[1]['积分前对齐'], '关闭（直接积分）')
+
+        # EELS-only temporal registration can use the same guide and backup method as frame_stack.
+        eels_only = seq.copy_with(haadf=None)
+        backup = {**opts, 'zlp_method': 'cross_correlation'}
+        via_backup = integrate(eels_only, backup, {})
+        direct = _stack_packet(eels_only, {**backup, 'stack_mode': 'sum'}, {})
+        np.testing.assert_array_equal(via_backup.data, direct.data)
+        self.assertIn('跨 t（同叠谱）：局部 ZLP 带互相关', render_integral(via_backup, backup, {})[1]['积分前对齐'])
 
     def test_fractional_q_noise_does_not_require_monotone_time_or_fill_mask_gaps(self):
         pkt,_ = line()

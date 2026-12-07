@@ -413,7 +413,7 @@ class ImportDataTests(unittest.TestCase):
         result = self.resolve(anchor=self.eels)
         item = item_from_selection(self.folder, result)
         root = engine.add_root_block(item=item)
-        child = engine.add_child_block(root.node_id, 'eels_spatial_integrate')
+        child = engine.add_child_block(root.node_id, 'eels_spatial_integrate', {'register_members': False})
         terminal = engine.add_endpoint()
         self.assertEqual(engine._dependencies(terminal), [child.node_id])
         engine.delete_subtree(root.node_id)

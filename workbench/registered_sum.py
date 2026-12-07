@@ -4,6 +4,8 @@ import math
 
 import numpy as np
 
+from .fit_jobs import fit_checkpoint
+
 from . import spectral_registration as reg
 from .block_spec import ParamSpec
 from .kernels.large_arrays import empty_output
@@ -17,7 +19,7 @@ def enabled(params):
     return value
 
 
-def controls(temporal=False):
+def controls(temporal=False, *, label='聚合前校准 ZLP / 配准谱', description=None, default=False):
     time_params = [
         ParamSpec("reference_frame", "跨 t 配准参考帧", kind="number", default=0, min_val=0, step=1, advanced=True),
         ParamSpec("spatial_align_axes", "跨 t 空间配准方向", kind="select", default="both", advanced=True, options=[
@@ -27,8 +29,8 @@ def controls(temporal=False):
             {"value": "none", "label": "不平移空间网格 (dx=0, dy=0)"}]),
         ParamSpec("max_shift", "跨 t 空间搜索半径 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1, advanced=True),
     ] if temporal else []
-    return [ParamSpec('register_members', '聚合前校准 ZLP / 配准谱', kind='checkbox', default=False,
-                      description='默认用 Pseudo-Voigt 泊松最大似然 + 4D 亮场解耦消除组内 ZLP 漂移（互相关作为备用方法）；合并不同物理位置或高损谱前请确认。'),
+    return [ParamSpec('register_members', label, kind='checkbox', default=default,
+                      description=description or '默认用 Pseudo-Voigt 泊松最大似然 + 4D 亮场解耦消除组内 ZLP 漂移（互相关作为备用方法）；合并不同物理位置或高损谱前请确认。'),
             *reg.registration_params(), *time_params]
 
 
@@ -134,6 +136,7 @@ def reduce_groups(pkt, factors, dropped, roi, mode, params, coords, membership=N
         ranges = [range(c*f, (c+1)*f) for c,f in zip(cell, steps)]
         ref = None
         for pos in product(*ranges):
+            fit_checkpoint()
             raw_cand = signal.get(pos)
             h = np.isfinite(guide.get(pos)) if guide is not None else np.isfinite(raw_cand).any(axis=-1)
             if member is not None:
@@ -149,6 +152,7 @@ def reduce_groups(pkt, factors, dropped, roi, mode, params, coords, membership=N
             f.start()
         participating = 0
         for pos in product(*ranges):
+            fit_checkpoint()
             take = member.get(pos) if member is not None else None
             if take is not None and not take.any():
                 continue

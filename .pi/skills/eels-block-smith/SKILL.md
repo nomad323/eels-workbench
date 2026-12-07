@@ -28,7 +28,7 @@ def compute(pkt, params, ctx):
     return pkt.copy_with(provenance=pkt.provenance + ["my_custom_step"])
 
 def render(pkt, params, ctx):
-    fig = make_spectra_figure(pkt.axis_values("E"), {"结果谱": pkt.data}, slot_id="main_plot", title="标题")
+    fig = make_spectra_figure(pkt.axis_values("E"), {"结果谱": pkt.data}, slot_id="main_plot", title="标题", export_name="EELS")
     return [fig], {"关键指标": 1.0}, "ok", ""
 
 BLOCK_SPEC = BlockDefinition(
@@ -47,18 +47,20 @@ BLOCK_SPEC = BlockDefinition(
 
 **新块的显示契约：**默认用 `workbench/spectrum_preview.py:preview_mode` 按**输出包**决定局部谱布局，浏览器和联动导出共用此判据。2D 同网格 HAADF 用十字，1D 用强度–位置曲线和竖线；无匹配图用命名索引。普通结果有 q 显示局部 q–E，否则为强度–E；拟合单独查看原谱、背景和有符号残差。不要为了主预览隐式积分、展平位置或用区外缺测冒充零。领域诊断按需在 render 中加图，专有视图可在 BlockDefinition 声明 `show_local_eels=False`；联动查看/导出不得依赖已释放的上游。具体示例见 README「按输出维度显示 EELS」。
 
+**新块的导出命名契约：**单图数据 ZIP 用「块名-短图名」，空白换成下划线。给绘图 helper 传稳定的 `export_name`：常规信号用 `EELS` / `HAADF`，诊断用 `能量漂移` 等具体名称。不要在短图名重复块名、样品号、当前位置或说明文字；同一块内不同输出要能区分。可复用的主科学数组可在 `fig.data_description["signal"]` 声明真实轴与标尺（见 `docs/figure_data_export.md`），不要把诊断图冒充主谱。
+
 ## 3. 当前已注册正式积木清单
 
 界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
 
-共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开静止2秒/切块再正式提交下游。旧配方主窗保持；按用户要求移除替代拟合窗、第二次拟合及窗口敏感性对照，旧相关字段忽略、不改写原配方文件；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
+共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开提交后即计算当前块；切块保留参数，后续按所选块需要补算。旧配方主窗保持；按用户要求移除替代拟合窗、第二次拟合及窗口敏感性对照，旧相关字段忽略、不改写原配方文件；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
 - `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): EELS/HAADF/配对，主入口只上传目录，按父目录/前缀/采集模式/编号自动配对，多个编号存入会话待批量队列，暂不执行批处理、不预加载数组。单文件仅从各角色上传；缺 JSON 默认 ch/px，DM4 用内置标尺并可混合格式。多个候选静默留空待手选，不提示唯一匹配；默认替换当前起点，新起点只从“＋起点”添加。详见 `docs/directory_imports.md`，原数组不覆盖。无历史数据选择项，启动不扫描持久数据目录；上传只作服务会话临时文件，不写导入清单，正常退出清理。可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定当前会话来源，适用于跨文件分支对比。
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；全局中位轮廓/相邻行互相关，自动裁去结果的全 NaN 行列；联动 HAADF 与实时 EELS 就地导出（数据为全场），另显示 shift trace，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): EELS 零峰校准；可选七点对数二次寻峰、`Pseudo-Voigt 泊松最大似然 + 4D 解耦`、逐谱 Pseudo-Voigt 拟合及局部互相关备用方法；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
 - `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性空间平移配准（`spatial_align_axes` 可选双向 `both`、单向 `x` / `y` 或不平移 `none`；单向模式先沿锁定轴投影均值以适配纵向超晶格等单方向无特征样品）；空间匹配确定谱对后，默认采用 `voigt_mle`（亮场弹性 q 聚合 + 过曝平顶掩膜 Pseudo-Voigt 泊松最大似然定心 + 4D 同帧跨 q 解耦传递）校准帧间 ZLP 能移，保留 `cross_correlation`（局部 ZLP 带互相关）为备用方法；背景同移，不重设 E 零点，未匹配位置保留 NaN；无零峰时可关闭 `align_zlp`。随后同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
 - 空间处理结果自动同步裁去 x/y/z 的全 NaN 行/列（包括内部），保留原坐标及 E/q/t；旧 `spatial_crop` 仅兼容配方，不能新增，详见 `docs/spatial_blocks.md`。
-- `eels_spatial_integrate`、`spatial_pooling`、`auto_partition` 的 `register_members` 显式开启聚合前 q/E 配准（默认使用 `voigt_mle` 分布最大似然 + 4D 解耦，积分消 q 时支持非等色 Smile 弯曲多项式拉直且无需强制 HAADF；保留 `cross_correlation` 为备用方法）。见 `docs/frame_stack.md`。
+- `eels_spatial_integrate`（「先对齐 EELS，再积分」）、`spatial_pooling`、`auto_partition` 的 `register_members` 控制聚合前 q/E 配准（新积分块默认开启；Pooling、分区仍关闭，旧积分配方缺少此字段时按关闭载入；开启默认 `voigt_mle` 分布最大似然 + 4D 解耦，`cross_correlation` 为备用）。积分选 t 直接走叠谱的帧间配准；选空间轴则按组配准，默认算法支持纯 EELS。适用的消 q 积分可做非等色 Smile 校正，开关下方显示上次执行的实际配准。见 `docs/frame_stack.md`。
 - `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。
 - `eels_spatial_integrate` (积分, 分类 `integrate`): `axes` 命名轴列表多选（含 E），未选轴保留；兼容旧 `axes_mode`，E²/Bose 仅显示权重
 - `spectrum_stitch` (拼谱, `integrate`): 主谱 + `ref_node_id`；手动拖第二谱的能移/正倍率及接缝，自动在共同实测区间最小化均谱密度差。无重叠仅对照、暂停下游；成功时按通道份额拼接到较粗等距轴。见 `docs/stitch_thickness_normalize.md`。

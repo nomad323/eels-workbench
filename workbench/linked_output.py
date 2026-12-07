@@ -3,8 +3,9 @@ import numpy as np
 
 from .fit_display import display_range
 from .kernels.nan_lines import grid_selector, pretrim_indices
+from .kernels.npy_io import AxisCoord
 from .plotting import RenderedFigure, apply_energy_display_weight, export_figure_slots, make_image_figure, make_spectra_figure
-from .spectrum_preview import FIT_BLOCKS, preview_mode, haadf_display_axes, haadf_plane, local_display_curves, select_indices
+from .spectrum_preview import FIT_BLOCKS, preview_mode, haadf_coordinate, haadf_display_axes, haadf_plane, local_display_curves, select_indices
 
 HAADF = 'linked_haadf'
 EELS = 'linked_eels'
@@ -94,10 +95,16 @@ def make_export(block, pkt, params, slot, formats, indices=None, *, raw=None):
                 if numeric:
                     fig.data_arrays = {'data': plane[0], 'x': x}
                     fig.data_description = {'kind': 'haadf_profile', 'x_label': geom['x_label']}
-                return fig
-            return make_image_figure(plane, slot_id=slot, title='HAADF', x_vals=x, y_vals=y,
-                x_label=geom['x_label'], y_label=geom['y_label'], cmap=params.get('haadf_cmap',params.get('cmap','magma')),
-                percentile=params.get('percentile',99.5), local_origin=True)
+            else:
+                fig = make_image_figure(plane, slot_id=slot, title='HAADF', x_vals=x, y_vals=y,
+                    x_label=geom['x_label'], y_label=geom['y_label'], cmap=params.get('haadf_cmap',params.get('cmap','magma')),
+                    percentile=params.get('percentile',99.5), local_origin=True)
+            fig.export_name = 'HAADF'
+            if numeric:
+                axes = [a for a in (geom['y_axis'], geom['x_axis']) if a is not None]
+                fig.data_description['signal'] = {
+                    'axes': axes, 'calibrations': [haadf_coordinate(pkt, a, calibration=True) for a in axes]}
+            return fig
     if images and slot in (FIT, RESIDUAL):
         label = 'EELS 原谱 + 拟合背景' if slot == FIT else '有符号残差'
         with export_figure_slots({slot: images}):
@@ -114,10 +121,13 @@ def make_export(block, pkt, params, slot, formats, indices=None, *, raw=None):
                     x_label=pkt.axis_label('E'),y_label=pkt.axis_label('q'),cmap='viridis',norm_mode=params.get('spectrum_scale','linear'))
             else:
                 fig = make_spectra_figure(pkt.axis_values('E'), {'EELS':sample},slot_id=slot,title=title,e_label=pkt.axis_label('E'))
+    fig.export_name = {EELS: 'EELS', FIT: '原谱与拟合', RESIDUAL: '残差'}[slot]
     if numeric:
         # Keep the immutable result by reference; exporters stream from it. No spatial sum or flattening.
         fig.data_arrays = {'data':pkt.data, **{f'axis_{a}':pkt.axis_values(a) for a in pkt.axes}}
         fig.data_description = {'kind':'eels_field','axes':list(pkt.axes),'axis_labels':{a:pkt.axis_label(a) for a in pkt.axes},
+            'signal': {'axes': list(pkt.axes), 'calibrations': [
+                pkt.coords.get(a, AxisCoord(unit='ch' if a == 'E' else 'px')).calibration() for a in pkt.axes]},
             'array_meanings':{'data':'该节点全部位置的 EELS；保持命名轴顺序、标尺、符号和 NaN。'}}
         if slot == FIT:
             # Never reconstruct raw values by adding residual and background: outside

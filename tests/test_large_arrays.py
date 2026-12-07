@@ -199,7 +199,7 @@ class LargeArrayTests(unittest.TestCase):
         aligned = run('zlp_energy_align', spatial)
         check_output(aligned, run('zlp_energy_align', promoted(spatial)))
         self.assertTrue(np.isnan(aligned.data).any())
-        integrated = run('eels_spatial_integrate', aligned, axes=['x', 'y'])
+        integrated = run('eels_spatial_integrate', aligned, axes=['x', 'y'], register_members=False)
         self.assertEqual(integrated.axes, ['q', 'E'])
         self.assertEqual(integrated.data.dtype, np.float64)
         np.testing.assert_allclose(integrated.data, np.nanmean(aligned.data, axis=(0, 1), dtype=np.float64))

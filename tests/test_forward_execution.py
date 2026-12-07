@@ -28,7 +28,36 @@ class ForwardTests(unittest.TestCase):
         self.r = self.g.add_root_block(item=self.item,apply_import=True).node_id
 
     def add(self, parent, block='eels_spatial_integrate', **params):
+        if block == 'eels_spatial_integrate':
+            params.setdefault('register_members', False)  # Core-loss fixture.
         return self.g.add_child_block(parent,block,params).node_id
+
+    def test_live_cancel_drops_private_intermediate_without_consuming_input(self):
+        from workbench.fit_jobs import FitCancelled, FitJob
+        g, root = self.g, self.r
+        upstream = self.add(root, 'spatial_pooling')
+        target = self.add(upstream)
+        job, private = FitJob(), []
+        publish = WorkbenchEngine._publish_node
+        def interrupt(staged, node):
+            publish(staged, node)
+            private.append(weakref.ref(staged.cached_packets[node.node_id]))
+            job.control('cancel', 1)
+        with patch.object(WorkbenchEngine, '_publish_node', interrupt), self.assertRaises(FitCancelled):
+            with job.computing():
+                g.live_execute(target, job)
+        gc.collect()
+        self.assertEqual(len(private), 1)
+        self.assertIsNone(private[0]())
+        self.assertFalse(g.nodes[upstream].consumed)
+        self.assertEqual(set(g.cached_packets), {root})
+        job = FitJob()
+        with job.computing():
+            self.assertEqual(g.live_execute(target, job)['update']['recomputed_nodes'], [upstream, target])
+            leaf = g.cached_packets[target]
+            self.assertEqual(g.live_execute(root, job)['update']['recomputed_nodes'], [])
+            self.assertIs(g.cached_packets[target], leaf)
+            self.assertEqual(g.export_node, root)
 
     def test_fork_export_window_and_all_consumers_including_refs(self):
         g, r = self.g,self.r

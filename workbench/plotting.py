@@ -58,6 +58,8 @@ class RenderedFigure:
 
     # Home axes/styles for on-demand browser navigation, not export settings.
     curve_view: dict[str, Any] | None = field(default=None, repr=False)
+    # Short, stable filename label independent of the display title.
+    export_name: str = ""
 
     _preview_source: bytes | None = field(default=None, init=False, repr=False, compare=False)
     _preview_url: str = field(default="", init=False, repr=False, compare=False)
@@ -186,6 +188,7 @@ def make_image_figure(
     overlay_mask: np.ndarray | None = None,
     highlight_row: int | None = None,
     local_origin: bool = False,
+    export_name: str = "",
 ) -> RenderedFigure:
     native_x = np.asarray(x_vals) if x_vals is not None else np.arange(image.shape[1])
     native_y = np.asarray(y_vals) if y_vals is not None else np.arange(image.shape[0])
@@ -293,6 +296,7 @@ def make_image_figure(
     if norm_mode == "asinh":
         cbar.set_label("asinh scaled", fontsize=8)
     rendered = _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle)
+    rendered.export_name = export_name
     return _with_figure_data(rendered, arrays, description)
 
 
@@ -306,6 +310,7 @@ def make_comparison_image_figure(
     x_label: str = "X",
     y_label: str = "Y",
     cmap: str = "magma",
+    export_name: str = "",
 ) -> RenderedFigure:
     cols = 3 if shifts is not None else 2
     fig = Figure(figsize=(7.6 if cols == 3 else 6.2, 3.5), dpi=145, facecolor="#FFFFFF")
@@ -339,6 +344,7 @@ def make_comparison_image_figure(
 
     fig.suptitle(title, fontsize=10.5, fontweight="bold", color="#18181B", y=0.99)
     rendered = _export_figure(fig, slot_id=slot_id, title=title)
+    rendered.export_name = export_name
     arrays = {"before": np.asarray(before_img), "after": np.asarray(after_img)}
     if shifts is not None:
         arrays.update(shifts=np.asarray(shifts), shift_index=np.arange(len(shifts)))
@@ -399,6 +405,7 @@ def make_spectra_figure(
     weight_mode: str = "none",
     log_y: bool = False,
     y_label_override: str | None = None,
+    export_name: str = "",
 ) -> RenderedFigure:
     fig = Figure(figsize=(5.8, 4.0), dpi=145, facecolor="#FFFFFF")
     ax = fig.add_subplot(111)
@@ -468,6 +475,7 @@ def make_spectra_figure(
         "curves": trace_curves,
     }
     rendered = _export_figure(fig, slot_id=slot_id, title=title, subtitle=subtitle, interactive_trace=interactive)
+    rendered.export_name = export_name
     if _export_slots.get() is None:
         # Same viewBox and axes frame as the original PNG, including tight_layout.
         # Keeping this small geometry in the card avoids a jump on its first drag.

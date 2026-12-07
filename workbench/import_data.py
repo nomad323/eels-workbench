@@ -107,8 +107,8 @@ def resolve_import(directory, *, combination, file_format='auto', anchor='', anc
         chosen[role] = name
     def match(role, name):
         candidates = lookup.get(name.casefold(), [])
-        if role not in chosen and len(candidates) == 1:
-            chosen[role] = candidates[0]
+        if role not in chosen and (name in candidates or len(candidates) == 1):
+            chosen[role] = name if name in candidates else candidates[0]
     if anchor:
         anchor = _name(anchor)
         if anchor not in available:

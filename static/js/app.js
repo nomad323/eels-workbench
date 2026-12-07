@@ -91,8 +91,25 @@ const ProjectStatus = (() => {
   };
 })();
 
+let playing = false, editingPointer = null;
+const Live = liveExecution({
+  target: () => {
+    const n = APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID);
+    if (playing || editingPointer !== null || !n || n.is_endpoint || n.execution_blocker) return null;
+    return n.pending || n.released || n.can_export === false ? n.node_id : null;
+  },
+  settledWrites: () => API_WRITE_QUEUE.catch(() => {}),
+  publish: state => applyState(state, ACTIVE_NODE_ID, false, true),
+  refresh: async job => {
+    const {state} = await apiFetch('/api/workflow/state');
+    if (!job.obsolete) applyState(state, ACTIVE_NODE_ID);
+  },
+  flow: setTreeFlow,
+  error: e => ProjectStatus.set('自动计算未完成：' + e.message, true),
+});
+
 async function apiFetch(url, options = {}) {
-  const { statusText, onUploadProgress, allowZip, ...fetchOptions } = options;
+  const { statusText, onUploadProgress, allowZip, previewOnly, ...fetchOptions } = options;
   const request = async () => {
     const text = statusText || (url.includes("/params") ? "正在更新参数…" : "正在处理…");
     const task = ProjectStatus.begin(text);
@@ -129,7 +146,13 @@ async function apiFetch(url, options = {}) {
     } catch (error) { task.end("处理失败：" + error.message, true); throw error; }
   };
   if (options.method && options.method !== "GET") {
-    const operation = API_WRITE_QUEUE.catch(() => {}).then(request);
+    // Invalidate private work before sending a graph edit, not after its response.
+    // Metadata writes don't change scientific input; serialize them with publication.
+    const metadata = /\/check-figure$|\/export\/settings$|\/recipes\/(save|rename|delete)$/.test(url);
+    const stagingOnly = previewOnly || /^\/api\/(imports\/(resolve|upload-directory)|upload-files|agent\/forge-template)$/.test(url);
+    if (!metadata && !stagingOnly) Live.stop();
+    const previousRun = metadata ? Live.drained() : null;
+    const operation = API_WRITE_QUEUE.catch(() => {}).then(() => previousRun).then(request);
     API_WRITE_QUEUE = operation;
     return operation;
   }
@@ -150,7 +173,7 @@ async function bootstrap(setRecipes) {
   }
 }
 
-function applyState(state, preferredNode = null) {
+function applyState(state, preferredNode = null, schedule = true, liveResult = false) {
   const nodes = state.nodes || [];
   const previousIds = new Set((APP_STATE?.nodes || []).map(n => n.node_id));
   const added = nodes.filter(n => !previousIds.has(n.node_id) && previousIds.has(n.parent_id) && n.block_id !== "partition_area");
@@ -164,11 +187,16 @@ function applyState(state, preferredNode = null) {
     ACTIVE_NODE_ID = nodes[0]?.node_id || null;
   }
 
+  const controlsKey = n => n && JSON.stringify([n.block_id, n.params_values, n.params_schema, n.energy_axis,
+    n.params_values?.window_mode !== 'manual' && n.window_editor?.primary]);
+  const keepControls = liveResult && controlsKey(APP_STATE?.nodes.find(n => n.node_id === ACTIVE_NODE_ID)) ===
+    controlsKey(nodes.find(n => n.node_id === ACTIVE_NODE_ID));
   APP_STATE = state;
   renderExportSettings();
   renderScratchTree(nodes);
-  renderActiveNode();
+  renderActiveNode(keepControls);
   renderExportSlides(state.export_cart || []);
+  if (schedule) Live.schedule();
 }
 
 function selectActiveNode(nodeId) {
@@ -183,9 +211,10 @@ function selectActiveNode(nodeId) {
   });
   renderActiveNode();
   renderExportSlides(APP_STATE?.export_cart || []);
+  Live.schedule();
 }
 
-function renderActiveNode() {
+function renderActiveNode(keepControls = false) {
   syncTreeActions();
   const root = document.getElementById("active-node-root");
   const previousCard = root.querySelector(".block-card");
@@ -196,10 +225,11 @@ function renderActiveNode() {
   const openSections = sameNode ? Array.from(inspector.querySelectorAll("details[open]")).map(el => el.className) : [];
   const node = APP_STATE?.nodes?.find((n) => n.node_id === ACTIVE_NODE_ID);
   const storage = document.getElementById("control-storage");
-  storage.appendChild(document.getElementById("dataset-controls"));
+  keepControls = keepControls && sameNode && !!node;
+  if (!keepControls) storage.appendChild(document.getElementById("dataset-controls"));
   previousCard?.querySelectorAll('.spectrum-view,.geometry-editor,.curve-preview').forEach(view => view.dispose?.());
   root.replaceChildren();
-  inspector.replaceChildren(document.getElementById("project-status"));
+  if (!keepControls) inspector.replaceChildren(document.getElementById("project-status"));
   if (!node) {
     const panel = element("div", "params-panel");
     panel.appendChild(document.getElementById("dataset-controls"));
@@ -209,13 +239,26 @@ function renderActiveNode() {
     return;
   }
   const viewSource = JSON.stringify([APP_STATE.active_dataset?.group_key, node.dataset?.group_key, node.block_id]);
-  const { preview, controls } = buildBlockCardDOM(node, sameNode && previousCard.viewSource === viewSource ? previousCard.views : {});
+  const { preview, controls } = buildBlockCardDOM(node, sameNode && previousCard.viewSource === viewSource ? previousCard.views : {}, keepControls);
   preview.viewSource = viewSource;
   root.appendChild(preview);
-  inspector.appendChild(controls);
+  if (!keepControls) inspector.appendChild(controls);
+  else {
+    // Keep the actual input elements, focus and uncommitted typed values. Only
+    // result-dependent labels in an otherwise identical inspector need replacing.
+    for (const selector of ['.status-strip','.node-metrics','.inspector-heading h3']) {
+      inspector.querySelector(selector).replaceWith(controls.querySelector(selector));
+    }
+    const registerRow = inspector.querySelector('[id$="-register_members-note"]')?.parentElement;
+    if (registerRow) {
+      registerRow.querySelector('.param-note:not([id])')?.remove();
+      const applied = controls.querySelector('[id$="-register_members-note"]')?.parentElement.querySelector('.param-note:not([id])');
+      if (applied) registerRow.append(applied);
+    }
+  }
   if (sameNode && zoomedPlot) preview.querySelector(".spectrum-view")?.openZoom(zoomedPlot);
 
-  if (node.is_root) ImportUI.sync(node.node_id, node.dataset, node.params_values);
+  if (node.is_root && !keepControls) ImportUI.sync(node.node_id, node.dataset, node.params_values);
   inspector.querySelectorAll("details").forEach(el => {
     el.open = openSections.includes(el.className);
   });
@@ -766,7 +809,7 @@ function syncFigureToolbar(item, figure) {
   });
 }
 
-function buildBlockCardDOM(node, views = {}) {
+function buildBlockCardDOM(node, views = {}, keepControls = false) {
   const card = element("article", "block-card");
   card.id = `card-${node.node_id}`; card.views = views;
   const gallery = element("div", "plot-gallery");
@@ -783,13 +826,13 @@ function buildBlockCardDOM(node, views = {}) {
   warn.hidden = node.status === "ok" || !node.status_reason;
   panel.appendChild(warn);
 
-  if (node.is_root) {
+  if (node.is_root && !keepControls) {
     const datasetControls = document.getElementById("dataset-controls");
     panel.appendChild(datasetControls);
   }
   if (node.spectrum_preview) gallery.appendChild(SpectrumView.create(node,
     (windows, dragging) => stageWindows(node.node_id, windows, dragging), fig => figureToolbar(node,fig),
-    undefined, views.spectrum ??= {}, () => layoutGallery(gallery)));
+    Live.priority, views.spectrum ??= {}, () => layoutGallery(gallery)));
   if (node.geometry_editor) gallery.appendChild(GeometryEditor.create(node, patch => patchNodeParam(node.node_id,patch)));
   const pBox = element("div", "params-box");
   const advanced = element("details", "advanced-params");
@@ -833,25 +876,6 @@ function buildBlockCardDOM(node, views = {}) {
     smith.onclick = () => openSmithModal(node);
     actions.append(plus, smith);
   }
-  const run = element("button", "btn btn-execute", "▶");
-  run.type = "button";
-  run.setAttribute("aria-label", "补算所需上游，只执行到当前积木");
-  run.disabled = !!node.execution_blocker;
-  run.title = node.execution_blocker || run.getAttribute("aria-label");
-  run.onclick = async () => {
-    run.disabled = true;
-    try {
-      const res = await followExecution(`/api/nodes/${encodeURIComponent(node.node_id)}/execute`, node.pinned ? null : node.node_id);
-      applyState(res.state, node.node_id);
-      const skipped = Object.keys(res.update.skipped).length;
-      showToast(res.update.resumed_checkpoint ? '已从存档输出开始，未重算上游。' : `已执行 ${res.update.recomputed_nodes.length} 个积木` + (skipped ? `；${skipped} 个未执行，原因见积木状态` : ""));
-    } catch (err) {
-      try { applyState((await apiFetch("/api/workflow/state")).state, node.node_id); } catch (_) {}
-      showToast("执行失败：" + err.message, 4000);
-      if (run.isConnected) run.disabled = !!APP_STATE.nodes.find(n => n.node_id === node.node_id)?.execution_blocker;
-    }
-  };
-  actions.appendChild(run);
   head.appendChild(actions);
   return { preview: card, controls: shell };
 }
@@ -901,7 +925,7 @@ function buildParamControlDOM(node, spec, value) {
   const tBadge = document.createElement("span");
   tBadge.className = "tier-tag" + (spec.tier === "light" ? "" : " tier-heavy");
   tBadge.textContent = "●";
-  tBadge.title = spec.tier === "light" ? "显示参数；点击 ▶ 后生效" : "计算参数；点击 ▶ 后更新当前块与下游";
+  tBadge.title = spec.tier === "light" ? "显示参数；提交后自动更新" : "计算参数；提交后自动计算到当前块";
   valWrap.appendChild(tBadge);
 
   const valDisplay = document.createElement("span");
@@ -952,6 +976,7 @@ function buildParamControlDOM(node, spec, value) {
     inp.value = String(value);
 
     inp.addEventListener("input", () => {
+      Live.stop();
       number.value = inp.value;
       number.setCommitted(inp.value);
     });
@@ -1037,6 +1062,14 @@ function buildParamControlDOM(node, spec, value) {
     row.appendChild(txt);
   }
   if (spec.kind !== "slider") row.querySelector("input, select").id = controlId;
+  if (node.block_id === "eels_spatial_integrate" && spec.name === "register_members") {
+    const note = element("small", "param-note", spec.description);
+    note.id = controlId + "-note";
+    row.querySelector("input").setAttribute("aria-describedby", note.id);
+    row.appendChild(note);
+    const applied = node.metrics?.["积分前对齐"];
+    if (applied) row.appendChild(element("small", "param-note", `上次执行：${applied}`));
+  }
   return row;
 }
 
@@ -1068,8 +1101,8 @@ function numericControl(nodeId, spec, value, label, store) {
 }
 
 function stageWindows(nodeId, windows, dragging) {
-  // Move the band overlay only; neither release nor navigation fits a spectrum.
-  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.setWindows(windows);
+  Live.stop();
+  document.getElementById(`card-${nodeId}`)?.querySelector(".spectrum-view")?.previewWindows(windows);
   document.getElementById(`param-${nodeId}-primary_windows`)?.setValues(windows);
   if (!dragging) {
     const mode = document.getElementById(`param-${nodeId}-window_mode`);
@@ -1098,13 +1131,13 @@ async function patchNodeParam(nodeId, patch) {
     } else {
       const reason = document.querySelector("#node-inspector .status-strip");
       if (reason) { reason.textContent = active.status_reason; reason.hidden = active.status === "ok" || !active.status_reason; }
-      const run = document.querySelector(".btn-execute");
-      if (run) { run.disabled = !!active.execution_blocker; run.title = active.execution_blocker || run.getAttribute("aria-label"); }
       syncTreeActions(); syncVisibleFigureControls();
     }
+    Live.schedule();
     return true;
   } catch (err) {
     renderActiveNode();
+    Live.schedule(); // A rejected edit must not strand an earlier, valid pending configuration.
     showToast("参数未暂存：" + err.message, 3500);
     return false;
   }
@@ -1160,7 +1193,7 @@ function syncTreeActions() {
   checkpoint.disabled = !node || node.is_endpoint || (!node.checkpoint && (!node.shape?.length || node.pending || node.unavailable));
   const replace = document.getElementById("btn-replace-selected");
   replace.disabled = !canReplaceNode(node);
-  replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；参数重置，不自动执行";
+  replace.title = replace.disabled ? "起点、分区及区域端口、终点不能直接替换" : "替换当前块，保留位置与后续连接；重置参数并自动更新";
   document.getElementById("btn-delete-selected").disabled = !node || !(node.can_delete ?? node.block_id !== "partition_area");
   const empty = !APP_STATE?.nodes.length;
   document.getElementById("btn-clear-tree").disabled = empty;
@@ -1336,7 +1369,7 @@ async function openBlockDrawer(parentId, edge = null, replacement = null) {
     if (!groups.some(([key]) => key === ACTIVE_DRAWER_CAT)) ACTIVE_DRAWER_CAT = groups[0]?.[0] || null;
     document.getElementById("drawer-modal-title").textContent = replacement ? "替换选中积木" : parentId === null ? "新增独立起点" : edge ? "在连线中插入步骤" : "选择要拼接的积木块";
     document.getElementById("drawer-upstream-info").textContent = replacement ?
-      `替换「${blockLabel(replacement)}」 · 保留位置、后续连接和下游设置；当前块参数重置，旧图件勾选清除，不自动执行。输入轴 [${(data.upstream_axes || []).join(", ")}]` :
+      `替换「${blockLabel(replacement)}」 · 保留位置、后续连接和下游设置；当前块参数重置，旧图件勾选清除，自动计算当前块。输入轴 [${(data.upstream_axes || []).join(", ")}]` :
       parentId === null ? "新起点独立选择数据；不替换已有起点或分支。可先使用相同文件，再在导入中切换。" :
       `${edge ? `插入 ${parentId} → ${edge.child_id} · 只改这一条连线` : `追加 / 分叉于 ${parentId}`} · 输入轴 [${(data.upstream_axes || []).join(", ")}]`;
     renderDrawerTabs();
@@ -1420,7 +1453,7 @@ function renderDrawerGrid() {
           body: JSON.stringify(replacement ? { block_id: blk.block_id } : { parent_id: parentId, block_id: blk.block_id, ...(edge || {}) }) });
         closeBlockDrawer();
         applyState(res.state, res.replaced_node_id || res.added_node_id);
-        showToast(replacement ? `已替换为：${blockLabel(blk)}；点击 ▶ 执行` : `已拼接积木：${blockLabel(blk)}`);
+        showToast(replacement ? `已替换为：${blockLabel(blk)}；自动更新` : `已拼接积木：${blockLabel(blk)}`);
       } catch (err) { showToast((replacement ? "替换失败: " : "拼接失败: ") + err.message, 3500); }
       finally { submitting = false; add.disabled = false; }
     });
@@ -1463,7 +1496,7 @@ async function verifyOrAttachTempBlock(attachToTree) {
   const fb = document.getElementById("smith-verify-feedback");
   try {
     const res = await apiFetch("/api/agent/verify-temp-block", {
-      method: "POST",
+      method: "POST", previewOnly: !attachToTree,
       body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, code, attach_to_tree: attachToTree }),
     });
     const hc = res.hardcoded_warnings || [];
@@ -1575,6 +1608,25 @@ async function updateExportSettings() {
   finally { controls.forEach(control => { control.disabled = false; }); }
 }
 
+function figureDownloadName(disposition, node, slotId, target, format) {
+  const plain = disposition.match(/\bfilename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+  let filename = plain?.[1] || plain?.[2];
+  const encoded = disposition.match(/\bfilename\*\s*=\s*utf-8'[^']*'([^;]+)/i)?.[1];
+  if (encoded) {
+    try { filename = decodeURIComponent(encoded.trim()); } catch { /* use the plain name or the local label */ }
+  }
+  if (target === "image") return filename || `EELS_Figure.${format}`;
+  // An older running service may still send the original generic name.
+  if (/\.zip$/i.test(filename || "") && !/^EELS_Figure(?:_(?:npy|mat|txt))?\.zip$/i.test(filename)) {
+    return filename;
+  }
+  const labels = {linked_eels: "EELS", linked_haadf: "HAADF", linked_fit: "原谱与拟合", linked_residual: "残差"};
+  const figure = [...(node?.figures || []), ...(node?.linked_figures || [])].find(f => f.slot_id === slotId);
+  const safe = value => [...value.replace(/[^\p{L}\p{N}_-]+/gu, "_").replace(/^[_-]+/, "")]
+    .slice(0, 32).join("").replace(/[_-]+$/, "") || "figure";
+  return `${safe((node && blockLabel(node)) || "积木")}-${safe(labels[slotId] || figure?.title || slotId)}.zip`;
+}
+
 async function downloadFigure(nodeId, slotId, target, button) {
   button.dataset.exporting = "true";
   button.disabled = true;
@@ -1586,11 +1638,13 @@ async function downloadFigure(nodeId, slotId, target, button) {
   try {
     await flushExportUpdates();
     if (rootDatasetSignature() !== dataset) throw new Error("数据来源已切换，请重新选择图件");
-    if (APP_STATE.nodes.find(n => n.node_id === nodeId)?.pending) throw new Error("图件待更新，请先点击 ▶ 执行当前积木或其上游");
+    const node = APP_STATE.nodes.find(n => n.node_id === nodeId);
+    if (node?.pending) throw new Error("图件待更新，请等当前块完成自动计算");
     const format = APP_STATE?.export_settings?.[`${target}_format`] || (target === "image" ? "png" : "npy");
     const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/figures/${encodeURIComponent(slotId)}/export?format=${format}${query}`);
     if (!response.ok) throw new Error((await response.json()).detail || "图件数据导出失败");
-    downloadBlob(await response.blob(), target === "image" ? `EELS_Figure.${format}` : `EELS_Figure_${format}.zip`);
+    const filename = figureDownloadName(response.headers.get("Content-Disposition") || "", node, slotId, target, format);
+    downloadBlob(await response.blob(), filename);
     task.end(target === "image" ? "已生成图片。" : "已生成数据与说明。");
     showToast(target === "image" ? "已导出图片，不改变流程勾选。" : "已导出数据与说明，不改变流程勾选。", 3500);
   } catch (error) { task.end(error.message, true); showToast("导出失败: " + error.message, 4500); }
@@ -1631,7 +1685,7 @@ function downloadBlob(blob, filename) {
 }
 
 // Poll a small immutable progress projection only during an explicit run. Never read live arrays.
-async function followExecution(url, requestedNode = null) {
+async function followExecution(url) {
   const base = APP_STATE, workspace = document.querySelector(".workspace");
   const priority = [...document.querySelectorAll("#tree-canvas-root .workflow-node")]
     .map(b => [b.getBoundingClientRect().y, b.dataset.nodeId]).sort((a,b) => a[0]-b[0]).map(a=>a[1]);
@@ -1651,7 +1705,7 @@ async function followExecution(url, requestedNode = null) {
             status_reason:n.node_id === progress.current ? "正在执行：" + blockLabel(n) : "", status:"running"};
         });
         setTreeFlow(progress.current);
-        applyState({...base,nodes,export_cart:[]},progress.current);
+        applyState({...base,nodes,export_cart:[]},progress.current,false);
         document.getElementById("card-"+progress.current)?.closest(".figure-stage")?.setAttribute("aria-busy","true");
         document.querySelector("#tree-canvas-root .is-running")?.scrollIntoView({block:"nearest",inline:"nearest"});
       }
@@ -1660,8 +1714,6 @@ async function followExecution(url, requestedNode = null) {
   }
   timer = setTimeout(poll,80);
   try {
-    // Manual clicks start the input effect immediately; polling takes over if an upstream block is replayed.
-    setTreeFlow(requestedNode);
     return await apiFetch(url, {method:"POST", body:JSON.stringify({priority}), allowZip:true,statusText:"正在执行流程…"});
   } finally {
     controller.abort(); clearTimeout(timer); workspace.inert = false;
@@ -1672,6 +1724,19 @@ async function followExecution(url, requestedNode = null) {
 
 /* --- Event Bindings --- */
 document.addEventListener("DOMContentLoaded", () => {
+  // Parameter drags have a local, uncommitted phase. A late worker response
+  // must not replace its slider/geometry SVG before pointerup commits it.
+  document.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button || e.ctrlKey || !e.target.closest(
+      '.params-box input[type=range], .geometry-editor svg, [data-stitch-edit], .local-spectrum-plot [data-window]')) return;
+    editingPointer = e.pointerId;
+    Live.stop();
+  }, true);
+  const endEdit = e => {
+    if (e.pointerId === editingPointer) { editingPointer = null; Live.schedule(); }
+  };
+  for (const type of ['pointerup','pointercancel','lostpointercapture']) document.addEventListener(type, endEdit, true);
+  window.addEventListener('pagehide', Live.stop);
   bootstrap(bindRecipeLibrary());
   ["export-image-format", "export-data-format"].forEach(id => document.getElementById(id).addEventListener("change", updateExportSettings));
   const tree = document.getElementById("tree-canvas-root");
@@ -1704,7 +1769,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       await flushExportUpdates();
       const res = await apiFetch(`/api/nodes/${encodeURIComponent(nid)}/release`, {method:"POST"});
-      applyState(res.state, ACTIVE_NODE_ID);
+      applyState(res.state, ACTIVE_NODE_ID, false);
       showToast("已释放当前块的结果；保留导出勾选和 PPT 页码。");
     } catch (e) { showToast(e.message,4000); syncTreeActions(); }
   };
@@ -1756,8 +1821,11 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-play").onclick = async () => {
     const button = document.getElementById("btn-play");
     button.disabled = true;
+    playing = true;
+    Live.stop();
     const task = ProjectStatus.begin("正在执行整棵积木树…");
     try {
+      await Live.drained();
       await flushExportUpdates();
       const result = await followExecution("/api/play");
       let message;
@@ -1776,6 +1844,6 @@ document.addEventListener("DOMContentLoaded", () => {
       try { applyState((await apiFetch("/api/workflow/state")).state, ACTIVE_NODE_ID); } catch (_) {}
       task.end("Play 失败：" + err.message, true); showToast(err.message, 4500);
     }
-    finally { button.disabled = false; }
+    finally { playing = false; button.disabled = false; }
   };
 });

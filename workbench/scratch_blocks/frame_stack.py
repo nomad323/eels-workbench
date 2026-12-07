@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..fit_jobs import fit_checkpoint
+
 from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import empty_output, reduce_array, tile_shape, tiles
 from .. import spectral_registration as reg
@@ -84,6 +86,7 @@ def _stack_array(array, names, plane, shifts, mode, mask=False, stats=None, q_sh
         target = out[key]
         target.fill(True if mask else 0.)
         for i, (dy, dx) in enumerate(shifts):
+            fit_checkpoint()
             sampled = _sample_tile(front[i], key, dy, dx, mask)
             if q_shifts is not None:
                 sampled = reg.sample_q(sampled[..., None], q_shifts[(i,) + key[:2]])[..., 0]
@@ -155,6 +158,7 @@ def _stack_zlp(pkt, plane, shifts, common, reference, mode, settings, stats, kee
             ref_bg = bg[reference][key]
             bg_out[key] = np.where(np.isfinite(ref_bg), ref_bg, np.nan)
         for i, (dy, dx) in enumerate(shifts):
+            fit_checkpoint()
             if i == reference:
                 continue
             moving = _sample_tile(front[i], key, dy, dx)
@@ -304,6 +308,7 @@ def _stack_packet(pkt, params, ctx):
             # Reuse only the small 2D projections across the search passes.
             guides = empty_output((frames, *ref.shape))
             for i in range(frames):
+                fit_checkpoint()
                 guides[i] = ref if i == reference else _guide(guide_array[i])
         reg_guides = (np.stack([_collapse_locked_axis(guides[i], collapse_axis) for i in range(frames)])
                       if use_collapsed else guides)
@@ -327,6 +332,7 @@ def _stack_packet(pkt, params, ctx):
     reports, warnings = [], list(pkt.warnings)
     common = np.isfinite(ref)
     for i in range(frames):
+        fit_checkpoint()
         moving = ref if i == reference else (guides[i] if guides is not None else _guide(guide_array[i]))
         if spatial_align == "none":
             report = {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1. if i == reference else np.nan, "search_boundary": False}
@@ -409,19 +415,20 @@ def render(pkt, params, ctx):
     front, _ = _front(pkt.haadf if pkt.haadf is not None else pkt.data, names, plane, 1)
     image = _guide(front[0])
     title = "叠谱 · " + ("求和" if info["mode"] == "sum" else "平均") + " · " + info["guide_source"]
+    export_name = "HAADF_导引图" if info["guide_source"] == "HAADF" else "EELS_投影"
     if len(plane) == 2:
         y, x = plane
-        result = make_image_figure(image, slot_id="stacked_image", title=title,
+        result = make_image_figure(image, slot_id="stacked_image", title=title, export_name=export_name,
             x_vals=pkt.axis_values(x), y_vals=pkt.axis_values(y),
             x_label=pkt.axis_label(x), y_label=pkt.axis_label(y), cmap=params.get("cmap", "magma"),
             local_origin=info['guide_source'] == 'HAADF' or pkt.modality == 'HAADF')
     else:
         result = make_spectra_figure(pkt.axis_values(plane[0]), {title: image[0]},
-            slot_id="stacked_image", title=title, e_label=pkt.axis_label(plane[0]))
+            slot_id="stacked_image", title=title, export_name=export_name, e_label=pkt.axis_label(plane[0]))
     shifts = info["sample_shifts_px"]
     curves = {f"采样 Δ{a} (px)": shifts[:, j] for a, j in zip(plane, (0, 1) if len(plane) == 2 else (1,))}
     trace = make_spectra_figure(info["frame_values"], curves, slot_id="frame_shift_trace",
-        title="叠谱 · 帧间采样位移", e_label=info["frame_label"], y_label_override="采样位移 (px)")
+        title="叠谱 · 帧间采样位移", export_name="帧间位移", e_label=info["frame_label"], y_label_override="采样位移 (px)")
     scores = [r["highpass_ncc"] for r in info["registration"]
               if r["frame"] != info["reference_frame"] and np.isfinite(r["highpass_ncc"])]
     metrics = {"叠加帧数": len(shifts), "参考帧 (从 0 起)": info["reference_frame"],

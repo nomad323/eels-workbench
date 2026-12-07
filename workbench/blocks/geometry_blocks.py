@@ -355,7 +355,7 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
         display = slice(indices[0], indices[-1] + 1) if len(indices) >= 2 else slice(None)
         eq_map = mean_projection(qe[..., display], keep=2)
         figs.append(make_image_figure(
-            eq_map, slot_id="zlp_aligned_eq", title=f"ZLP Align · q–E ({pkt.sample_id})",
+            eq_map, slot_id="zlp_aligned_eq", export_name="EELS_投影", title=f"ZLP Align · q–E ({pkt.sample_id})",
             x_vals=e_vals[display], y_vals=pkt.axis_values("q"),
             x_label=pkt.axis_label("E"), y_label=pkt.axis_label("q"), norm_mode="asinh",
         ))
@@ -364,6 +364,7 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
             e_vals,
             {"校准后 EELS": after_spec},
             slot_id="zlp_aligned_spectra",
+            export_name="EELS_均谱",
             title=f"ZLP Align · EELS ({pkt.sample_id})",
             e_label=pkt.axis_label("E"),
             e_range=(center_e - zoom_width, center_e + zoom_width),
@@ -376,6 +377,7 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
             make_image_figure(
                 shift_map,
                 slot_id="zlp_shift_map",
+                export_name="能量漂移",
                 title="逐像素能量漂移分布 ΔE0",
                 cmap="RdBu_r",
                 x_vals=pkt.axis_values([axis for axis in pkt.axes if axis != "E"][1]),

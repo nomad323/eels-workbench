@@ -74,9 +74,11 @@ def local_curve(pkt, array, indices, support=None):
     return values
 
 
-def haadf_coordinate(pkt, axis):
+def haadf_coordinate(pkt, axis, *, calibration=False):
+    def serialize(coord):
+        return coord.calibration() if calibration else coord.to_dict()
     current = pkt.coords.get(axis)
-    fallback = current.to_dict() if current else dict(offset=0., scale=1., unit="px")
+    fallback = serialize(current or AxisCoord(unit="px"))
     own = pkt.meta.get("haadf_coordinates", {}).get(axis)
     source = pkt.meta.get("source_spatial_coordinates", {}).get(axis)
     if own is None:
@@ -84,9 +86,11 @@ def haadf_coordinate(pkt, axis):
     if current is not None and source and source["unit"] == current.unit and source["scale"]:
         offset = own["offset"] + (current.offset - source["offset"]) / source["scale"] * own["scale"]
         scale = own["scale"] * current.scale / source["scale"]
-        return AxisCoord(scale, offset, own["unit"], current.indices).to_dict()
+        return serialize(AxisCoord(scale, offset, own["unit"], current.indices))
     # No calibration relating the two grids; do not present false regular spacing.
-    return fallback if current is not None and current.indices is not None else dict(own)
+    if current is not None and current.indices is not None:
+        return fallback
+    return serialize(AxisCoord(own["scale"], own["offset"], own["unit"], own.get("indices")))
 
 
 def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):

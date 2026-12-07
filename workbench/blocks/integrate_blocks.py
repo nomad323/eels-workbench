@@ -7,6 +7,7 @@ import numpy as np
 from ..block_spec import BlockDefinition, ParamSpec, register_block
 from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
 from ..kernels.large_arrays import float64_input, reduce_array
+from ..kernels.npy_io import AxisCoord
 from ..packet import DataPacket
 from .. import registered_sum
 from .. import spectral_registration as reg
@@ -27,6 +28,31 @@ def selected_axes(pkt: DataPacket, params: dict[str, Any]) -> list[str]:
 
 
 def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
+    align = registered_sum.enabled(params)
+    out = _integrate_axes(pkt, params, align)
+    # Keep upstream diagnostics for provenance, but only show work done by
+    # this block. copy_with and the reducers preserve untouched meta values.
+    local = {key: out.meta[key] for key in ("frame_stack", "registered_sum", "q_smile_correction")
+             if key in out.meta and out.meta[key] is not pkt.meta.get(key)}
+    stages = {}
+    if zlp := local.get("frame_stack", {}).get("zlp_alignment"):
+        stages["跨 t（同叠谱）"] = zlp["zlp_method"]
+    if groups := local.get("registered_sum"):
+        stages["空间组内"] = groups["zlp_method"]
+    smile = local.get("q_smile_correction") or local.get("registered_sum", {}).get("q_smile_correction", {})
+    out.meta["integration_alignment"] = {
+        "enabled": bool(align), "stages": stages,
+        "matched": int(groups["matched"]) if groups else None,
+        "smile_shift_ch": smile["ptp_shift_ch"] if smile.get("applied") else None,
+    }
+    return out
+
+
+def _has_spatial_members(pkt, chosen):
+    return any(a in ('x', 'y', 'z') and pkt.data.shape[pkt.axes.index(a)] > 1 for a in chosen)
+
+
+def _integrate_axes(pkt, params, align):
     chosen = selected_axes(pkt, params)
     agg_mode = str(params.get("agg_mode", "mean_valid"))
     lo, hi = float(params.get("subrange_lo_pct", 0)) / 100, float(params.get("subrange_hi_pct", 100)) / 100
@@ -43,13 +69,10 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
         slicer[idx] = slice(start, stop)
         if pkt.axes[idx] in coords:
             coords[pkt.axes[idx]] = coords[pkt.axes[idx]].selected(length, slicer[idx])
-    if registered_sum.enabled(params) and any(a in ('x', 'y', 'z', 't') for a in chosen):
+    if align and ('t' in chosen or _has_spatial_members(pkt, chosen)):
         if agg_mode not in ('mean_valid', 'sum_valid'):
             raise ValueError('配准积分仅支持有效通道求和或平均')
         q_roi = slicer[pkt.axes.index('q')] if 'q' in pkt.axes else slice(None)
-        method_choice = str(params.get('zlp_method', 'voigt_mle'))
-        if pkt.haadf is None and method_choice == 'cross_correlation':
-            raise ValueError('互相关配准积分需要同网格 HAADF；可切换为 Pseudo-Voigt 分布配准或关闭配准。')
         from ..scratch_blocks.spatial_crop import transform_companions
         from ..scratch_blocks.frame_stack import _stack_packet
         # Position/time cuts select members first; q cuts are on the reference
@@ -64,14 +87,14 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
             chosen = [a for a in chosen if a != 't']
             if not chosen and q_roi == slice(None):
                 return pkt.copy_with(provenance=pkt.provenance + [f'integrate_t_{agg_mode}'])
-        if not any(a in ('x','y','z') and pkt.data.shape[pkt.axes.index(a)] > 1 for a in chosen):
-            follow = {**params, 'axes':chosen, 'register_members': bool('q' in chosen and method_choice == 'voigt_mle')}
+        if not _has_spatial_members(pkt, chosen):
+            follow = {**params, 'axes': chosen}
             if 'q' not in pkt.axes:
                 follow.update(subrange_lo_pct=0, subrange_hi_pct=100)
-            return _compute_spatial_integrate(pkt, follow, _ctx)
+            return _integrate_axes(pkt, follow, align)
         cfg = reg.settings(pkt, params)
         factors = {a:pkt.data.shape[pkt.axes.index(a)] for a in chosen if a in ('x','y','z')}
-        smile_q = ('q' in chosen and 'q' in pkt.axes and cfg['method'] == 'voigt_mle'
+        smile_q = ('q' in chosen and 'E' not in chosen and cfg['method'] == 'voigt_mle'
                    and cfg['q_smile_deg'] > 0 and pkt.data.shape[pkt.axes.index('q')] >= 4)
         drop_first = set(chosen) - ({'q'} if smile_q else set())
         if smile_q and agg_mode == 'mean_valid':
@@ -157,7 +180,7 @@ def _compute_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: di
         return out
 
     q_smile_meta = None
-    if (registered_sum.enabled(params) and chosen == ['q'] and pkt.axes == ['q', 'E']
+    if (align and chosen == ['q'] and pkt.axes == ['q', 'E']
             and str(params.get('zlp_method', 'voigt_mle')) == 'voigt_mle'
             and pkt.data.shape[pkt.axes.index('q')] >= 4):
         cfg = reg.settings(pkt, params)
@@ -231,9 +254,12 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
             values, pkt.series or {"积分结果": pkt.data},
             slot_id="integrated_eels_1d" if axis == "E" else "integrated_profile_1d",
             title=f"积分 ({pkt.sample_id})", e_label=pkt.axis_label(axis),
+            export_name="EELS" if axis == "E" else "剖面",
             e_range=(values[0] + lo * (values[-1] - values[0]), values[0] + hi * (values[-1] - values[0])),
             weight_mode=str(params.get("weight_mode", "none")) if axis == "E" else "none", log_y=bool(params.get("log_y", False)),
         )
+        if axis == "E" and fig.data_arrays:
+            fig.data_description["signal"] = {"axes": ["E"], "calibrations": [pkt.coords.get("E", AxisCoord()).calibration()]}
     elif pkt.data.ndim == 0:
         fig = make_image_figure(np.asarray(pkt.data).reshape(1, 1), slot_id="integrated_scalar", title="全轴聚合")
     else:
@@ -250,14 +276,17 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
                                 x_label=pkt.axis_label(x_axis), y_label=pkt.axis_label(y_axis), cmap="viridis", norm_mode="asinh",
                                 local_origin=pkt.modality == 'HAADF' and {x_axis, y_axis} <= {'x', 'y', 'z'})
     metrics = {"输出维度": str(pkt.axes)}
-    if "registered_sum" in pkt.meta:
-        rs = pkt.meta["registered_sum"]
-        metrics["ZLP 配准"] = "Pseudo-Voigt 泊松最大似然 + 4D 解耦" if rs.get("method") == "voigt_poisson_mle_4d" else "局部互相关 (备用)"
-        metrics["已配准成员数"] = rs.get("matched", 0)
-        if rs.get("q_smile_correction", {}).get("applied"):
-            metrics["q 非等色弯曲校正 (ch)"] = round(rs["q_smile_correction"]["ptp_shift_ch"], 3)
-    elif pkt.meta.get("q_smile_correction", {}).get("applied"):
-        metrics["q 非等色弯曲校正 (ch)"] = round(pkt.meta["q_smile_correction"]["ptp_shift_ch"], 3)
+    if alignment := pkt.meta.get("integration_alignment"):
+        stages = [f"{stage}：{reg.ZLP_METHODS[method]}" for stage, method in alignment["stages"].items()]
+        if alignment["smile_shift_ch"] is not None:
+            stages.append("q 非等色弯曲校正")
+            metrics["q 非等色弯曲校正 (ch)"] = round(alignment["smile_shift_ch"], 3)
+        if alignment["matched"] is not None:
+            metrics["已匹配成员谱数"] = alignment["matched"]
+        if not alignment["enabled"]:
+            metrics["积分前对齐"] = "关闭（直接积分）"
+        else:
+            metrics["积分前对齐"] = "；".join(stages) if stages else "未应用（没有执行谱对配准或 q 弯曲校正）"
     if pkt.data.ndim > 2:
         metrics["预览"] = "按位置查看局部 EELS；静态图为二维均值投影" if "E" in pkt.axes else "二维均值投影"
     return [fig], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
@@ -285,7 +314,10 @@ register_block(
                     {"value": "sum_valid", "label": "有效支持像素总计数 (Sum)"},
                 ],
             ),
-            *registered_sum.controls(temporal=True),
+            *registered_sum.controls(
+                temporal=True, label="先对齐 EELS，再积分", default=True,
+                description="新块默认开启，与叠谱同用 Pseudo-Voigt 泊松最大似然 + 4D 解耦。没有实测零峰时请关闭。",
+            ),
             ParamSpec("subrange_lo_pct", "子区间裁切起点 (%)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=90.0, step=1.0),
             ParamSpec("subrange_hi_pct", "子区间裁切终点 (%)", kind="slider", tier="heavy", default=100.0, min_val=10.0, max_val=100.0, step=1.0),
             ParamSpec("view_e_lo_pct", "显示能区左端 (% 实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=95.0, step=1.0),

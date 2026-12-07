@@ -17,7 +17,9 @@ import numpy as np
 import uvicorn
 
 from tests.test_frame_stack import zlp_packet
+from workbench.blocks.ingest_blocks import _compute_ingest
 from workbench.engine import WorkbenchEngine
+from workbench.import_data import item_from_selection, resolve_import
 from workbench.kernels.npy_io import scan_synchronized_directory
 
 
@@ -99,6 +101,36 @@ class FrameStackHTTPTests(unittest.TestCase):
                                 np.testing.assert_array_equal(actual, array)
                             self.assertIsNone(archive.testzip())
                     self.assertEqual({f['slot_id'] for f in ui['linked_figures']},{'linked_eels','linked_haadf'})
+                    reused_dir = root / 'reuse'
+                    reused_dir.mkdir()
+                    for kind in ('EELS', 'HAADF'):
+                        stem = f'叠谱-{kind}'
+                        payload = request(f'/api/nodes/{nid}/figures/linked_{kind.lower()}/export?format=npy', binary=True)
+                        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                            for ext in ('npy', 'json'):
+                                name = f'{stem}.{ext}'
+                                (reused_dir / name).write_bytes(archive.read(name))
+                    selection = resolve_import(reused_dir, combination='paired',
+                        files={'eels': '叠谱-EELS.npy', 'haadf': '叠谱-HAADF.npy'})
+                    item = item_from_selection(reused_dir, selection)
+                    reused = _compute_ingest(None, {}, {'paired_item': item})
+                    self.assertEqual(reused.axes, ['y', 'x', 'q', 'E'])
+                    self.assertNotIn('t', reused.coords)
+                    self.assertEqual(reused.coords, output.coords)
+                    for a in output.axes:
+                        np.testing.assert_array_equal(reused.axis_values(a), output.axis_values(a))
+                    np.testing.assert_array_equal(reused.data, output.data)
+                    np.testing.assert_array_equal(reused.haadf, output.haadf)
+
+                    # The previous export schema already contained the axis order,
+                    # but its JSON did not contain the coordinates themselves.
+                    metadata = json.loads(item.eels_json.read_text(encoding='utf-8'))
+                    del metadata['description']['signal']
+                    item.eels_json.write_text(json.dumps(metadata), encoding='utf-8')
+                    legacy = _compute_ingest(None, {}, {'paired_item': item})
+                    self.assertEqual(legacy.axes, ['y', 'x', 'q', 'E'])
+                    self.assertEqual(legacy.coords['E'].unit, 'ch')
+                    self.assertTrue(any('旧版导出 JSON' in warning for warning in legacy.warnings))
                     terminal = request('/api/endpoints', {})['added_node_id']
                     request(f'/api/nodes/{nid}/check-figure',{'slot_id':'linked_eels','checked':True,'target':'data'})
                     with patch.object(engine, '_evaluate', wraps=engine._evaluate) as evaluate:

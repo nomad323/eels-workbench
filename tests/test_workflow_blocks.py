@@ -55,8 +55,12 @@ class WorkflowBlockTests(unittest.TestCase):
     def partition(self):
         return self.engine.add_child_block(self.root.node_id, "auto_partition")
 
+    def plain_integral(self, parent, **params):
+        # This workflow fixture is high-loss; its reductions don't use a ZLP.
+        return self.engine.add_child_block(parent, "eels_spatial_integrate", {"register_members": False, **params})
+
     def test_named_axis_multiselection_including_energy_and_empty_selection(self):
-        p = BLOCK_REGISTRY["eels_spatial_integrate"].default_params()
+        p = {**BLOCK_REGISTRY["eels_spatial_integrate"].default_params(), "register_members": False}
         for axes in (["x"], ["y", "x"], ["E"], ["y", "E"], ["x", "y", "E"], []):
             with self.subTest(axes=axes):
                 result = _compute_spatial_integrate(self.packet, {**p, "axes": axes}, {})
@@ -80,8 +84,8 @@ class WorkflowBlockTests(unittest.TestCase):
                                        coords={**self.packet.coords, "E": AxisCoord(.2, -9., "eV")})
         self.engine.set_dataset(self.dataset("zlp_warning", packet))
         align = self.engine.add_child_block(self.root.node_id, "zlp_energy_align")
-        integral = self.engine.add_child_block(align.node_id, "eels_spatial_integrate", {"axes": ["y"]})
-        leaf = self.engine.add_child_block(integral.node_id, "eels_spatial_integrate", {"axes": []})
+        integral = self.plain_integral(align.node_id, axes=["y"])
+        leaf = self.plain_integral(integral.node_id, axes=[])
         warning = self.engine.cached_packets[align.node_id].warnings[-1]
         self.assertIn("1 条谱寻峰失败", warning)
 
@@ -116,7 +120,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertIs(display.data, output.data)
 
     def test_legacy_axes_and_cropped_coordinate_companions(self):
-        p = BLOCK_REGISTRY["eels_spatial_integrate"].default_params()
+        p = {**BLOCK_REGISTRY["eels_spatial_integrate"].default_params(), "register_members": False}
         result = _compute_spatial_integrate(self.packet, {**p, "axes_mode": "dim0_only"}, {})
         np.testing.assert_allclose(result.data, self.packet.data.mean(axis=0))
         result = _compute_spatial_integrate(self.packet, {**p, "axes": ["y"], "subrange_lo_pct": 25, "subrange_hi_pct": 75}, {})
@@ -127,7 +131,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertEqual(result.masks["original"].shape, (2,))
 
     def test_named_axes_use_input_not_output(self):
-        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate", {"axes": ["x", "y"]})
+        integral = self.plain_integral(self.root.node_id, axes=["x", "y"])
         node = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == integral.node_id)
         self.assertEqual(node["title"], "积分")
         self.assertEqual(node["params_schema"][0]["label"], "积分轴")
@@ -135,10 +139,56 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertEqual([o["value"] for o in node["params_schema"][0]["options"]], ["y", "x", "E"])
         self.assertEqual(node["params_values"]["axes"], ["x", "y"])
 
+    def test_integral_registration_defaults_on_for_new_nodes_only(self):
+        self.item.eels_path = None  # In-memory source; no upload barrier.
+        self.engine.manual_execution = True
+        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate", {"axes": ["x"]})
+
+        def schema():
+            node = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == integral.node_id)
+            return node["params_values"], {p["name"]: p for p in node["params_schema"]}
+
+        values, specs = schema()
+        self.assertIs(values["register_members"], True)
+        self.assertEqual(specs["register_members"]["kind"], "checkbox")
+        self.assertEqual(specs["register_members"]["label"], "先对齐 EELS，再积分")
+        self.assertEqual(specs["zlp_method"]["kind"], "select")
+        self.assertEqual(values["zlp_method"], "voigt_mle")
+        self.assertEqual([o["value"] for o in specs["zlp_method"]["options"]], ["voigt_mle", "cross_correlation"])
+        self.assertNotIn(integral.node_id, self.engine.cached_results)
+        self.engine.load_recipe_dict(self.engine.export_recipe_dict())
+        self.assertIs(schema()[0]["register_members"], True)
+
+        self.engine.update_node_params(integral.node_id, {"register_members": False})
+        recipe = self.engine.export_recipe_dict()
+        self.engine.load_recipe_dict(recipe)
+        self.assertIs(schema()[0]["register_members"], False)
+        self.assertEqual(schema()[1]["zlp_method"]["kind"], "hidden")
+
+        raw = next(n for n in recipe["nodes"] if n["node_id"] == integral.node_id)
+        del raw["params"]["register_members"]
+        self.engine.load_recipe_dict(recipe)
+        self.assertIs(schema()[0]["register_members"], False)
+        self.assertNotIn("register_members", raw["params"])
+        for bid in ("spatial_pooling", "auto_partition"):
+            self.assertIs(BLOCK_REGISTRY[bid].default_params()["register_members"], False)
+
+    def test_new_integral_uses_default_registration_on_low_loss_spectra(self):
+        e = np.arange(65)
+        peaks = np.array([[27., 30.], [32., 35.]])
+        data = 1. + 2000. * np.exp(-.5 * ((e - peaks[..., None]) / 2.) ** 2)
+        pkt = DataPacket("low_loss", axes=["y", "x", "E"], data=data, coords={"E": AxisCoord(.02, -.60, "eV")})
+        self.engine.set_dataset(self.dataset("low_loss", pkt))
+        aligned = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        plain = self.plain_integral(self.root.node_id)
+        result = self.engine.cached_results[aligned.node_id]
+        self.assertIn("空间组内：Pseudo-Voigt", result.metrics["积分前对齐"])
+        self.assertGreater(np.nanmax(result.packet.data), 1.2 * np.nanmax(self.engine.cached_packets[plain.node_id].data))
+
     def test_z_alias_and_four_dimensional_named_axes_retain_semantics(self):
         qpacket = self.packet.copy_with(axes=["z", "q", "E"], coords={"z": AxisCoord(2, -1, "nm"), "q": AxisCoord(.1, -.2, "1/Å"), "E": self.packet.coords["E"]})
         self.engine.set_dataset(self.dataset("q_sample", qpacket))
-        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        integral = self.plain_integral(self.root.node_id)
         node = next(n for n in self.engine.serialize_state()["nodes"] if n["node_id"] == integral.node_id)
         self.assertEqual(node["params_schema"][0]["options"], [
             {"value": "z", "label": "x"}, {"value": "q", "label": "q"}, {"value": "E", "label": "E"}])
@@ -199,7 +249,7 @@ class WorkflowBlockTests(unittest.TestCase):
             self.assertTrue(np.all(np.isnan(packet.haadf[~mask])))
         np.testing.assert_array_equal(total, 1)
         other = self.engine.cached_packets[areas[1].node_id]
-        child = self.engine.add_child_block(areas[0].node_id, "eels_spatial_integrate")
+        child = self.plain_integral(areas[0].node_id)
         self.engine.update_node_params(child.node_id, {"axes": ["y"]})
         self.assertIs(other, self.engine.cached_packets[areas[1].node_id])
         np.testing.assert_array_equal(self.packet.data, source_data)
@@ -208,7 +258,7 @@ class WorkflowBlockTests(unittest.TestCase):
     def test_fewer_regions_pause_old_ports_without_destroying_work_then_restore(self):
         part = self.partition()
         last = f"{part.node_id}_area_3"
-        child = self.engine.add_child_block(last, "eels_spatial_integrate", {"axes": ["y", "x"]})
+        child = self.plain_integral(last, axes=["y", "x"])
         self.engine.update_node_params(part.node_id, {"n_regions": 2})
         self.assertIn(child.node_id, self.engine.nodes)
         self.assertTrue(self.engine.cached_packets[last].meta["unavailable"])
@@ -244,7 +294,7 @@ class WorkflowBlockTests(unittest.TestCase):
         part = self.partition()
         extra = f"{part.node_id}_area_3"
         valid = f"{part.node_id}_area_1"
-        child = self.engine.add_child_block(extra, "eels_spatial_integrate")
+        child = self.plain_integral(extra)
         self.engine.delete_subtree(valid)
         self.assertEqual(part.params["n_regions"], 3)
         self.assertNotIn(valid, self.engine.nodes)
@@ -264,7 +314,7 @@ class WorkflowBlockTests(unittest.TestCase):
 
     def test_insert_parent_edge_preserves_sibling_identity_settings_and_cached_output(self):
         part = self.partition()
-        sibling = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        sibling = self.plain_integral(self.root.node_id)
         old_sibling = self.engine.cached_packets[sibling.node_id]
         old_params = dict(self.engine.nodes[part.node_id].params)
         inserted = self.engine.insert_on_edge(self.root.node_id, part.node_id, "eels_spatial_integrate", {"axes": []})
@@ -282,7 +332,8 @@ class WorkflowBlockTests(unittest.TestCase):
         part = self.partition()
         ids = [f"{part.node_id}_area_{i}" for i in range(1, 4)]
         compare = self.engine.add_child_block(ids[0], "cross_branch_compare", {"ref_node_ids": ids[1:]})
-        inserted = self.engine.insert_on_edge(ids[1], compare.node_id, "eels_spatial_integrate", edge_kind="reference")
+        inserted = self.engine.insert_on_edge(ids[1], compare.node_id, "eels_spatial_integrate",
+                                              {"register_members": False}, edge_kind="reference")
         self.assertEqual(self.engine.nodes[compare.node_id].parent_id, ids[0])
         self.assertEqual(self.engine.nodes[compare.node_id].params["ref_node_ids"], [inserted.node_id, ids[2]])
         self.assertEqual(len(self.engine.cached_packets[compare.node_id].series), 3)
@@ -333,7 +384,7 @@ class WorkflowBlockTests(unittest.TestCase):
     def test_endpoint_connects_only_terminal_frontier_and_light_edits_keep_the_count(self):
         original = self.engine.cached_packets[self.root.node_id]
         terminal = self.engine.add_endpoint({"report_name": "Unified", "formats": ["png"]})
-        child = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        child = self.plain_integral(self.root.node_id)
         self.assertIs(self.engine.cached_packets[self.root.node_id], original)
         self.assertEqual(set(self.engine._dependencies(terminal)), {child.node_id})
         second = self.engine.add_endpoint()
@@ -350,7 +401,7 @@ class WorkflowBlockTests(unittest.TestCase):
             self.engine.update_node_params(child.node_id, {"ref_node_ids": [terminal.node_id]})
 
     def test_legacy_sink_settings_survive_producer_deletion_and_reanchor_without_dropping_selections(self):
-        child = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        child = self.plain_integral(self.root.node_id)
         stale = f"{child.node_id}::integrated_eels_1d"
         selections = [stale, f"{self.root.node_id}::mean"]
         terminal = self.engine.add_child_block(child.node_id, "export_sink", {
@@ -385,7 +436,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertNotIn(area5, self.engine._dependencies(terminal))
 
     def test_independent_image_data_ppt_checks_global_formats_and_recipe_roundtrip(self):
-        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        integral = self.plain_integral(self.root.node_id)
         for node in self.engine.nodes.values():
             node.checked_figures.clear()
         terminal = self.engine.add_endpoint()
@@ -466,7 +517,7 @@ class WorkflowBlockTests(unittest.TestCase):
         self.assertEqual(self.engine.export_recipe_dict(), before)
 
     def test_play_multiple_ppts_images_and_batch_have_independent_selections(self):
-        integral = self.engine.add_child_block(self.root.node_id, "eels_spatial_integrate")
+        integral = self.plain_integral(self.root.node_id)
         key1 = f"{self.root.node_id}::mean"
         key2 = f"{integral.node_id}::integrated_eels_1d"
         first = self.engine.add_child_block(self.root.node_id, "export_sink", {

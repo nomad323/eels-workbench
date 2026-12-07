@@ -1,4 +1,7 @@
-"""Ephemeral fit controls; no arrays, workflow parameters or preview history here."""
+"""Cooperative controls shared by live block jobs and the legacy interactive fit API.
+
+The token owns only cancellation/pause state, never scientific arrays or previews.
+"""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Condition, Lock
@@ -53,7 +56,7 @@ class FitJob:
 
 
 class FitJobs:
-    """Reserve before PATCH so even a pause/cancel arriving before work starts is honored."""
+    """Reserve before execution so a pause/cancel arriving before work starts is honored."""
     def __init__(self):
         self.lock = Lock()
         self.entries = {}

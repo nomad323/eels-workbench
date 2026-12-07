@@ -73,8 +73,9 @@ class DirectoryImportQueue:
                 if match["ext"].lower() != "json":
                     bucket[role].append(name)
             if unmatched and (not buckets or any(Path(name).suffix.lower() in (".npy", ".dm4") for name in unmatched)):
-                # Nonstandard data remain available even beside numbered sources.
-                buckets[("", "import", "")] = {"eels": [], "haadf": [], "names": unmatched}
+                # Only numbered groups infer data roles. The manual group can
+                # combine independently renamed files from this same directory.
+                buckets[("", "import", "")] = {"eels": [], "haadf": [], "names": names}
             for key, bucket in sorted(buckets.items(), key=lambda item: (item[0][1], int(item[0][2] or 0), item[0][0])):
                 if key[1] != "import" and not bucket["roles"].intersection(bases):
                     continue
@@ -116,9 +117,8 @@ class DirectoryImportQueue:
                  and previous["files"].get(role) and name != previous["files"][role]]
         for role in stale:
             merged.pop(role, None)
-        selection = resolve_import(group["directory"], combination=previous["combination"],
-                                   files=merged, allow_uncalibrated=allow_uncalibrated)
-        selection["available"] = sorted(allowed)
+        selection = resolve_import(group["directory"], combination=previous["combination"], files=merged,
+                                   allow_uncalibrated=allow_uncalibrated, _available=sorted(allowed))
         group["selection"] = selection
         for role in stale:
             group["manual_files"].pop(role, None)

@@ -40,6 +40,7 @@ def generate_scratch_block_template(prompt: str, packet_summary: dict[str, Any])
         sys_instruction = (
             "你是 STEM-EELS 工作台的受限造块工匠。严禁访问外部文件或运行探索命令。"
             "请仅输出一段纯 Python 代码（不要 Markdown 围栏解释），定义 `BLOCK_SPEC = BlockDefinition(...)`。\n"
+            "为自定义图传简短稳定的 export_name；ZIP 名已带块名，图名不重复块名、样品号或位置，普通 EELS 图用 EELS。\n"
             f"当前节点 DataPacket Claim-Check 摘要: {json.dumps(packet_summary, ensure_ascii=False)}\n"
             f"用户需求: {prompt}\n"
         )
@@ -92,12 +93,13 @@ def render(pkt, params, ctx):
             e_vals, {{"代表谱": mean_s}},
             slot_id="{slug}_windows",
             title="双能量窗比值提取位置指示",
+            export_name="EELS_选窗",
             e_label=pkt.axis_label("E"),
             shaded_windows=[(wins[0][0], wins[0][1], "#2563EB"), (wins[1][0], wins[1][1], "#DC2626")] if len(wins)==2 else None,
         )
     ]
     if isinstance(ratio, np.ndarray) and ratio.ndim >= 2:
-        figs.append(make_image_figure(ratio if ratio.ndim==2 else ratio[0], slot_id="{slug}_map", title="双峰积分强度比值分布 (I₁/I₂)", cmap=str(params["cmap"])))
+        figs.append(make_image_figure(ratio if ratio.ndim==2 else ratio[0], slot_id="{slug}_map", title="双峰积分强度比值分布 (I₁/I₂)", export_name="比值图", cmap=str(params["cmap"])))
     med_r = float(np.nanmedian(ratio)) if ratio is not None else 0.0
     return figs, {{"中位强度比 I₁/I₂": round(med_r, 4)}}, "ok", ""
 
@@ -146,6 +148,7 @@ def render(pkt, params, ctx):
         e_vals, curves,
         slot_id="{slug}_spec",
         title={fig_title},
+        export_name="EELS",
         e_label=pkt.axis_label("E"),
         normalize=bool(params["normalize"]),
     )

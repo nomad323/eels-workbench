@@ -11,6 +11,8 @@ import tempfile
 
 import numpy as np
 
+from ..fit_jobs import fit_checkpoint
+
 # Storage/iteration policy, not scientific parameters. A float64 tile is ≤ 8 MiB.
 TILE_VALUES = 1 << 20
 MAP_BYTES = 128 << 20
@@ -60,6 +62,7 @@ def empty_output(shape, dtype=np.float64):
             if not reserved:
                 zeros = bytes(min(1 << 20, nbytes))
                 for offset in range(0, nbytes, len(zeros)):
+                    fit_checkpoint()
                     fp.write(zeros[:min(len(zeros), nbytes - offset)])
                 fp.flush()
                 os.fsync(fp.fileno())
@@ -85,6 +88,7 @@ def tiles(shape, steps=None):
     steps = steps or tile_shape(shape)
     grid = tuple((n + s - 1) // s for n, s in zip(shape, steps))
     for index in np.ndindex(grid):
+        fit_checkpoint()
         yield tuple(slice(i * s, min((i + 1) * s, n)) for i, s, n in zip(index, steps, shape))
 
 

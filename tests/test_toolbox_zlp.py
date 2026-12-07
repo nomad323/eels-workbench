@@ -283,7 +283,7 @@ class ToolboxPacketTests(unittest.TestCase):
             source = engine._create_node("test_zlp_source", None)
             engine.execute_dirty()
             block = engine.add_child_block(source.node_id, "zlp_exppoly2", {"window_mode": "manual"})
-            child = engine.add_child_block(block.node_id, "eels_spatial_integrate")
+            child = engine.add_child_block(block.node_id, "eels_spatial_integrate", {"register_members": False})
             self.assertTrue(engine.cached_packets[block.node_id].meta["unavailable"])
             self.assertTrue(engine.cached_packets[child.node_id].meta["unavailable"])
             engine.update_node_params(block.node_id, {"primary_windows": params["primary_windows"]})
