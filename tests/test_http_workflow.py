@@ -886,6 +886,77 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 400); error.exception.close()
                 self.assertFalse((folder / '.workbench-imports.json').exists())
 
+    def test_batch_play_replays_applied_directory_imports_and_warns_when_only_current(self):
+        recipe = Path(__file__).resolve().parents[1] / 'recipes' / '默认双分支对比线__对齐_全谱_自动分区.workflow.json'
+        names = sorted(p.name for p in self.data_dir.iterdir() if p.stem.endswith((' 131', ' 132')))
+        boundary = 'workbench-batch-directory-boundary'
+        body = []
+        for relative in ('run', 'copy'):  # 'copy' stays queued and is never applied
+            for name in names:
+                body += [f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{relative}/{name}"\r\n'
+                         'Content-Type: application/octet-stream\r\n\r\n'.encode(), (self.data_dir / name).read_bytes(), b'\r\n']
+        body = b''.join(body) + f'--{boundary}--\r\n'.encode()
+        def play_batch(numbers):
+            with tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary) / 'session'; folder.mkdir()
+                isolated = WorkbenchEngine(temporary, manual_execution=True)
+                (isolated.recipes_dir / recipe.name).write_bytes(recipe.read_bytes())
+                with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, IMPORT_QUEUE=None):
+                    upload = Request(self.origin + '/api/imports/upload-directory', data=body, method='POST',
+                                     headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                    with urlopen(upload, timeout=60) as response:
+                        groups = {g['acq_id']: g['group_id'] for g in json.loads(response.read())['queue']['groups']
+                                  if g['relative_directory'] == 'run'}
+                    keys, root = [], None
+                    for number in numbers:  # first a new root, then the same root
+                        applied = self.request('/api/imports/apply', {'combination': 'paired', 'group_id': groups[number],
+                                               **({'node_id': root} if root else {'new_root': True})})
+                        root = applied['node_id']
+                        keys.append(applied['state']['active_dataset']['group_key'])
+                    self.request('/api/recipes/load', {'filename': recipe.name})
+                    self.request('/api/endpoints', {'params': {'scope': 'batch'}})
+                    with zipfile.ZipFile(io.BytesIO(self.request('/api/play', {}, binary=True))) as zf:
+                        record = json.loads(zf.read('outputs.json'))[0]
+                        slides = len(Presentation(io.BytesIO(zf.read(next(n for n in zf.namelist() if n.endswith('.pptx'))))).slides)
+                    isolated.clear_session()
+                    sources = sorted(s['group_key'] for sample in record['samples'] for s in sample['root_datasets'].values())
+                    return sorted(keys), sources, record, slides
+        keys, sources, record, slides = play_batch(['132', '131'])
+        self.assertEqual(sources, keys)
+        self.assertEqual(sorted(s['sample_id'] for s in record['samples']), ['Sequence_131', 'Sequence_132'])
+        self.assertEqual(slides, 4)  # two checked pages per sample
+        self.assertFalse(record['warnings'])
+        # Only one applied source: the export says so instead of looking like a covered batch.
+        keys, sources, record, slides = play_batch(['131'])
+        self.assertEqual(sources, keys)
+        self.assertEqual([s['sample_id'] for s in record['samples']], ['Sequence_131'])
+        self.assertEqual(slides, 2)
+        self.assertIn('只找到当前样品', ' '.join(record['warnings']))
+
+    def test_batch_play_replays_a_top_level_upload_once_despite_two_registry_keys(self):
+        boundary = 'workbench-batch-single-files-boundary'
+        body = [part for p in sorted(self.data_dir.iterdir()) if p.stem.endswith((' 131', ' 132')) for part in (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{p.name}"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n'.encode(), p.read_bytes(), b'\r\n')]
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / 'session'; folder.mkdir()
+            isolated = WorkbenchEngine(temporary, manual_execution=True)
+            with patch.multiple(self.module, engine=isolated, DATA_DIR=folder, IMPORT_QUEUE=None):
+                upload = Request(self.origin + '/api/upload-files', data=b''.join(body) + f'--{boundary}--\r\n'.encode(),
+                                 method='POST', headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+                urlopen(upload, timeout=60).close()  # registers the scanned keys
+                applied = self.request('/api/imports/apply', {'combination': 'paired', 'anchor': 'Sequence Synchronized EELS 131.npy'})
+                root = applied['node_id']
+                self.assertEqual(len(isolated.datasets), 3)  # 131 under its scan key and its applied import key
+                self.request(f'/api/nodes/{root}/check-figure', {'slot_id': 'linked_eels', 'checked': True, 'target': 'data'})
+                self.request('/api/endpoints', {'params': {'scope': 'batch'}})
+                with zipfile.ZipFile(io.BytesIO(self.request('/api/play', {}, binary=True))) as zf:
+                    record = json.loads(zf.read('outputs.json'))[0]
+                    self.assertEqual(len(zf.namelist()), len(set(zf.namelist())))
+                isolated.clear_session()
+        self.assertEqual([s['sample_id'] for s in record['samples']], ['Sequence_131', 'Sequence_132'])
+        self.assertEqual(record['samples'][0]['root_datasets'][root]['group_key'], applied['state']['active_dataset']['group_key'])
+
     def test_import_assembly_dm4_clear_and_read_only_fit_preview_over_real_http(self):
         from tests.test_import_data import synthetic_dm4
         from workbench.import_data import read_imports

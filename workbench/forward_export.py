@@ -124,7 +124,9 @@ def deliver(engine, datasets, destination, priority):
                     archive.writestr(folder+'/report.html', build_interactive_html_report(_format_runs(runs,'html'),engine.export_recipe_dict(name=name)))
                 manifest.append(dict(node_id=t.node_id if implicit_selection is None else None,
                     folder=folder,formats=sorted(formats),figure_keys=sorted(selection),
-                    figure_formats={k:sorted(v) for k,v in selection.items()},samples=[{k:v for k,v in r.items() if k != 'slides_map'} for r in runs]))
+                    figure_formats={k:sorted(v) for k,v in selection.items()},samples=[{k:v for k,v in r.items() if k != 'slides_map'} for r in runs],
+                    warnings=['范围为同模态批量，但只找到当前样品；批量只包含本次会话已应用导入的同模态数据，目录队列中未应用的编号不会自动纳入']
+                             if t.params['scope'] == 'batch' and len(runs) == 1 else []))
             archive.writestr('outputs.json', json.dumps(manifest,ensure_ascii=False,indent=2))
             archive.writestr('pipeline.workflow.json',json.dumps(engine.export_recipe_dict(),ensure_ascii=False,indent=2))
         return buf.getvalue() if destination is None else None
