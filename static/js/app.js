@@ -165,7 +165,7 @@ async function bootstrap(setRecipes) {
     const data = await apiFetch("/api/bootstrap");
     CATEGORIES = data.categories || {};
     const badge = document.getElementById("pi-status-badge");
-    badge.textContent = data.pi_env?.pi_cli_found ? "Pi CLI 已连接" : "受限沙盒模具模式";
+    badge.textContent = data.pi_env?.pi_cli_found ? "本机 Pi 可用 · 离线模具" : "离线模具";
     ImportUI.restoreQueue(data.import_queue);
     applyState(data.state);
     setRecipes(data.recipes);
@@ -964,7 +964,8 @@ function buildParamControlDOM(node, spec, value) {
   const controlId = `param-${nodeId}-${spec.name}`;
   const lbl = document.createElement("label");
   lbl.htmlFor = controlId;
-  lbl.textContent = PARAM_LABELS[spec.name] || spec.label.replace(/\s*[（(][^()（）]*实时[^()（）]*[）)]/g, "");
+  const frameShift = spec.name === 'max_shift' && ['frame_stack', 'eels_spatial_integrate'].includes(node.block_id);
+  lbl.textContent = (!frameShift && PARAM_LABELS[spec.name]) || spec.label.replace(/\s*[（(][^()（）]*实时[^()（）]*[）)]/g, "");
   if (units.unit) {
     lbl.textContent = /meV|eV/.test(lbl.textContent) ? lbl.textContent.replace(/meV|eV/g,units.unit) :
       `${lbl.textContent} (${units.mixed ? 'FWHM、中心: ' : ''}${units.unit}${spec.name === 'override_dispersion' ? '/ch' : ''})`;
@@ -1596,7 +1597,10 @@ async function generateSmithCode() {
       method: "POST",
       body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, prompt }),
     });
-    if (editor.value === before) editor.value = res.code;
+    if (editor.value === before) {
+      editor.value = res.code;
+      editor.dataset.templatePrompt = prompt;
+    }
     else showToast("生成期间代码已被修改，未覆盖；需要替换请再次点击生成", 4000);
   } catch (err) {
     showToast("生成代码失败: " + err.message);
@@ -1606,21 +1610,21 @@ async function generateSmithCode() {
 }
 
 async function verifyOrAttachTempBlock(attachToTree) {
-  const code = document.getElementById("smith-code-editor").value;
+  const {value: code, dataset: {templatePrompt}} = document.getElementById("smith-code-editor");
   const fb = document.getElementById("smith-verify-feedback");
   try {
     const res = await apiFetch("/api/agent/verify-temp-block", {
       method: "POST", previewOnly: !attachToTree,
-      body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, code, attach_to_tree: attachToTree }),
+      body: JSON.stringify({ parent_id: ACTIVE_SMITH_PARENT, code, template_prompt: templatePrompt, attach_to_tree: attachToTree }),
     });
     const hc = res.hardcoded_warnings || [];
     const hcMsg = hc.length
       ? `（提示：检测到 ${hc.length} 处数值常量如 ${hc[0].value}，建议转正前确认为滑块参数）`
-      : "（未发现硬编码魔法常数，完全符合参数化规范！）";
+      : "（未发现待提示的数值常量，仍需人工复核）";
     fb.style.display = "block";
     fb.style.background = "#F0FDF4";
     fb.style.color = "#166534";
-    fb.textContent = `✓ 沙盒干跑验算通过！产出积木 [${res.title}] ${hcMsg}`;
+    fb.textContent = `✓ 契约干跑通过！产出积木 [${res.title}] ${hcMsg}`;
     document.getElementById("smith-promote-title").value = res.title.replace(/\s*\(临时块\)\s*/, "") + " (正式版)";
     if (attachToTree) {
       applyState(res.state);
@@ -1636,7 +1640,7 @@ async function verifyOrAttachTempBlock(attachToTree) {
 }
 
 async function promoteTempBlock() {
-  const code = document.getElementById("smith-code-editor").value;
+  const {value: code, dataset: {templatePrompt}} = document.getElementById("smith-code-editor");
   const title = document.getElementById("smith-promote-title").value.trim() || "自定义转正积木";
   const category = document.getElementById("smith-promote-cat").value;
   try {
@@ -1645,6 +1649,7 @@ async function promoteTempBlock() {
       body: JSON.stringify({
         parent_id: ACTIVE_SMITH_PARENT,
         code,
+        template_prompt: templatePrompt,
         title,
         category,
         attach_to_tree: true,
@@ -1652,7 +1657,7 @@ async function promoteTempBlock() {
     });
     applyState(res.state);
     document.getElementById("smith-modal").classList.remove("open");
-    showToast(`已转正入库：${res.promoted.title}（已同步写入 .pi/skills/）`, 3500);
+    showToast(res.promoted.warning || `已转正入库：${res.promoted.title}（已同步写入 .pi/skills/）`, 3500);
   } catch (err) {
     showToast("转正失败: " + err.message, 3500);
   }
@@ -1802,6 +1807,21 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+// Shared by manual Play and backend Pi: only animate actual engine progress.
+function showRunProgress(progress, base = APP_STATE) {
+  if (!base || !progress) return;
+  const nodes = progress.nodes.map(n => {
+    const saved = base.nodes.find(b => b.node_id === n.node_id) || {};
+    return {...saved,...n, running:n.node_id === progress.current, spectrum_preview:false,
+      geometry_editor:false, figures:[], linked_figures:[], can_export:false,
+      status_reason:n.node_id === progress.current ? "正在执行：" + blockLabel(n) : "", status:"running"};
+  });
+  setTreeFlow(progress.current);
+  applyState({...base,nodes,export_cart:[]},progress.current,false);
+  document.getElementById("card-"+progress.current)?.closest(".figure-stage")?.setAttribute("aria-busy","true");
+  document.querySelector("#tree-canvas-root .is-running")?.scrollIntoView({block:"nearest",inline:"nearest"});
+}
+
 // Poll a small immutable progress projection only during an explicit run. Never read live arrays.
 async function followExecution(url, requestedNode = null) {
   const base = APP_STATE, workspace = document.querySelector(".workspace");
@@ -1816,16 +1836,7 @@ async function followExecution(url, requestedNode = null) {
       const {progress} = await response.json();
       if (progress && !controller.signal.aborted && JSON.stringify(progress) !== previous) {
         previous = JSON.stringify(progress);
-        const nodes = progress.nodes.map(n => {
-          const saved = base.nodes.find(b => b.node_id === n.node_id) || {};
-          return {...saved,...n, running:n.node_id === progress.current, spectrum_preview:false,
-            geometry_editor:false, figures:[], linked_figures:[], can_export:false,
-            status_reason:n.node_id === progress.current ? "正在执行：" + blockLabel(n) : "", status:"running"};
-        });
-        setTreeFlow(progress.current);
-        applyState({...base,nodes,export_cart:[]},progress.current,false);
-        document.getElementById("card-"+progress.current)?.closest(".figure-stage")?.setAttribute("aria-busy","true");
-        document.querySelector("#tree-canvas-root .is-running")?.scrollIntoView({block:"nearest",inline:"nearest"});
+        showRunProgress(progress, base);
       }
     } catch (_) { /* progress must not interrupt computation */ }
     if (!controller.signal.aborted) timer = setTimeout(poll,160);
@@ -1867,7 +1878,6 @@ document.addEventListener("DOMContentLoaded", () => {
     if (document.querySelector('dialog[open]')) return; // native dialog handles Escape/focus
     if (document.getElementById("lightbox-modal").classList.contains("open")) closeLightbox();
     else { closeBlockDrawer(); document.getElementById("smith-modal").classList.remove("open"); }
-    document.querySelector(".agent-composer").open = false;
     document.getElementById("export-options").open = false;
   });
 
@@ -1915,19 +1925,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-clear-tree").onclick = clearTree;
   document.getElementById("btn-export-workflow-image").onclick = downloadWorkflowImage;
 
-  document.getElementById("btn-agent-compose").addEventListener("click", async () => {
-    const goal = document.getElementById("agent-goal-input").value.trim() || "标准对齐、AI选窗扣背景与自动分区对比";
-    try {
-      const res = await apiFetch("/api/agent/compose-workflow", {
-        method: "POST",
-        body: JSON.stringify({ goal }),
-      });
-      applyState(res.state);
-      showToast("Agent 已基于注册积木拼装出完整工作流！");
-    } catch (err) {
-      showToast("Agent 编排失败: " + err.message);
-    }
-  });
+
 
   document.getElementById("btn-cancel-delete").onclick = closeDeleteDialog;
   document.getElementById("btn-confirm-delete").onclick = confirmNodeDeletion;

@@ -12,7 +12,7 @@ from workbench.block_spec import BlockDefinition, ParamSpec
 from workbench.fit_windows import energy_mev
 from workbench.kernels.vacuum_background import strict_interp
 from workbench.plotting import make_spectra_figure
-from workbench.scratch_blocks.spatial_crop import integer
+from ..kernels.packet_grid import integer
 
 KB_MEV_K = 0.08617333262
 NORMAL_MAD = 1.4826
@@ -217,6 +217,7 @@ def render(pkt, params, ctx):
 
 
 BLOCK_SPEC = QBalanceBlock(
+    show_local_eels=False,
     block_id="q_balance_scan", title="Q_scan · q 窗详细平衡诊断", category="physics",
     summary="对已校零的 q–E 谱比较全 q 与等宽滑窗。正侧实测通道配对镜像 gain，拟合 ln(loss/gain)=E/(kB·T0)。输入窗由用户指定，输出截距、残差、SNR 等供复核，不选最佳窗、不作温度图。",
     requires_all_axes=["q", "E"], produces_desc="科学谱不变；全 q 基线图的数据导出附逐窗诊断表",

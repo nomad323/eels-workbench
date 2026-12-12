@@ -1,7 +1,7 @@
 """Trim only empty outer scan lines; never fill internal holes or trim E/q/t."""
 import numpy as np
 from .npy_io import AxisCoord
-from ..scratch_blocks.spatial_crop import companion_axes
+from .packet_grid import companion_axes
 
 
 def trim_support(pkt, valid, plane):

@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 from .block_spec import (
     BLOCK_CATEGORIES,
     BLOCK_REGISTRY,
-    register_block,
     validate_and_load_custom_block,
 )
 from .blocks import load_builtin_blocks
@@ -36,7 +35,8 @@ from .import_queue import DirectoryImportQueue, upload_relative_path
 from .workflow_export import build_workflow_exports
 from .figure_data_export import build_figure_data_export, figure_image_export
 from .pi_bridge import (
-    compose_workflow_for_goal,
+    authorized_source,
+    install_temporary,
     detect_pi_environment,
     generate_scratch_block_template,
     load_persisted_custom_blocks,
@@ -72,6 +72,8 @@ async def lifespan(app):
         try:
             yield
         finally:
+            if chat := getattr(app.state, 'pi_chat', None):
+                chat.close(force=True)
             tempfile.tempdir = previous_tempdir
             engine.clear_session()
             UPLOAD_TIMES.clear()
@@ -151,6 +153,7 @@ class InsertNodeReq(AddNodeReq):
 
 class UpdateParamsReq(BaseModel):
     params: dict[str, Any]
+    declared_only: bool = False
     fit_job: str | None = None
 
 
@@ -193,19 +196,14 @@ class ForgeBlockReq(BaseModel):
 class DryRunBlockReq(BaseModel):
     parent_id: str
     code: str
+    template_prompt: str | None = None
     attach_to_tree: bool = False
 
 
-class PromoteBlockReq(BaseModel):
-    parent_id: str
-    code: str
+class PromoteBlockReq(DryRunBlockReq):
     title: str
     category: str = "spectral"
     attach_to_tree: bool = True
-
-
-class AgentComposeReq(BaseModel):
-    goal: str
 
 
 # --- Routes ---
@@ -588,7 +586,7 @@ def api_update_params(node_id: str, req: UpdateParamsReq) -> dict[str, Any]:
         if req.fit_job is not None:
             with fit_jobs.claim(node_id, req.fit_job) as job:
                 return engine.interactive_fit(node_id, req.params, job)
-        update_info = engine.update_node_params(node_id, req.params)
+        update_info = engine.update_node_params(node_id, req.params, declared_only=req.declared_only)
         return {"update": update_info, "state": engine.serialize_state()}
     except FitCancelled:
         return {"cancelled": True}
@@ -713,9 +711,7 @@ def api_forge_template(req: ForgeBlockReq) -> dict[str, Any]:
     pkt = engine.cached_packets.get(req.parent_id)
     if pkt is None:
         raise HTTPException(status_code=400, detail="请先选定一个已计算的上游节点")
-    summary = engine.claim_check(req.parent_id)
-    code = generate_scratch_block_template(req.prompt, summary)
-    return {"code": code, "claim_check_sent_to_agent": summary}
+    return {"code": generate_scratch_block_template(req.prompt), "claim_check_sent_to_agent": None}
 
 
 @app.post("/api/agent/verify-temp-block")
@@ -724,10 +720,11 @@ def api_verify_temp_block(req: DryRunBlockReq) -> dict[str, Any]:
     if pkt is None:
         raise HTTPException(status_code=400, detail="父节点无有效数据包")
     try:
-        defn, res, hardcoded = validate_and_load_custom_block(req.code, pkt, is_temporary=True)
-        register_block(defn)
+        source = authorized_source(ROOT_DIR, req.code, req.template_prompt)
+        defn, res, hardcoded = validate_and_load_custom_block(source, pkt, is_temporary=True)
         added_id = None
         if req.attach_to_tree:
+            install_temporary(defn, source)
             node = engine.add_child_block(req.parent_id, defn.block_id)
             added_id = node.node_id
         return {
@@ -741,7 +738,7 @@ def api_verify_temp_block(req: DryRunBlockReq) -> dict[str, Any]:
             "state": engine.serialize_state(),
         }
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"沙盒契约自检未通过: {exc}") from exc
+        raise HTTPException(status_code=400, detail=f"契约自检未通过: {exc}") from exc
 
 
 @app.post("/api/agent/promote-block")
@@ -750,23 +747,19 @@ def api_promote_block(req: PromoteBlockReq) -> dict[str, Any]:
     if pkt is None:
         raise HTTPException(status_code=400, detail="父节点无有效数据包")
     try:
-        info = promote_block_to_official(ROOT_DIR, req.code, pkt, req.title, req.category)
+        source = authorized_source(ROOT_DIR, req.code, req.template_prompt)
+        info = promote_block_to_official(ROOT_DIR, source, pkt, req.title, req.category)
         if req.attach_to_tree:
-            engine.add_child_block(req.parent_id, info["promoted_block_id"])
+            try:
+                engine.add_child_block(req.parent_id, info["promoted_block_id"])
+            except (KeyError, ValueError) as exc:
+                info["warning"] = (info["warning"] + f" 正式块已入库，但挂载失败: {exc}").strip()
         return {"promoted": info, "state": engine.serialize_state()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"转正校验失败: {exc}") from exc
 
 
-@app.post("/api/agent/compose-workflow")
-def api_agent_compose(req: AgentComposeReq) -> dict[str, Any]:
-    modality = engine.active_dataset.modality if engine.active_dataset else "EELS"
-    recipe = compose_workflow_for_goal(req.goal, active_modality=modality)
-    try:
-        engine.load_recipe_dict(recipe)  # transactional: the current workflow survives a failure
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"编排出的流程无法在当前数据上运行，已保留原流程: {exc}") from exc
-    return {"recipe": recipe, "state": engine.serialize_state()}
+
 
 
 # --- Export Endpoints (Single & Batch Folder Accumulated PPTX / HTML / SVG ZIP) ---

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import empty_output, tiles
 from ..kernels.npy_io import AxisCoord, parse_signal_calibrations
 from ..packet import DataPacket
@@ -227,62 +227,60 @@ def _render_ingest(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]
     return figs, metrics, status, reason
 
 
-register_block(
-    BlockDefinition(
-        block_id="ingest_synchronized",
-        title="同步采集配对导入",
-        category="ingest",
-        summary="按采集编号配对同步原始数据，也可按角色复用工作台导出的 NPY 和同名 JSON。",
-        produces_desc="输出命名语义轴数据包 [y,x,E] 或 [z,q,E]",
-        is_root=True,
-        params=display_params(fitting=False) + [
-            ParamSpec("dm4_dataset", "主文件 DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
-            ParamSpec("haadf_dm4_dataset", "配对 HAADF DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
-            ParamSpec("dataset_key", "固定数据源", kind="hidden", default="",
-                      description="空值随主数据集重放；额外起点固定引用已导入的数据键，不从配方读取任意文件路径。"),
-            ParamSpec(
-                name="rows",
-                label="扫描行选择 (rows)",
-                kind="text",
-                tier="heavy",
-                default="all",
-                description="支持 all、first、0:20 或 0,2,4",
-            ),
-            ParamSpec(
-                name="override_dispersion",
-                label="手动覆盖能量色散 (0=用JSON)",
-                kind="slider",
-                tier="heavy",
-                default=0.0,
-                min_val=0.0,
-                max_val=2.0,
-                step=0.05,
-            ),
-            ParamSpec(
-                name="haadf_cmap",
-                label="HAADF 伪彩色卡",
-                kind="select",
-                tier="light",
-                default="magma",
-                options=[
-                    {"value": "magma", "label": "Magma (暗场经典)"},
-                    {"value": "gray", "label": "Gray (灰度)"},
-                    {"value": "viridis", "label": "Viridis"},
-                    {"value": "inferno", "label": "Inferno"},
-                ],
-            ),
-            ParamSpec(
-                name="percentile",
-                label="显示对比度截断 (%)",
-                kind="slider",
-                tier="light",
-                default=99.5,
-                min_val=90.0,
-                max_val=100.0,
-                step=0.2,
-            ),
-        ],
-        compute_fn=_compute_ingest,
-        render_fn=_render_ingest,
-    )
+INGEST_SYNCHRONIZED = BlockDefinition(
+    block_id="ingest_synchronized",
+    title="同步采集配对导入",
+    category="ingest",
+    summary="按采集编号配对同步原始数据，也可按角色复用工作台导出的 NPY 和同名 JSON。",
+    produces_desc="输出命名语义轴数据包 [y,x,E] 或 [z,q,E]",
+    is_root=True,
+    params=display_params(fitting=False) + [
+        ParamSpec("dm4_dataset", "主文件 DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
+        ParamSpec("haadf_dm4_dataset", "配对 HAADF DM4 数据集索引", kind="number", default=0, min_val=0, step=1, advanced=True),
+        ParamSpec("dataset_key", "固定数据源", kind="hidden", default="",
+                  description="空值随主数据集重放；额外起点固定引用已导入的数据键，不从配方读取任意文件路径。"),
+        ParamSpec(
+            name="rows",
+            label="扫描行选择 (rows)",
+            kind="text",
+            tier="heavy",
+            default="all",
+            description="支持 all、first、0:20 或 0,2,4",
+        ),
+        ParamSpec(
+            name="override_dispersion",
+            label="手动覆盖能量色散 (0=用JSON)",
+            kind="slider",
+            tier="heavy",
+            default=0.0,
+            min_val=0.0,
+            max_val=2.0,
+            step=0.05,
+        ),
+        ParamSpec(
+            name="haadf_cmap",
+            label="HAADF 伪彩色卡",
+            kind="select",
+            tier="light",
+            default="magma",
+            options=[
+                {"value": "magma", "label": "Magma (暗场经典)"},
+                {"value": "gray", "label": "Gray (灰度)"},
+                {"value": "viridis", "label": "Viridis"},
+                {"value": "inferno", "label": "Inferno"},
+            ],
+        ),
+        ParamSpec(
+            name="percentile",
+            label="显示对比度截断 (%)",
+            kind="slider",
+            tier="light",
+            default=99.5,
+            min_val=90.0,
+            max_val=100.0,
+            step=0.2,
+        ),
+    ],
+    compute_fn=_compute_ingest,
+    render_fn=_render_ingest,
 )

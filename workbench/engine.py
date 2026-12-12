@@ -4,10 +4,9 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import replace
 import json
 from pathlib import Path
-from typing import Any
 import uuid
 from types import SimpleNamespace
 import numpy as np
@@ -15,12 +14,15 @@ from threading import RLock
 
 from .background_scope import MODE, OUTSIDE, RANGES, SEGMENTED, q_size, scoped_input, scoped_ranges, selected_q
 from .block_spec import BLOCK_REGISTRY, BlockResult
+from .blocks import FIT_BLOCKS
 from .forward import ForwardExecution
+from .recipe_graph import GraphNode, RETIRED_FIT_VIEW_PARAMS, dependencies, graph_order, node_params, parse_recipe
 from .fit_jobs import fit_checkpoint
 from .kernels.large_arrays import float64_input
 from .kernels.nan_lines import SpatialGridGap, pretrim_indices, trim_nan_lines
 from .kernels.npy_io import AxisCoord, PairedAcquisitionItem, to_jsonable
 from .packet import DataPacket
+from .parameter_view import local_controls
 from .plotting import energy_display_scale
 from .spectrum_preview import preview_mode
 from .image_lines import LINE_BLOCKS, PARTITION_BLOCKS, PARTITION, fit_residual_guide, selected_axis, source_guides, zlp_search_guide
@@ -33,40 +35,6 @@ def _science_packet(packet, *, preserve_float32_output=False):
     data = packet.data if preserve_float32_output and packet.data.dtype.type is np.float32 else float64_input(packet.data)
     haadf = float64_input(packet.haadf) if packet.haadf is not None else None
     return packet if data is packet.data and haadf is packet.haadf else packet.copy_with(data=data, haadf=haadf)
-
-
-@dataclass
-class GraphNode:
-    node_id: str
-    block_id: str
-    parent_id: str | None = None
-    params: dict[str, Any] = field(default_factory=dict)
-    checked_figures: dict[str, int] = field(default_factory=dict)  # PPT pages (legacy field)
-    checked_exports: dict[str, list[str]] = field(default_factory=dict)
-
-    checkpoint: bool = False  # authored flag; pin/edges/slots are session-only
-    pinned: bool = False
-    released: bool = False
-    consumed: set = field(default_factory=set)
-    slot_info: list = field(default_factory=list)
-    view_grid: Any = None  # axes/shape/calibration only, never passed to operators
-    upload_after: int = 0
-
-    # Session-only provenance for the last published result (never part of a recipe).
-    published_params: dict | None = None
-    published_parent: str | None = None
-    has_executed: bool = False  # Survives cache invalidation, not loading a different recipe.
-    execution_error: str = ""
-    select_first_output: bool = False
-    fit_edited: bool = False  # session-only: merely opening a new fit does not start a whole-data fit
-
-    def to_dict(self):
-        return {"node_id": self.node_id, "block_id": self.block_id, "parent_id": self.parent_id,
-                "params": to_jsonable(self.params), "checked_figures": dict(self.checked_figures),
-                "checked_exports": deepcopy(self.checked_exports), **({"checkpoint": True} if self.checkpoint else {})}
-
-
-RETIRED_FIT_VIEW_PARAMS = {'preview_position', 'show_fit', 'residual_norm'}
 
 
 class WorkbenchEngine(ForwardExecution):
@@ -98,7 +66,7 @@ class WorkbenchEngine(ForwardExecution):
         with self._lock:
             # Cache arrays are immutable-by-convention; do not copy experimental cubes.
             snapshot = (deepcopy(self.nodes), list(self.node_order), dict(self.cached_packets),
-                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename, self.export_node, dict(self.source_barriers))
+                        dict(self.cached_results), set(self.dirty_nodes), self.active_dataset, dict(self._claim_checks), dict(self.datasets), dict(self.export_settings), self.recipe_filename, self.export_node, dict(self.source_barriers), self._graph_revision)
             try:
                 yield
                 if self.manual_execution:
@@ -106,7 +74,7 @@ class WorkbenchEngine(ForwardExecution):
                 self._graph_revision += 1
             except Exception:
                 (self.nodes, self.node_order, self.cached_packets, self.cached_results,
-                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename, self.export_node, self.source_barriers) = snapshot
+                 self.dirty_nodes, self.active_dataset, self._claim_checks, self.datasets, self.export_settings, self.recipe_filename, self.export_node, self.source_barriers, self._graph_revision) = snapshot
                 raise
 
     def snapshot(self):
@@ -127,19 +95,7 @@ class WorkbenchEngine(ForwardExecution):
             return frozen
 
     def _dependencies(self, node):
-        return self._graph_dependencies(node, self.nodes, self.node_order)
-
-    @classmethod
-    def _graph_dependencies(cls, node, nodes, order):
-        if node.block_id == "export_sink":
-            producers = [nid for nid in order if nodes[nid].block_id != "export_sink"]
-            upstream = {dep for nid in producers for dep in cls._graph_dependencies(nodes[nid], nodes, order)}
-            return [nid for nid in producers if nid not in upstream]
-        refs = node.params.get("ref_node_ids", [])
-        if not isinstance(refs, list):
-            raise ValueError("对比输入必须是节点列表")
-        legacy = node.params.get("ref_node_id")
-        return list(dict.fromkeys(([node.parent_id] if node.parent_id else []) + refs + ([legacy] if legacy else [])))
+        return dependencies(node, self.nodes, self.node_order)
 
     @staticmethod
     def _title(node):
@@ -309,28 +265,7 @@ class WorkbenchEngine(ForwardExecution):
             raise KeyError(f"未找到积木定义: {block_id}")
         if BLOCK_REGISTRY[block_id].is_root and parent_id is not None:
             raise ValueError("导入积木只能作为独立起点，不能接在处理中间")
-        params = BLOCK_REGISTRY[block_id].default_params()
-        if block_id == "export_sink" and override_params and "formats" in override_params and "selection_mode" not in override_params:
-            params["selection_mode"] = "legacy"  # explicit old delivery configurations remain readable
-        if override_params:
-            params.update(deepcopy(override_params))
-            if block_id in linked_output.FIT_BLOCKS:
-                for key in RETIRED_FIT_VIEW_PARAMS:
-                    params.pop(key, None)
-            if block_id in linked_output.FIT_BLOCKS and "window_mode" not in override_params:
-                if "primary_windows" in override_params:
-                    params["window_mode"] = "manual"
-                elif block_id in ("pearson_background", "powerlaw_background") and any("win_" in k or k == "use_advisor_hint" for k in override_params):
-                    params["window_mode"] = "legacy"
-            if block_id == "cross_branch_compare" and "ref_node_id" in override_params and "ref_node_ids" not in override_params:
-                params["ref_node_ids"] = [override_params["ref_node_id"]] if override_params["ref_node_id"] else []
-                params.pop("ref_node_id", None)
-        if block_id in ("haadf_row_align", "frame_stack"):
-            params.pop("trim_empty", None)  # retired; auto-trim is part of producing the node's grid
-        if block_id == "zlp_energy_align":
-            params.pop("rezero_axis", None)
-            if params.get("alignment_mode") == "auto":
-                params["alignment_mode"] = "local"
+        params = node_params(block_id, override_params)
         nid = explicit_id or f"n_{uuid.uuid4().hex[:6]}"
         if nid in self.nodes:
             raise ValueError(f"重复节点 ID: {nid}")
@@ -345,7 +280,7 @@ class WorkbenchEngine(ForwardExecution):
         result = self.cached_results.get(node.node_id)
         if not result:
             return
-        if node.block_id in linked_output.FIT_BLOCKS:
+        if node.block_id in FIT_BLOCKS:
             if linked_output.RESIDUAL in linked_output.slots(node.block_id, result.packet):
                 node.checked_figures[linked_output.RESIDUAL] = 1
         elif node.block_id in LINE_BLOCKS | {'eels_spatial_integrate'} and linked_output.EELS in linked_output.slots(node.block_id, result.packet):
@@ -539,7 +474,7 @@ class WorkbenchEngine(ForwardExecution):
         """Recompute only a background fit on its already-published inputs, off-lock."""
         with self._lock:
             node = self.nodes[node_id]
-            if not self.manual_execution or node.block_id not in linked_output.FIT_BLOCKS:
+            if not self.manual_execution or node.block_id not in FIT_BLOCKS:
                 raise ValueError('只有背底拟合块支持实时计算，其他块请点 ▶ 执行')
             reason = self._live_fit_blocker(node, self._sealed())
             if reason:
@@ -585,10 +520,16 @@ class WorkbenchEngine(ForwardExecution):
             raise ValueError('计算期间工作流已改变，未应用过期结果；请重试')
         return result
 
-    def update_node_params(self, node_id, new_params):
+    def update_node_params(self, node_id, new_params, *, declared_only=False):
         with self._transaction():
             node = self.nodes[node_id]
             self._require_editable([node_id])
+            if declared_only:
+                unknown = new_params.keys() - {p.name for p in BLOCK_REGISTRY[node.block_id].params}
+                if unknown:
+                    raise ValueError('未声明的参数：' + ', '.join(sorted(unknown)))
+                if node.block_id == 'partition_area' and 'area_index' in new_params:
+                    raise ValueError('area 输出编号由引擎管理')
             if node.block_id == "cross_branch_compare" and "ref_node_id" in new_params:
                 new_params = {**new_params, "ref_node_ids": [new_params["ref_node_id"]] if new_params["ref_node_id"] else []}
                 new_params.pop("ref_node_id")
@@ -602,7 +543,7 @@ class WorkbenchEngine(ForwardExecution):
                 new_params = {'cuts': [], **new_params}
             if node.block_id == 'haadf_row_align' and 'ref_mode' in new_params and node.params.get('retired_edge_mode'):
                 new_params = {**new_params, 'retired_edge_mode': False}
-            if node.block_id in linked_output.FIT_BLOCKS:
+            if node.block_id in FIT_BLOCKS:
                 new_params = {k: v for k, v in new_params.items() if k not in RETIRED_FIT_VIEW_PARAMS}
             specs = {p.name: p for p in BLOCK_REGISTRY[node.block_id].params}
             heavy, changed = False, False
@@ -614,7 +555,7 @@ class WorkbenchEngine(ForwardExecution):
             self._topological_order()
             if self.manual_execution:
                 if changed:
-                    if node.block_id in linked_output.FIT_BLOCKS:
+                    if node.block_id in FIT_BLOCKS:
                         node.fit_edited = True
                     affected = {node_id} | self._descendants_of(node_id)
                     self.dirty_nodes.update(affected)
@@ -631,7 +572,8 @@ class WorkbenchEngine(ForwardExecution):
                     return {"mode": "light_unavailable", "recomputed_nodes": []}
                 display = self._display_packet(node, pkt, self.cached_packets)
                 figures, metrics, status, reason = BLOCK_REGISTRY[node.block_id].render_fn(display, node.params, self._build_context(node=node))
-                self.cached_results[node_id] = BlockResult(pkt, figures, metrics, status, reason)
+                self.cached_results[node_id] = replace(self.cached_results[node_id], figures=figures, metrics=metrics,
+                                                       status=status, status_reason=reason)
                 return {"mode": "light_fast", "recomputed_nodes": [node_id]}
             self.dirty_nodes |= {node_id} | self._descendants_of(node_id)
             return {"mode": "heavy_subtree", "recomputed_nodes": self.execute_dirty()}
@@ -679,7 +621,7 @@ class WorkbenchEngine(ForwardExecution):
                 else:
                     raise ValueError('请先执行上游，获取输入网格')
                 return {**guides[axis], 'axis': axis}
-            if node.block_id in linked_output.FIT_BLOCKS:
+            if node.block_id in FIT_BLOCKS:
                 published = self.cached_packets.get(node_id)
                 source = published if published is not None else self._background_guide_source(node)
                 if not q_size(source) or 'E' not in source.axes:
@@ -708,7 +650,7 @@ class WorkbenchEngine(ForwardExecution):
                                        for c, style in zip(fig.data_description["curves"], styles)]})
 
     def _initial_fit_source(self, node):
-        if (not self.manual_execution or node.block_id not in linked_output.FIT_BLOCKS
+        if (not self.manual_execution or node.block_id not in FIT_BLOCKS
                 or node.parent_id in self.dirty_nodes):
             return None
         source = self.cached_packets.get(node.parent_id)
@@ -888,31 +830,7 @@ class WorkbenchEngine(ForwardExecution):
                         terminal.params["selection_mode"] = "per_figure"
 
     def _topological_order(self):
-        return self._graph_order(self.nodes, self.node_order)
-
-    @classmethod
-    def _graph_order(cls, nodes, order):
-        visited, visiting, ordered = set(), set(), []
-
-        def visit(nid):
-            if nid in visiting:
-                raise ValueError("积木输入形成循环引用")
-            if nid not in nodes:
-                raise ValueError(f"引用节点不存在: {nid}")
-            if nid in visited:
-                return
-            visiting.add(nid)
-            for dep in cls._graph_dependencies(nodes[nid], nodes, order):
-                if dep in nodes and nodes[dep].block_id == "export_sink":
-                    raise ValueError("终点是终结块，不能用作其他积木输入")
-                visit(dep)
-            visiting.remove(nid)
-            visited.add(nid)
-            ordered.append(nid)
-
-        for nid in order:
-            visit(nid)
-        return ordered
+        return graph_order(self.nodes, self.node_order)
 
     def _build_context(self, dataset_override=None, node=None):
         return {"paired_item": dataset_override or self.active_dataset, "node_packets": self.cached_packets,
@@ -989,7 +907,7 @@ class WorkbenchEngine(ForwardExecution):
         # Ingest and display-only steps do not change scientific support.
         if (not output.meta.get('unavailable') and not defn.is_root and defn.category not in ('advisor', 'output')
                 and node.block_id not in (PARTITION, 'spatial_crop', 'energy_window_map', 'haadf_row_align', 'frame_stack')
-                and not (node.block_id in linked_output.FIT_BLOCKS and node.params.get(MODE) == SEGMENTED)):
+                and not (node.block_id in FIT_BLOCKS and node.params.get(MODE) == SEGMENTED)):
             output = trim_nan_lines(output, node.block_id, ctx)
         display = self._display_packet(node, output, packets)
         guides = source_guides(parent) if self.manual_execution and node.block_id in LINE_BLOCKS else None
@@ -1091,7 +1009,7 @@ class WorkbenchEngine(ForwardExecution):
         if node.block_id == 'export_sink':
             # A collector owns no scientific output: do not pin the final producer via copy_with().
             result.packet = DataPacket(sample_id=result.packet.sample_id, axes=[], data=np.empty(0))
-        if node.block_id in linked_output.FIT_BLOCKS:
+        if node.block_id in FIT_BLOCKS:
             parent = self.cached_packets[node.parent_id]
             result.raw_input = DataPacket(sample_id=parent.sample_id, axes=parent.axes, data=parent.data, coords=parent.coords,
                                           meta={'source_role': parent.meta.get('source_role')})
@@ -1201,17 +1119,94 @@ class WorkbenchEngine(ForwardExecution):
         with self._lock:
             return self._serialize_state()
 
+    def _reference_candidates(self, order):
+        ref_candidates = []
+        for nid in order:
+            result = self.cached_results.get(nid)
+            if result and "E" in result.packet.axes and self.nodes[nid].block_id != "export_sink":
+                ref_candidates.append({"value": nid, "label": f"{self._title(self.nodes[nid])} ({nid})"})
+        return ref_candidates
+
+    def _parameter_view(self, node, order, ref_candidates, defn, result, cat):
+        nid = node.node_id
+        parent = self.cached_packets.get(node.parent_id)
+        if parent is None and node.parent_id:
+            parent = self.nodes[node.parent_id].view_grid
+        # Parameter values stay in recipe units; the UI converts only at its boundary.
+        source = parent if parent is not None else result.packet if result else None
+        energy_axis = None
+        if source is not None and 'E' in source.axes and (coord := source.coords.get('E')):
+            ends = (coord.indices[0], coord.indices[-1]) if coord.indices else (0, source.data.shape[source.axes.index('E')] - 1)
+            _, unit = energy_display_scale(coord.offset + coord.scale * np.asarray(ends), coord.unit)
+            energy_axis = dict(native=coord.unit, display=unit, channel_step=float(abs(coord.scale)))
+        values = dict(node.params)
+        blocked = (self._descendants_of(nid) | {nid, node.parent_id}
+                   if any(p["kind"] in ("node_ref", "node_refs") for p in cat["params"]) else set())
+        schema = []
+        for spec in local_controls(defn, cat["params"], values, parent, result.packet if result else None):
+            if spec["kind"] in ("node_ref", "node_refs"):
+                spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
+                    (node.block_id != "spectrum_stitch" or self.cached_packets[c['value']].meta.get('source_role') != 'alignment_reference') and
+                    (node.block_id != "zlp_energy_align" or
+                     (self.cached_packets[c["value"]].meta.get("source_role") == "alignment_reference" and
+                      not self.cached_packets[c["value"]].meta.get("zlp_axis_rezeroed"))) and
+                    (node.block_id != "zlp_vacuum" or self.cached_packets[c["value"]].meta.get("source_role") != "alignment_reference")]
+                if self.manual_execution:
+                    # Pending inputs have no verified axes yet. Keep authored references visible.
+                    offered = {c['value'] for c in spec['options']}
+                    for ref in order:
+                        if (ref not in offered and ref not in blocked and self.nodes[ref].block_id != 'export_sink'
+                                and (self.nodes[ref].released or ref in self.dirty_nodes or ref in self._dependencies(node))):
+                            spec['options'].append({'value': ref, 'label': f'{self._title(self.nodes[ref])} ({ref}) · 待验证'})
+                if spec["kind"] == "node_ref":
+                    spec["options"].insert(0, {"value": "", "label": "不引用"})
+            elif spec["name"] == "window_mode" and values.get("window_mode") == "legacy":
+                spec["options"] = spec["options"] + [{"value": "legacy", "label": "旧配方百分比窗口（保留）"}]
+            elif spec["kind"] == "dataset":
+                spec["options"] = [{"value": "", "label": "选择当前会话的真空文件"}] + [
+                    {"value": key, "label": item.eels_path.name} for key, item in self.datasets.items()]
+            elif spec["kind"] == "axes" and parent is not None:
+                from .blocks.integrate_blocks import selected_axes
+                spec["options"] = [{"value": ax, "label": "x" if ax == "z" and "x" not in parent.axes else ax} for ax in parent.axes]
+                if node.params.get('axes') is None:
+                    values[spec['name']] = selected_axes(parent, node.params)
+            elif spec["kind"] == "figure_refs":
+                spec["options"] = [{"value": f"{other}::{fig.slot_id}", "label": f"{self._title(self.nodes[other])} · {fig.title}"}
+                                   for other, res in self.cached_results.items() for fig in res.figures]
+                spec['options'] += [dict(value=f'{other}::{slot}', label=f'{self._title(self.nodes[other])} · {title}')
+                                    for other,res in self.cached_results.items()
+                                    for slot,title in linked_output.slots(self.nodes[other].block_id,res.packet).items()]
+                available = {option["value"] for option in spec["options"]}
+                spec["options"] += [{"value": key, "label": f"失效图件: {key}"} for key in node.params.get("figure_keys", []) if key not in available]
+            elif spec["name"] == "align_dim" and parent is not None:
+                from .blocks.geometry_blocks import haadf_align_axis, haadf_spatial_axes
+                spec["options"] = [{"value": ax, "label": "x" if ax == "z" and "x" not in parent.axes else ax}
+                                   for ax in haadf_spatial_axes(parent)]
+                try:
+                    values['align_dim'] = parent.axes[haadf_align_axis(parent, node.params['align_dim'])]
+                except ValueError:
+                    pass  # Authored axis may not exist on this sample.
+            schema.append(spec)
+        return schema, to_jsonable(values), energy_axis, parent, source
+
+    def parameter_context(self, nid):
+        """One node's live controls in recipe units, without serializing figures or other nodes."""
+        with self._lock:
+            node = self.nodes[nid]
+            order = self._topological_order()
+            defn = BLOCK_REGISTRY[node.block_id]
+            schema, values, energy, _, _ = self._parameter_view(
+                node, order, self._reference_candidates(order), defn, self.cached_results.get(nid), defn.to_catalog_item())
+            return {'block': node.block_id, 'params_schema': schema, 'params_values': values, 'energy_axis': energy}
+
     def _serialize_state(self):
-        nodes_ui, export_items, ref_candidates = [], [], []
+        nodes_ui, export_items = [], []
         order = self._topological_order()
         sealed = self._sealed()
         blockers = self._button_blockers(order) if self.manual_execution else {}
         retained = self._fit_residents() if self.manual_execution else set()
         outgoing = self._outgoing()
-        for nid in order:
-            result = self.cached_results.get(nid)
-            if result and "E" in result.packet.axes and self.nodes[nid].block_id != "export_sink":
-                ref_candidates.append({"value": nid, "label": f"{self._title(self.nodes[nid])} ({nid})"})
+        ref_candidates = self._reference_candidates(order)
         for nid in order:
             fit_checkpoint()
             node = self.nodes[nid]
@@ -1259,132 +1254,10 @@ class WorkbenchEngine(ForwardExecution):
                         export_items.append({**obj, 'node_id': nid, 'node_title': self._title(node)})
                 if obj is not None:
                     obj.update(meta)
-            parent = self.cached_packets.get(node.parent_id)
-            if parent is None and node.parent_id:
-                parent = self.nodes[node.parent_id].view_grid
-            # Parameter values stay in recipe units; the UI converts only at its boundary.
-            source = parent if parent is not None else result.packet if result else None
-            energy_axis = None
-            if source is not None and 'E' in source.axes and (coord := source.coords.get('E')):
-                ends = (coord.indices[0], coord.indices[-1]) if coord.indices else (0, source.data.shape[source.axes.index('E')] - 1)
-                _, unit = energy_display_scale(coord.offset + coord.scale * np.asarray(ends), coord.unit)
-                energy_axis = dict(native=coord.unit, display=unit, channel_step=float(abs(coord.scale)))
-            values = dict(node.params)
-            q_fit = node.block_id in linked_output.FIT_BLOCKS
+            schema, values, energy_axis, parent, source = self._parameter_view(node, order, ref_candidates, defn, result, cat)
+            q_fit = node.block_id in FIT_BLOCKS
             q_input_size = q_size(source) if q_fit else None
-            q_edit = q_fit and values.get(MODE) == SEGMENTED
             q_guide = self._background_guide_source(node) if q_fit else None
-            blocked = (self._descendants_of(nid) | {nid, node.parent_id}
-                       if any(p["kind"] in ("node_ref", "node_refs") for p in cat["params"]) else set())
-            schema = []
-            for spec in cat["params"]:
-                spec = dict(spec)
-                if q_fit and ((spec['name'] == MODE and source is not None and q_input_size is None and not q_edit)
-                              or (spec['name'] == RANGES and not q_edit)):
-                    spec['kind'] = 'hidden'
-                if node.block_id == 'zlp_energy_align':
-                    name = spec['name']
-                    reference = bool(values.get('ref_node_id'))
-                    if name in ('search_lo_pct', 'search_hi_pct') and (reference or values.get('alignment_mode') == 'binding'):
-                        spec['kind'] = 'hidden'
-                    if name in ('reference_search_lo_pct', 'reference_search_hi_pct'):
-                        if reference:
-                            spec['advanced'] = False
-                        else:
-                            spec['kind'] = 'hidden'
-                if spec['name'] == 'line_axis' and parent and node.block_id in LINE_BLOCKS:
-                    spec['options'] = [dict(value=a, label=a) for a in parent.axes]
-                    if not values['line_axis'] and 'E' in parent.axes:
-                        values['line_axis'] = selected_axis(parent.axes, values)
-                if defn.is_root and result:
-                    if "E" not in result.packet.axes and spec["name"] in ("spectrum_scale", "override_dispersion"):
-                        spec["kind"] = "hidden"
-                    source_format = {"dm4_dataset": "source_format", "haadf_dm4_dataset": "haadf_source_format"}.get(spec["name"])
-                    if source_format and (result.packet.meta.get(source_format) != "dm4" or
-                                          spec["name"] == "haadf_dm4_dataset" and result.packet.modality == "HAADF"):
-                        spec["kind"] = "hidden"
-                if node.block_id in ('frame_stack', 'eels_spatial_integrate', 'spatial_pooling', 'auto_partition'):
-                    name = spec['name']
-                    temporal = name in ('reference_frame', 'spatial_align_axes', 'max_shift')
-                    if node.block_id == 'frame_stack' and name == 'x_drift_direction' and values.get('spatial_align_axes', 'both') in ('y', 'none'):
-                        spec['kind'] = 'hidden'
-                    if node.block_id == 'frame_stack' and name == 'max_shift' and values.get('spatial_align_axes') == 'none':
-                        spec['kind'] = 'hidden'
-                    zlp_enabled = values.get('align_zlp', True) if node.block_id == 'frame_stack' else values.get('register_members')
-                    if name.startswith('zlp_') or name == 'q_max_shift_ch' or (node.block_id != 'frame_stack' and temporal):
-                        if not zlp_enabled or (node.block_id != 'frame_stack' and temporal and parent is not None and 't' not in parent.axes):
-                            spec['kind'] = 'hidden'
-                        else:
-                            z_method = values.get('zlp_method', 'voigt_mle')
-                            voigt_only = {'zlp_q_mode', 'zlp_bf_fraction', 'zlp_fit_fwhm_factor',
-                                          'zlp_auto_desaturate', 'zlp_sat_threshold', 'zlp_min_r2',
-                                          'zlp_q_smile_deg', 'zlp_ncc_fallback'}
-                            ncc_only = {'zlp_min_ncc', 'zlp_shared_ncc'}
-                            if z_method == 'cross_correlation' and name in voigt_only:
-                                spec['kind'] = 'hidden'
-                            elif z_method == 'voigt_mle' and name in ncc_only and not values.get('zlp_ncc_fallback'):
-                                spec['kind'] = 'hidden'
-                if node.block_id in ("frame_stack", "eels_spatial_integrate", "auto_partition") and spec["name"] == "reference_frame" and parent is not None and "t" in parent.axes:
-                    spec["max_val"] = parent.data.shape[parent.axes.index("t")] - 1
-                if node.block_id in ("spatial_crop", "spatial_pooling") and parent is not None:
-                    axis, _, control = spec["name"].partition("_")
-                    if axis in ("x", "y", "z"):
-                        if axis not in parent.axes:
-                            spec["kind"] = "hidden"
-                        else:
-                            length = parent.data.shape[parent.axes.index(axis)]
-                            spec["max_val"] = length - 1 if control == "start" else length
-                            if axis == "z" and "x" not in parent.axes:
-                                spec["label"] = spec["label"].replace("z", "x", 1)
-                if node.block_id == 'auto_partition' and spec['name']=='direction' and not values.get('one_direction'):
-                    spec['kind']='hidden'
-                if node.block_id == "spectrum_stitch":
-                    manual = values.get("stitch_mode") == "manual"
-                    if (manual and spec['name'] in ('search_ev', 'shift_trials', 'min_pairs')) or (not manual and spec['name'] in ('gain', 'shift_ev', 'join_pct')):
-                        spec['kind'] = 'hidden'
-                if spec["kind"] in ("node_ref", "node_refs"):
-                    spec["options"] = [c for c in ref_candidates if c["value"] not in blocked and
-                        (node.block_id != "spectrum_stitch" or self.cached_packets[c['value']].meta.get('source_role') != 'alignment_reference') and
-                        (node.block_id != "zlp_energy_align" or
-                         (self.cached_packets[c["value"]].meta.get("source_role") == "alignment_reference" and
-                          not self.cached_packets[c["value"]].meta.get("zlp_axis_rezeroed"))) and
-                        (node.block_id != "zlp_vacuum" or self.cached_packets[c["value"]].meta.get("source_role") != "alignment_reference")]
-                    if self.manual_execution:
-                        # Pending inputs have no verified axes yet. Keep authored references visible.
-                        offered = {c['value'] for c in spec['options']}
-                        for ref in order:
-                            if (ref not in offered and ref not in blocked and self.nodes[ref].block_id != 'export_sink'
-                                    and (self.nodes[ref].released or ref in self.dirty_nodes or ref in self._dependencies(node))):
-                                spec['options'].append({'value': ref, 'label': f'{self._title(self.nodes[ref])} ({ref}) · 待验证'})
-                    if spec["kind"] == "node_ref":
-                        spec["options"].insert(0, {"value": "", "label": "不引用"})
-                elif spec["name"] == "window_mode" and values.get("window_mode") == "legacy":
-                    spec["options"] = spec["options"] + [{"value": "legacy", "label": "旧配方百分比窗口（保留）"}]
-                elif spec["kind"] == "dataset":
-                    spec["options"] = [{"value": "", "label": "选择当前会话的真空文件"}] + [
-                        {"value": key, "label": item.eels_path.name} for key, item in self.datasets.items()]
-                elif spec["kind"] == "axes" and parent is not None:
-                    from .blocks.integrate_blocks import selected_axes
-                    spec["options"] = [{"value": ax, "label": "x" if ax == "z" and "x" not in parent.axes else ax} for ax in parent.axes]
-                    if node.params.get('axes') is None:
-                        values[spec['name']] = selected_axes(parent, node.params)
-                elif spec["kind"] == "figure_refs":
-                    spec["options"] = [{"value": f"{other}::{fig.slot_id}", "label": f"{self._title(self.nodes[other])} · {fig.title}"}
-                                       for other, res in self.cached_results.items() for fig in res.figures]
-                    spec['options'] += [dict(value=f'{other}::{slot}', label=f'{self._title(self.nodes[other])} · {title}')
-                                        for other,res in self.cached_results.items()
-                                        for slot,title in linked_output.slots(self.nodes[other].block_id,res.packet).items()]
-                    available = {option["value"] for option in spec["options"]}
-                    spec["options"] += [{"value": key, "label": f"失效图件: {key}"} for key in node.params.get("figure_keys", []) if key not in available]
-                elif spec["name"] == "align_dim" and parent is not None:
-                    from .blocks.geometry_blocks import haadf_align_axis, haadf_spatial_axes
-                    spec["options"] = [{"value": ax, "label": "x" if ax == "z" and "x" not in parent.axes else ax}
-                                       for ax in haadf_spatial_axes(parent)]
-                    try:
-                        values['align_dim'] = parent.axes[haadf_align_axis(parent, node.params['align_dim'])]
-                    except ValueError:
-                        pass  # Authored axis may not exist on this sample.
-                schema.append(spec)
             pending = self.manual_execution and nid in self.dirty_nodes
             live_fit = self.manual_execution and q_fit
             fit_input_only = not result and self._initial_fit_source(node) is not None
@@ -1412,7 +1285,7 @@ class WorkbenchEngine(ForwardExecution):
                 'pinned': node.pinned, 'can_checkpoint': self._can_set_checkpoint(nid), 'can_export': self._can_export_result(nid),
                 'pending': pending, 'execution_blocker': blocker or node.execution_error,
                 'published_from_fit_start': node.published_params.get('display_from_fit_start', False) if node.published_params is not None else None,
-                "params_schema": schema, "params_values": to_jsonable(values), "energy_axis": energy_axis,
+                "params_schema": schema, "params_values": values, "energy_axis": energy_axis,
                 "spectrum_preview": fit_input_only or bool(result and preview_mode(node.block_id, result.packet)),
                 'linked_figures': linked,
                 'q_background_size': q_input_size,
@@ -1500,49 +1373,19 @@ class WorkbenchEngine(ForwardExecution):
         """Project just the saved graph; do not load it or inspect datasets/caches."""
         with self._lock:
             recipe = self._read_recipe_file(filename)
-        raw_nodes = recipe.get('nodes') if isinstance(recipe, dict) else None
-        if not isinstance(raw_nodes, list) or not raw_nodes:
-            raise ValueError('流程配置中没有积木。')
-        nodes = {}
-        for raw in raw_nodes:
-            if not isinstance(raw, dict):
-                raise ValueError('无效的积木配置。')
-            nid, block, parent = (raw.get(key) for key in ('node_id', 'block_id', 'parent_id'))
-            if not isinstance(nid, str) or not nid or nid in nodes or (parent is not None and not isinstance(parent, str)):
-                raise ValueError('无效或重复的积木 ID。')
-            if not isinstance(block, str) or block not in BLOCK_REGISTRY:
-                raise ValueError(f'未找到积木定义：{block}')
-            params = raw.get('params', {})
-            if not isinstance(params, dict):
-                raise ValueError('无效的积木参数。')
-            refs, legacy = params.get('ref_node_ids', []), params.get('ref_node_id')
-            if (not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs)
-                    or (legacy is not None and not isinstance(legacy, str))):
-                raise ValueError('无效的引用节点。')
-            graph_params = {'ref_node_ids': refs, 'ref_node_id': legacy}
-            if block == 'partition_area':
-                default = BLOCK_REGISTRY[block].default_params()['area_index']
-                try:
-                    graph_params['area_index'] = int(params.get('area_index', default))
-                except (ValueError, TypeError, OverflowError) as exc:
-                    raise ValueError('无效的区域编号。') from exc
-            nodes[nid] = GraphNode(nid, block, parent, graph_params, checkpoint=raw.get("checkpoint") is True)
-        for node in nodes.values():
-            parent = nodes.get(node.parent_id)
-            if (BLOCK_REGISTRY[node.block_id].is_root != (node.parent_id is None)
-                    or node.parent_id is not None and (parent is None or parent.block_id == 'export_sink')):
-                raise ValueError('无效的积木起点或父节点。')
-        order = self._graph_order(nodes, list(nodes))
+        nodes, order = parse_recipe(recipe)
         return [{'node_id': node.node_id, 'block_id': node.block_id, 'parent_id': node.parent_id,
                  'title': self._title(node), **({'checkpoint': True} if node.checkpoint else {}), 'color': BLOCK_REGISTRY[node.block_id].to_catalog_item()['color'],
-                 'input_ids': self._graph_dependencies(node, nodes, order)} for node in (nodes[nid] for nid in order)]
+                 'input_ids': dependencies(node, nodes, order)} for node in (nodes[nid] for nid in order)]
 
     def list_recipes(self):
         out = []
         for path in sorted(self.recipes_dir.glob("*.workflow.json")):
             try:
-                if path.is_symlink(): continue
+                if path.is_symlink() or not path.is_file(): continue
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
+                    continue
                 out.append({"filename": path.name, "name": data.get("name", path.stem), "description": data.get("description", ""),
                             "node_count": len(data.get("nodes", []))})
             except (ValueError, OSError):
@@ -1551,9 +1394,7 @@ class WorkbenchEngine(ForwardExecution):
 
     def load_recipe_dict(self, recipe):
         with self._transaction():
-            raw_nodes = recipe.get("nodes", [])
-            if not raw_nodes:
-                raise ValueError("自动线配置中没有节点")
+            nodes, _ = parse_recipe(recipe)
             # Reuse identical, already applied sources; loading a recipe never reads or computes data.
             sources = [(n.block_id, n.published_params, self.cached_results[n.node_id]) for n in self.nodes.values()
                        if self.manual_execution and BLOCK_REGISTRY[n.block_id].is_root and n.node_id not in self.dirty_nodes
@@ -1561,55 +1402,9 @@ class WorkbenchEngine(ForwardExecution):
             self._clear()
             self.export_settings = {"image_format": "png", "data_format": "npy"}
             self.update_export_settings(recipe.get("export_settings", {}))
-            for raw in raw_nodes:
-                params = dict(raw.get('params',{}))
-                if raw['block_id']=='haadf_row_align':
-                    if params.get('ref_mode') in ('boundary','manual'):
-                        params['ref_mode'] = 'median_profile'
-                        params['retired_edge_mode'] = True
-                    params.pop('edge_points',None)
-                    params.pop('edge_index',None)
-                if raw['block_id']=='auto_partition':
-                    params.setdefault('connected',False)
-                    params.setdefault('method','haadf_quantile')
-                if raw['block_id'] == 'eels_spatial_integrate':
-                    params.setdefault('register_members', False)  # Old recipes omitted this when integration did not align.
-                node = self._create_node(raw['block_id'],raw.get('parent_id'),params,raw['node_id'])
-                node.checkpoint = raw.get('checkpoint') is True
-                if node.checkpoint and node.block_id == 'export_sink':
-                    raise ValueError('终点不能作为存档点')
-                node.checked_figures = {str(k): int(v) for k, v in raw.get("checked_figures", {}).items()}
-                for slot, kinds in raw.get("checked_exports", {}).items():
-                    if not isinstance(kinds, list) or set(kinds) - {"image", "data"}:
-                        raise ValueError("无效的图件导出勾选")
-                    node.checked_exports[str(slot)] = sorted(set(kinds))
-            # Keep old HAADF selections, but replace the removed triptych with its two outputs.
-            for node in self.nodes.values():
-                if node.block_id == "haadf_row_align" and "haadf_align_comparison" in node.checked_figures:
-                    page = node.checked_figures.pop("haadf_align_comparison")
-                    node.checked_figures.setdefault("aligned_haadf_clean", page)
-                    node.checked_figures.setdefault("haadf_shift_trace", page)
-                if node.block_id == "ingest_synchronized" and "raw_mean_eels" in node.checked_figures:
-                    page = node.checked_figures.pop("raw_mean_eels")
-                    node.checked_figures.setdefault("raw_local_eels", page)
-                if node.block_id == "export_sink":
-                    keys = []
-                    for key in node.params.get("figure_keys", []):
-                        source, _, slot = key.partition("::")
-                        if source in self.nodes and self.nodes[source].block_id == "haadf_row_align" and slot == "haadf_align_comparison":
-                            keys += [f"{source}::aligned_haadf_clean", f"{source}::haadf_shift_trace"]
-                        elif source in self.nodes and self.nodes[source].block_id == "ingest_synchronized" and slot == "raw_mean_eels":
-                            keys.append(f"{source}::raw_local_eels")
-                        else:
-                            keys.append(key)
-                    node.params["figure_keys"] = list(dict.fromkeys(keys))
-            self._topological_order()
-            if any(n.parent_id and self.nodes[n.parent_id].block_id == "export_sink" for n in self.nodes.values()):
-                raise ValueError("终点必须是终结块")
-            if any(BLOCK_REGISTRY[n.block_id].is_root != (n.parent_id is None) or
-                   n.block_id == 'partition_area' and self.nodes[n.parent_id].block_id not in PARTITION_BLOCKS
-                   for n in self.nodes.values()):
-                raise ValueError('自动线起点或区域端口连接无效')
+            self.nodes = nodes
+            self.node_order = list(nodes)
+            self.dirty_nodes.update(nodes)
             if self.manual_execution:
                 for n in self.nodes.values():
                     for block, params, result in sources:

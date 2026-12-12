@@ -31,7 +31,7 @@ class FrameStackHTTPTests(unittest.TestCase):
             root = Path(folder)
             inputs = root / "inputs"
             inputs.mkdir()
-            pkt = zlp_packet(((0, 0), (1, 1), (-1, 3)))
+            pkt = zlp_packet(((0, 0), (-1, 1), (-2, 3)))
             for role, array, axes in (("EELS Image", pkt.data, pkt.axes),
                                       ("HAADF", pkt.haadf, ["t", "y", "x"])):
                 stem = inputs / f"Sequence Synchronized {role} 779"
@@ -81,10 +81,14 @@ class FrameStackHTTPTests(unittest.TestCase):
                     self.assertEqual(ui['shape'], [10, 13, 2, 65])
                     self.assertIs(ui['params_values']['align_zlp'], True)
                     self.assertEqual(ui["params_schema"][0]["max_val"], 2)
-                    drift = next(p for p in ui["params_schema"] if p["name"] == "x_drift_direction")
-                    self.assertEqual((drift["kind"], drift["tier"], drift["default"]), ("select", "heavy", "free"))
-                    self.assertEqual([p["value"] for p in drift["options"]], ["free", "right", "left"])
-                    self.assertEqual(ui["params_values"]["x_drift_direction"], "free")
+                    schema = {p['name']: p for p in ui['params_schema']}
+                    self.assertIn('−1 自动', schema['max_shift']['label'])
+                    for axis, options in (('x', ['free', 'right', 'left']), ('y', ['free', 'up', 'down'])):
+                        name = f'{axis}_drift_direction'
+                        drift = schema[name]
+                        self.assertEqual((drift['kind'], drift['tier'], drift['default']), ('select', 'heavy', 'free'))
+                        self.assertEqual([p['value'] for p in drift['options']], options)
+                        self.assertEqual(ui['params_values'][name], 'free')
                     self.assertNotIn("trim_empty", ui["params_values"])
                     output = engine.cached_packets[nid]
                     figures = engine.cached_results[nid].figures
@@ -158,13 +162,18 @@ class FrameStackHTTPTests(unittest.TestCase):
                     request(f"/api/nodes/{nid}/params", {"params": {"stack_mode": "mean"}}, "PATCH")
                     request(f'/api/nodes/{nid}/execute', {})
                     np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
-                    request(f"/api/nodes/{nid}/params", {"params": {"x_drift_direction": "right"}}, "PATCH")
+                    constrained = request(f'/api/nodes/{nid}/params', {'params': {'spatial_align_axes': 'x'}}, 'PATCH')
+                    ui = next(n for n in constrained['state']['nodes'] if n['node_id'] == nid)
+                    self.assertEqual(next(p for p in ui['params_schema'] if p['name'] == 'y_drift_direction')['kind'], 'hidden')
+                    request(f'/api/nodes/{nid}/params', {'params': {'spatial_align_axes': 'both',
+                            'x_drift_direction': 'right', 'y_drift_direction': 'up'}}, 'PATCH')
                     recipe = engine.export_recipe_dict()
                     request("/api/recipes/load", {"recipe": recipe})
                     request(f"/api/nodes/{nid}/execute", {})
                     info = engine.cached_packets[nid].meta["frame_stack"]
-                    self.assertEqual(info["x_drift_direction"], "right")
-                    np.testing.assert_array_equal(info["sample_shifts_px"][:, 1], [0., 1., 3.])
+                    self.assertEqual(info['x_drift_direction'], 'right')
+                    self.assertEqual(info['y_drift_direction'], 'up')
+                    np.testing.assert_array_equal(info['sample_shifts_px'], [[0, 0], [-1, 1], [-2, 3]])
                     np.testing.assert_allclose(engine.cached_packets[nid].data, output.data / 3, equal_nan=True)
                     after = request(f"/api/catalog/{nid}")
                     self.assertFalse(next(b for b in after["blocks"] if b["block_id"] == "frame_stack")["compatible"])

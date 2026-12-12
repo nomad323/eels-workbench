@@ -4,8 +4,8 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
-from ..background_scope import RANGES, register_background
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..background_scope import RANGES
+from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.fitting_kk import (
     FiniteCellKK,
     fit_pearson_background_1d,
@@ -165,24 +165,22 @@ def _render_powerlaw(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, An
     return figs, metrics, status, reason
 
 
-register_background(
-    BlockDefinition(
-        block_id="powerlaw_background",
-        title="C·E^(−r)",
-        category="spectral",
-        summary="B(E)=C·E^(−r)，E>0。拟合 core-loss 前置背景并保留有符号净谱；用绝对能量多区间选窗，成图请另接能窗成图积木；兼容旧百分比/AI 推荐窗。",
-        produces_desc="输出净残差谱/立方体 + 拟合诊断图（不集成能窗成图）",
-        requires_all_axes=["E"],
-        params=display_params() + [
-            ParamSpec("window_mode", "窗口坐标", kind="hidden", default="split"),
-            ParamSpec("primary_windows", "主拟合窗 (meV)", kind="windows", default=""),
-            ParamSpec("use_advisor_hint", "旧配方：采纳 AI 推荐窗", kind="hidden", default=True),
-            ParamSpec("win_lo_pct", "旧背景窗起点 (%)", kind="hidden", default=32.0),
-            ParamSpec("win_hi_pct", "旧背景窗终点 (%)", kind="hidden", default=46.0),
-        ],
-        native_input=True, compute_fn=_compute_powerlaw,
-        render_fn=_render_powerlaw,
-    )
+POWERLAW_BACKGROUND = BlockDefinition(
+    block_id="powerlaw_background",
+    title="C·E^(−r)",
+    category="spectral",
+    summary="B(E)=C·E^(−r)，E>0。拟合 core-loss 前置背景并保留有符号净谱；用绝对能量多区间选窗，成图请另接能窗成图积木；兼容旧百分比/AI 推荐窗。",
+    produces_desc="输出净残差谱/立方体 + 拟合诊断图（不集成能窗成图）",
+    requires_all_axes=["E"],
+    params=display_params() + [
+        ParamSpec("window_mode", "窗口坐标", kind="hidden", default="split"),
+        ParamSpec("primary_windows", "主拟合窗 (meV)", kind="windows", default=""),
+        ParamSpec("use_advisor_hint", "旧配方：采纳 AI 推荐窗", kind="hidden", default=True),
+        ParamSpec("win_lo_pct", "旧背景窗起点 (%)", kind="hidden", default=32.0),
+        ParamSpec("win_hi_pct", "旧背景窗终点 (%)", kind="hidden", default=46.0),
+    ],
+    native_input=True, compute_fn=_compute_powerlaw,
+    render_fn=_render_powerlaw,
 )
 
 
@@ -365,49 +363,47 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_background(
-    BlockDefinition(
-        block_id="pearson_background",
-        title="Pearson VII 弹性峰包络扣除",
-        category="zlp",
-        summary="B(E)=C+A·[1+(2^(1/m)−1)·(2(E−μ)/w(E))²]^(−m)；w(E) 左侧为 wL，右侧为 wR，对称时 wL=wR，C 为估计的常数底。复用解析雅可比与有界阻尼软 L1 求解器拟合零损失峰长尾；支持 E²/Bose 显示权重与 asinh 双极残差图",
-        produces_desc="保留有符号残差谱/谱像，显示加权与科学数据严格分离",
-        requires_all_axes=["E"],
-        params=window_params() + [
-            ParamSpec("asymmetric", "启用左右非对称展宽 (Asymmetric)", kind="checkbox", tier="heavy", default=True),
-            ParamSpec("neg_penalty", "过拟合穿模惩罚权重", kind="slider", tier="heavy", default=4.0, min_val=1.0, max_val=10.0, step=0.5),
-            ParamSpec("left_win_lo_pct", "旧左侧拟合窗起点 (%)", kind="slider", tier="heavy", default=6.0, min_val=0.0, max_val=40.0, step=1.0, advanced=True),
-            ParamSpec("left_win_hi_pct", "旧左侧拟合窗终点 (%)", kind="slider", tier="heavy", default=22.0, min_val=5.0, max_val=50.0, step=1.0, advanced=True),
-            ParamSpec("right_win_lo_pct", "旧右侧拟合窗起点 (%)", kind="slider", tier="heavy", default=70.0, min_val=40.0, max_val=95.0, step=1.0, advanced=True),
-            ParamSpec("right_win_hi_pct", "旧右侧拟合窗终点 (%)", kind="slider", tier="heavy", default=92.0, min_val=50.0, max_val=100.0, step=1.0, advanced=True),
-            ParamSpec(
-                name="weight_mode",
-                label="残差显示权重 (实时)",
-                kind="select",
-                tier="light",
-                default="none",
-                options=[
-                    {"value": "none", "label": "None"},
-                    {"value": "e2", "label": "E² 声子/损失增强"},
-                    {"value": "bose", "label": "Bose (293 K)"},
-                ],
-            ),
-            ParamSpec(
-                name="norm_mode",
-                label="二维残差色阶 (实时)",
-                kind="select",
-                tier="light",
-                default="asinh",
-                options=[
-                    {"value": "asinh", "label": "Asinh (推荐)"},
-                    {"value": "linear", "label": "Linear"},
-                    {"value": "symlog", "label": "SymLog"},
-                ],
-            ),
-        ],
-        compute_fn=_compute_pearson_bg,
-        render_fn=_render_pearson_bg,
-    )
+PEARSON_BACKGROUND = BlockDefinition(
+    block_id="pearson_background",
+    title="Pearson VII 弹性峰包络扣除",
+    category="zlp",
+    summary="B(E)=C+A·[1+(2^(1/m)−1)·(2(E−μ)/w(E))²]^(−m)；w(E) 左侧为 wL，右侧为 wR，对称时 wL=wR，C 为估计的常数底。复用解析雅可比与有界阻尼软 L1 求解器拟合零损失峰长尾；支持 E²/Bose 显示权重与 asinh 双极残差图",
+    produces_desc="保留有符号残差谱/谱像，显示加权与科学数据严格分离",
+    requires_all_axes=["E"],
+    params=window_params() + [
+        ParamSpec("asymmetric", "启用左右非对称展宽 (Asymmetric)", kind="checkbox", tier="heavy", default=True),
+        ParamSpec("neg_penalty", "过拟合穿模惩罚权重", kind="slider", tier="heavy", default=4.0, min_val=1.0, max_val=10.0, step=0.5),
+        ParamSpec("left_win_lo_pct", "旧左侧拟合窗起点 (%)", kind="slider", tier="heavy", default=6.0, min_val=0.0, max_val=40.0, step=1.0, advanced=True),
+        ParamSpec("left_win_hi_pct", "旧左侧拟合窗终点 (%)", kind="slider", tier="heavy", default=22.0, min_val=5.0, max_val=50.0, step=1.0, advanced=True),
+        ParamSpec("right_win_lo_pct", "旧右侧拟合窗起点 (%)", kind="slider", tier="heavy", default=70.0, min_val=40.0, max_val=95.0, step=1.0, advanced=True),
+        ParamSpec("right_win_hi_pct", "旧右侧拟合窗终点 (%)", kind="slider", tier="heavy", default=92.0, min_val=50.0, max_val=100.0, step=1.0, advanced=True),
+        ParamSpec(
+            name="weight_mode",
+            label="残差显示权重 (实时)",
+            kind="select",
+            tier="light",
+            default="none",
+            options=[
+                {"value": "none", "label": "None"},
+                {"value": "e2", "label": "E² 声子/损失增强"},
+                {"value": "bose", "label": "Bose (293 K)"},
+            ],
+        ),
+        ParamSpec(
+            name="norm_mode",
+            label="二维残差色阶 (实时)",
+            kind="select",
+            tier="light",
+            default="asinh",
+            options=[
+                {"value": "asinh", "label": "Asinh (推荐)"},
+                {"value": "linear", "label": "Linear"},
+                {"value": "symlog", "label": "SymLog"},
+            ],
+        ),
+    ],
+    compute_fn=_compute_pearson_bg,
+    render_fn=_render_pearson_bg,
 )
 
 
@@ -471,29 +467,28 @@ def _render_kk_deconv(pkt: DataPacket, _params: dict[str, Any], _ctx: dict[str, 
     return [fig], dict(pkt.meta.get("kk_info", {})), "ok", ""
 
 
-register_block(
-    BlockDefinition(
-        block_id="fourier_kk_transform",
-        title="Fourier-Log 去卷积 / 有限带 KK",
-        category="physics",
-        summary="提供正则化 Fourier-Log 单散射去卷积 (含相对厚度 t/λ 估计) 与有限带分段常数 Kramers-Kronig 主值算子",
-        produces_desc="输出单散射分布或 KK 实部代理曲线",
-        requires_all_axes=["E"],
-        params=[
-            ParamSpec(
-                name="transform_mode",
-                label="物理算子选择",
-                kind="select",
-                tier="heavy",
-                default="fourier_log",
-                options=[
-                    {"value": "fourier_log", "label": "正则化 Fourier-Log 单散射去卷积"},
-                    {"value": "finite_cell_kk", "label": "有限带 Cauchy PV Kramers-Kronig 算子"},
-                ],
-            ),
-            ParamSpec("damping_ratio", "频域阻尼比 (Fourier-Log)", kind="slider", tier="heavy", default=0.015, min_val=0.001, max_val=0.1, step=0.005),
-        ],
-        native_input=True, compute_fn=_compute_kk_deconv,
-        render_fn=_render_kk_deconv,
-    )
+FOURIER_KK_TRANSFORM = BlockDefinition(
+    block_id="fourier_kk_transform",
+    show_local_eels=False,
+    title="Fourier-Log 去卷积 / 有限带 KK",
+    category="physics",
+    summary="提供正则化 Fourier-Log 单散射去卷积 (含相对厚度 t/λ 估计) 与有限带分段常数 Kramers-Kronig 主值算子",
+    produces_desc="输出单散射分布或 KK 实部代理曲线",
+    requires_all_axes=["E"],
+    params=[
+        ParamSpec(
+            name="transform_mode",
+            label="物理算子选择",
+            kind="select",
+            tier="heavy",
+            default="fourier_log",
+            options=[
+                {"value": "fourier_log", "label": "正则化 Fourier-Log 单散射去卷积"},
+                {"value": "finite_cell_kk", "label": "有限带 Cauchy PV Kramers-Kronig 算子"},
+            ],
+        ),
+        ParamSpec("damping_ratio", "频域阻尼比 (Fourier-Log)", kind="slider", tier="heavy", default=0.015, min_val=0.001, max_val=0.1, step=0.005),
+    ],
+    native_input=True, compute_fn=_compute_kk_deconv,
+    render_fn=_render_kk_deconv,
 )

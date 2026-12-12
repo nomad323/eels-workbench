@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from time import monotonic_ns
 
-from .spectrum_preview import FIT_BLOCKS
+from .blocks import FIT_BLOCKS
 
 
 class ForwardExecution:
@@ -264,12 +264,11 @@ class ForwardExecution:
         for i in self.node_order:
             (children[self.nodes[i].parent_id] if self.nodes[i].parent_id else roots).append(i)
         ordered = []
-        def walk(i):
-            ordered.append(i)
-            for child in children[i]:
-                walk(child)
-        for i in roots:
-            walk(i)
+        stack = list(reversed(roots))
+        while stack:
+            nid = stack.pop()
+            ordered.append(nid)
+            stack.extend(reversed(children[nid]))
         ranks = {nid: k for k,nid in enumerate(priority) if isinstance(nid, str)}
         # Dynamic area ports inherit their partition's row until the next measured layout.
         return sorted(ordered, key=lambda i: ranks.get(i, ranks.get(self.nodes[i].parent_id, len(ranks))))

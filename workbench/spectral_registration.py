@@ -20,7 +20,7 @@ from .kernels import zlp_distribution as zdist
 from .block_spec import ParamSpec
 from .kernels.spectral import align_energy
 from .kernels.spectral_ncc import match_windows
-from .scratch_blocks.spatial_crop import integer
+from .kernels.packet_grid import integer
 
 
 ZLP_METHODS = {

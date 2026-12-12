@@ -73,7 +73,7 @@ def render(pkt, params, ctx):
         'needs_review' if pkt.warnings else 'ok', '; '.join(pkt.warnings)
 
 
-BLOCK_SPEC = BlockDefinition(block_id='logratio_thickness', title='测厚 · Log-ratio', category='physics', requires_all_axes=['E'],
+BLOCK_SPEC = BlockDefinition(show_local_eels=False,block_id='logratio_thickness', title='测厚 · Log-ratio', category='physics', requires_all_axes=['E'],
     summary='有限带表观 t/λ=ln(It/I0)。逐谱积分完整低损谱和零峰窗，移除 E 轴；仅给定独立 λ 时换算条件厚度 nm，不推断材质或修补未测能尾。',
     produces_desc='逐位置/逐帧/逐 q 的表观厚度；有 q 时不等同全收集角测厚', params=[
         ParamSpec('half_ev','零峰半宽 (eV，0=待指定)',kind='number',default=0.,min_val=0),

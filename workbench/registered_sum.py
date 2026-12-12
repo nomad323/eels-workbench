@@ -9,7 +9,7 @@ from .fit_jobs import fit_checkpoint
 from . import spectral_registration as reg
 from .block_spec import ParamSpec
 from .kernels.large_arrays import empty_output
-from .scratch_blocks.spatial_crop import companion_axes, transformed_meta
+from .kernels.packet_grid import companion_axes, transformed_meta
 
 
 def enabled(params):
@@ -27,7 +27,8 @@ def controls(temporal=False, *, label='聚合前校准 ZLP / 配准谱', descrip
             {"value": "x", "label": "仅 x 方向平移 (固定 y=0)"},
             {"value": "y", "label": "仅 y 方向平移 (固定 x=0)"},
             {"value": "none", "label": "不平移空间网格 (dx=0, dy=0)"}]),
-        ParamSpec("max_shift", "跨 t 空间搜索半径 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1, advanced=True),
+        ParamSpec("max_shift", "跨 t 空间搜索半径 (px；−1 自动)", kind="number", default=-1, min_val=-1, step=1, advanced=True,
+                  description="各轴上限为对应输入轴像素数的一半（向下取整）；非负值可进一步缩小上限。"),
     ] if temporal else []
     return [ParamSpec('register_members', label, kind='checkbox', default=default,
                       description=description or '默认用 Pseudo-Voigt 泊松最大似然 + 4D 亮场解耦消除组内 ZLP 漂移（互相关作为备用方法）；合并不同物理位置或高损谱前请确认。'),

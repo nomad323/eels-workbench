@@ -4,7 +4,7 @@ import time
 import numpy as np
 
 from workbench.blocks.geometry_blocks import _compute_zlp_align, _render_zlp_align
-from workbench.block_spec import BLOCK_REGISTRY
+from workbench.blocks.geometry_blocks import ZLP_ENERGY_ALIGN
 from workbench.kernels.npy_io import AxisCoord
 from workbench.packet import DataPacket
 
@@ -19,7 +19,7 @@ def main():
         plane[:] = 3. + 1500. * np.exp(-0.5 * ((e - peak) / 2.8) ** 2) + rng.random(plane.shape)
     a[::8, ::9, 60] = np.nan
     pkt = DataPacket(sample_id='bench', data=a, axes=['z', 'q', 'E'], coords={'E': AxisCoord(.2, -30., 'eV')})
-    params = BLOCK_REGISTRY['zlp_energy_align'].default_params()
+    params = ZLP_ENERGY_ALIGN.default_params()
     start = time.perf_counter()
     result = _compute_zlp_align(pkt, params, {})
     computed = time.perf_counter()

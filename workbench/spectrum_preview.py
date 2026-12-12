@@ -12,25 +12,17 @@ import numpy as np
 from matplotlib import colormaps
 from matplotlib.image import imsave
 
+from .blocks import FIT_BLOCKS
 from .background_scope import OUTSIDE, RANGES, selected_q
+from .kernels.packet_grid import companion_axes
 from .kernels.npy_io import AxisCoord, to_jsonable
 from .plotting import apply_display_norm, apply_energy_display_weight, energy_display_scale
-
-
-FIT_BLOCKS = {'pearson_background', 'powerlaw_background', 'zlp_toolbox_pearson', 'zlp_exppoly2',
-              'zlp_exppoly3', 'zlp_exppoly4', 'zlp_power', 'zlp_exp2', 'zlp_vacuum'}
-
-# Existing summary/diagnostic blocks deliberately use their authored figures.
-# New E-bearing blocks get a position-linked output by default.
-SPECIALIZED_VIEWS = {'auto_partition', 'cross_branch_compare', 'energy_window_map', 'q_balance_scan',
-                     'fourier_kk_transform', 'ai_window_advisor', 'spectrum_stitch', 'export_sink',
-                     'ingest_zlp_reference', 'logratio_thickness'}
 
 
 def preview_mode(block_id, pkt):
     from .block_spec import BLOCK_REGISTRY
     definition = BLOCK_REGISTRY.get(block_id)
-    if 'E' not in pkt.axes or block_id in SPECIALIZED_VIEWS or (definition and not definition.show_local_eels):
+    if 'E' not in pkt.axes or (definition and not definition.show_local_eels):
         return None
     if block_id in FIT_BLOCKS:
         return 'fit'  # even a paused fit can show measured data
@@ -112,7 +104,6 @@ def raster_view(image, *, cmap, norm_mode="linear", percentile=99.5):
 
 
 def haadf_display_axes(pkt):
-    from .scratch_blocks.spatial_crop import companion_axes
     if pkt.haadf is None:
         return None
     try:

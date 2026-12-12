@@ -134,7 +134,7 @@ def _ncc_scorers(r, m, rv, mv, overlap_fraction):
     return coarse_score, score
 
 
-def _fft_coarse(r, m, rv, mv, ry, rx, minimum_overlap, exact, *, by_x=False):
+def _fft_coarse(r, m, rv, mv, ry, rx, minimum_overlap, exact, *, keep_axes=()):
     """Linear masked NCC over a wide search, with exact rescoring of contenders."""
     from scipy.fft import rfft2, irfft2, next_fast_len
     shape = tuple(next_fast_len(2*n-1, real=True) for n in r.shape)
@@ -162,9 +162,16 @@ def _fft_coarse(r, m, rv, mv, ry, rx, minimum_overlap, exact, *, by_x=False):
     stable = (error < .01) & (denom > 1e-15)
     approx = np.divide(cross(a, b)-sx*sy/n, denom, out=np.zeros_like(denom), where=stable)
     supported = count >= max(2, minimum_overlap)
-    floor = np.max(np.where(supported & stable, approx-error, -np.inf), axis=0 if by_x else None)
-    check = supported & (~stable | (approx+error >= floor))
-    grid = np.full(denom.shape, -2.)
+    reduce_axes = tuple(axis for axis in (0, 1) if axis not in keep_axes)
+    if reduce_axes:
+        floor = np.max(np.where(supported & stable, approx-error, -np.inf), axis=reduce_axes, keepdims=True)
+        check = supported & (~stable | (approx+error >= floor))
+        grid = np.full(denom.shape, -2.)
+    else:
+        # A two-axis path may need any lag, not just the winner of a row/column.
+        # Use stable FFT scores for the coarse path; fine scores are always direct.
+        check = supported & ~stable
+        grid = np.where(supported & stable, np.clip(approx, -1., 1.), -2.)
     if scale > 0:
         for iy, ix in zip(*np.nonzero(check)):
             grid[iy, ix] = exact(int(yy[iy]), int(xx[ix]))
@@ -234,45 +241,63 @@ def register_2d(
     return report
 
 
-def _monotone_path(rows, direction):
-    """Maximize summed NCC. Each row has at most one (NCC, y, x) per x."""
-    previous = [(-np.inf, 0., None, None)]
+def _monotone_path(rows, directions, keep_axes):
+    """Maximize summed NCC with one candidate per constrained coordinate tuple."""
     history = []
+    signs = directions[list(keep_axes)]
     for frame, row in enumerate(rows):
-        states = []
-        j, predecessor, best = 0, None, -np.inf
-        for candidate in sorted(row, key=lambda c: direction * c[2]):
-            x = direction * candidate[2]
-            # Running prefix maximum over all nondecreasing predecessors.
-            while j < len(previous) and previous[j][0] <= x:
-                if previous[j][1] > best:
-                    best, predecessor = previous[j][1], j
-                j += 1
-            if predecessor is not None:
-                states.append((x, best + candidate[0], candidate, predecessor))
-        if not states:
-            raise ValueError(f"叠谱：第 {frame} 帧在 x 单向漂移约束下匹配失败或相关性不足；"
+        if len(signs) == 1 and signs[0] < 0:
+            row = row[::-1]  # Break one-axis ties in signed lag order, as before.
+        points = row[:, 1:][:, keep_axes] * signs
+        predecessors = None
+        if history:
+            # Rank predecessor scores so a prefix maximum on each constrained
+            # axis returns the best path with all signed coordinates <= ours.
+            axes, inverse = zip(*(np.unique(col, return_inverse=True) for col in previous.T))
+            order = np.argsort(-totals, kind="stable")[::-1]
+            ranks = np.empty_like(order)
+            ranks[order] = np.arange(1, len(order) + 1)
+            grid = np.zeros(tuple(len(axis) for axis in axes), dtype=np.intp)
+            grid[inverse] = ranks
+            for axis in range(len(axes)):
+                np.maximum.accumulate(grid, axis=axis, out=grid)
+            keys = [np.searchsorted(axis, col, side="right") - 1 for axis, col in zip(axes, points.T)]
+            encoded = grid[tuple(np.maximum(key, 0) for key in keys)]
+            keep = (encoded > 0) & np.all(np.asarray(keys) >= 0, axis=0)
+            predecessors = order[encoded[keep] - 1]
+            row, points = row[keep], points[keep]
+        if not len(row):
+            raise ValueError(f"叠谱：第 {frame} 帧在单向漂移约束下匹配失败或相关性不足；"
                              "未找到满足约束的轨迹，请检查原图方向、匹配质量或搜索范围。")
-        history.append(states)
-        previous = states
-    index = max(range(len(previous)), key=lambda i: previous[i][1])
+        totals = row[:, 0] if predecessors is None else row[:, 0] + totals[predecessors]
+        previous = points
+        history.append((row, predecessors))
+    index = totals.argmax()
     path = []
-    for states in reversed(history):
-        _, _, candidate, index = states[index]
-        path.append(candidate)
+    for row, predecessors in reversed(history):
+        path.append(row[index])
+        if predecessors is not None:
+            index = predecessors[index]
     return path[::-1]
 
 
-def register_monotone_x(guides, reference, direction, *, ry, rx, highpass_radius,
-                        overlap_fraction, refinement_radius, refinement_step, min_ncc):
-    """Two-stage NCC path on t,y,x guides with the reference pinned at (0,0)."""
+def register_monotone(guides, reference, directions, *, ry, rx, highpass_radius,
+                      overlap_fraction, refinement_radius, refinement_step, min_ncc):
+    """NCC path on t,row,column guides with the reference pinned at (0,0).
+
+    Pass (-1, 0, or +1) signs for row and column, with 0 meaning free.
+    At least one axis must be constrained.
+    """
+    directions = np.asarray(directions)
+    keep_axes = tuple(np.flatnonzero(directions))
     ref = np.asarray(guides[reference], dtype=np.float64)
     rv = np.isfinite(ref)
     r = highpass(ref, rv, radius=highpass_radius)
-    anchor = [(1., 0, 0)]
+    anchor = np.array([[1., 0., 0.]])
 
     def rows(coarse_path=None):
         for i, frame in enumerate(guides):
+            fit_checkpoint()
             if i == reference:
                 yield anchor
                 continue
@@ -280,28 +305,33 @@ def register_monotone_x(guides, reference, direction, *, ry, rx, highpass_radius
             mv = np.isfinite(moving)
             m = highpass(moving, mv, radius=highpass_radius)
             coarse_score, score = _ncc_scorers(r, m, rv, mv, overlap_fraction)
-            if coarse_path is None and (2*ry+1)*(2*rx+1) > 441 and ry < r.shape[0] and rx < r.shape[1]:
-                grid, _ = _fft_coarse(r, m, rv, mv, ry, rx, overlap_fraction*min(rv.sum(), mv.sum()), coarse_score, by_x=True)
-                yy = grid.argmax(axis=0)
-                yield [(grid[y, x], y-ry, x-rx) for x,y in enumerate(yy) if grid[y, x] >= -1]
-                continue
             if coarse_path is None:
-                xs, ys = range(-rx, rx + 1), range(-ry, ry + 1)
-                evaluate = coarse_score
+                ys, xs = np.arange(-ry, ry + 1), np.arange(-rx, rx + 1)
+                if len(ys)*len(xs) > 441 and ry < r.shape[0] and rx < r.shape[1]:
+                    grid, _ = _fft_coarse(r, m, rv, mv, ry, rx, overlap_fraction*min(rv.sum(), mv.sum()),
+                                          coarse_score, keep_axes=keep_axes)
+                else:
+                    grid = np.array([[coarse_score(y, x) for x in xs] for y in ys])
+                accepted = grid >= -1
             else:
                 _, y, x = coarse_path[i]
-                xs = np.unique(_refinement_positions(x, rx, refinement_radius, refinement_step).round(4)).tolist()
-                ys = np.unique(_refinement_positions(y, ry, refinement_radius, refinement_step).round(4)).tolist()
-                evaluate = score
-            # y has no path constraint: only its best valid match per x matters.
-            best = [max(((evaluate(y, x), y, x) for y in ys), key=lambda c: c[0]) for x in xs]
-            if coarse_path is None:
-                yield [c for c in best if c[0] >= -1]
+                ys = np.unique(_refinement_positions(y, ry, refinement_radius, refinement_step).round(4))
+                xs = np.unique(_refinement_positions(x, rx, refinement_radius, refinement_step).round(4))
+                grid = np.array([[score(y, x) for x in xs] for y in ys])
+                accepted = (grid > -1) & (grid >= min_ncc)
+            # An unconstrained axis only needs its best match per constrained lag.
+            if keep_axes == (0,):
+                iy, ix = np.arange(len(ys)), grid.argmax(axis=1)
+            elif keep_axes == (1,):
+                iy, ix = grid.argmax(axis=0), np.arange(len(xs))
             else:
-                yield [c for c in best if c[0] > -1 and c[0] >= min_ncc]
+                iy, ix = np.nonzero(accepted)
+            use = accepted[iy, ix]
+            iy, ix = iy[use], ix[use]
+            yield np.column_stack((grid[iy, ix], ys[iy], xs[ix]))
 
-    coarse_path = _monotone_path(rows(), direction)
-    path = _monotone_path(rows(coarse_path), direction)
+    coarse_path = _monotone_path(rows(), directions, keep_axes)
+    path = _monotone_path(rows(coarse_path), directions, keep_axes)
     return [
         {"sample_dy": 0., "sample_dx": 0., "highpass_ncc": 1., "search_boundary": False}
         if i == reference else _registration_report(ref, frame, rv, np.isfinite(frame), coarse, fine, ry, rx)

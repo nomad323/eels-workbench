@@ -14,7 +14,7 @@ from workbench.blocks import load_builtin_blocks
 from workbench.engine import WorkbenchEngine
 from workbench.kernels import large_arrays
 from workbench.kernels.npy_io import AxisCoord, scan_synchronized_directory
-from workbench.kernels.spatial import register_2d, sample_spatial
+from workbench.kernels.spatial import _monotone_path, register_2d, sample_spatial
 from workbench.kernels.spectral_ncc import match_windows
 from workbench.packet import DataPacket
 from workbench.scratch_blocks.frame_stack import BLOCK_SPEC as STACK, _stack_array, _stack_packet
@@ -288,6 +288,30 @@ class FrameStackTests(unittest.TestCase):
         free = self.compute(pkt, reference_frame=1)
         np.testing.assert_allclose(out.data, free.data.transpose(3, 1, 2, 0), equal_nan=True)
 
+    def test_y_drift_follows_named_rows_and_leaves_x_unconstrained(self):
+        for sign, direction in ((1, "down"), (-1, "up")):
+            offsets = np.array([[0, 0], [2 * sign, 1], [2 * sign, -1]])
+            pkt = packet(offsets)
+            with self.subTest(direction=direction):
+                data = pkt.data.transpose(4, 2, 0, 3, 1)
+                permuted = pkt.copy_with(axes=["E", "x", "t", "q", "y"], data=data,
+                                         haadf=pkt.haadf.transpose(2, 0, 1), background=data * .1, masks={})
+                out = self.compute(permuted, y_drift_direction=direction, reference_frame=1)
+                info = out.meta["frame_stack"]
+                self.assertEqual(info["y_drift_direction"], direction)
+                np.testing.assert_array_equal(info["sample_shifts_px"], (offsets - offsets[1])[:, ::-1])
+                free = self.compute(pkt, reference_frame=1)
+                np.testing.assert_allclose(out.data, free.data.transpose(3, 1, 2, 0), equal_nan=True)
+        with self.assertRaisesRegex(ValueError, "固定 y=0"):
+            self.compute(pkt, spatial_align_axes="x", y_drift_direction="up")
+
+    def test_joint_drift_path_can_choose_a_nonlocal_ncc_winner(self):
+        rows = [np.array([[1., 0., 0.]]),
+                np.array([[.8, 1.5, -1.5], [.9, 2., -2.]]),
+                np.array([[.9, 1.5, -1.5], [.7, 2., -2.], [1., 3., -1.]])]
+        path = _monotone_path(rows, np.array([1, -1]), (0, 1))
+        np.testing.assert_array_equal(path, [rows[0][0], rows[1][0], rows[2][0]])
+
     def test_monotonicity_is_enforced_during_subpixel_search_not_just_displacement_sign(self):
         # Both unconstrained shifts are positive and share the same integer match;
         # only the subpixel refinement would introduce a reversal.
@@ -311,6 +335,11 @@ class FrameStackTests(unittest.TestCase):
         np.testing.assert_allclose(x[1:], 2., atol=.4)
         with self.assertRaisesRegex(ValueError, "需要输入有命名 x 轴"):
             self.compute(pkt.copy_with(axes=["t", "z", "E"]), x_drift_direction="right")
+        with self.assertRaisesRegex(ValueError, "需要输入有命名 y 轴"):
+            self.compute(pkt, y_drift_direction="down")
+        y_line = pkt.copy_with(axes=["t", "y", "E"])
+        y_info = self.compute(y_line, spatial_align_axes="y", y_drift_direction="down").meta["frame_stack"]
+        np.testing.assert_array_equal(y_info["sample_shifts_px"], info["sample_shifts_px"])
 
     def test_named_nonleading_t_nonlast_energy_and_q_specific_masks(self):
         pkt = packet()
@@ -408,7 +437,7 @@ class FrameStackTests(unittest.TestCase):
     def test_bad_parameters_missing_t_and_single_frame(self):
         pkt = packet()
         for params in ({"reference_frame": 3}, {"reference_frame": 1.5}, {"max_shift": -2},
-                       {"stack_mode": "median"}, {"x_drift_direction": "up"},
+                       {"stack_mode": "median"}, {"x_drift_direction": "up"}, {"y_drift_direction": "left"},
                        {"min_ncc": float("nan")}, {"min_ncc": True},
                        {"min_overlap": 0}, {"refinement_step": 0}, {"highpass_radius": 0}, {"align_zlp": "false"}):
             with self.subTest(params=params), self.assertRaises(ValueError):
@@ -423,6 +452,23 @@ class FrameStackTests(unittest.TestCase):
         out = self.compute(one, align_zlp=True)
         np.testing.assert_array_equal(out.data, one.data[0])
         self.assertTrue(any("仅 1 帧" in w for w in out.warnings))
+
+    def test_spatial_search_caps_each_axis_even_with_a_larger_legacy_limit(self):
+        base = np.random.default_rng(81).normal(size=(15, 23))
+        for dy, dx in ((7, 0), (0, -11), (8, 0), (0, -12)):
+            pkt = DataPacket("axis limits", axes=["t", "y", "x"], modality="HAADF",
+                             data=np.stack([base, shifted(base, -dy, -dx)]))
+            for limit in (-1, 100):
+                with self.subTest(shift=(dy, dx), limit=limit):
+                    if abs(dy) > 7 or abs(dx) > 11:
+                        with self.assertRaisesRegex(ValueError, "相关性不足"):
+                            self.compute(pkt, max_shift=limit, min_ncc=.98)
+                        continue
+                    out = self.compute(pkt, max_shift=limit, min_ncc=.98)
+                    info = out.meta["frame_stack"]
+                    self.assertEqual(info["max_allowed_spatial_px_by_axis"], {"y": 7, "x": 11})
+                    np.testing.assert_array_equal(info["sample_shifts_px"][1], [dy, dx])
+                    self.assertTrue(info["registration"][1]["search_boundary"])
 
     def test_ncc_refinement_never_exceeds_search_bounds_or_moves_singleton_axis(self):
         ref = np.random.default_rng(71).normal(size=(16, 20))

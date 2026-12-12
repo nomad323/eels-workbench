@@ -6,8 +6,47 @@
   <meta name="description" content="类 Scratch 分叉积木树 STEM-EELS 与同谱 HAADF 可扩展数据处理工作台，支持受限 Pi Agent 造块转正与固定网格累加 PPT 批量导出。" />
   <title>STEM-EELS 积木工作台 · Scratch Tree &amp; Pi Agent Workbench</title>
   <link rel="stylesheet" href="/static/styles/index.css?v=residual-eq-1" />
+  <link rel="stylesheet" href="/static/styles/pi-chat.css" />
 </head>
 <body>
+  <button id="pi-return" class="btn btn-primary" type="button" aria-haspopup="dialog" aria-controls="pi-panel" hidden>返回 Agent 对话</button>
+  <dialog id="pi-panel" aria-labelledby="pi-title">
+    <header class="pi-header">
+      <h2 id="pi-title">Pi Agent 对话</h2>
+      <button id="pi-hide" class="btn" type="button" title="收起窗口，不结束会话">收起对话</button>
+    </header>
+    <div id="pi-help">
+      <p>运行 <code>python run.py</code> 后，启动器会打开浏览器并自动连接。若当前浏览器尚未连接，请用它打开启动终端列出的本机入口文件。</p>
+    </div>
+    <div id="pi-connected" hidden>
+      <div class="pi-tools">
+      <details id="pi-setup" open><summary>会话设置<span id="pi-project-name"></span></summary>
+      <label>项目 / 本机文件夹 <input id="pi-folder" list="pi-projects" placeholder="选择项目或输入文件夹绝对路径"></label>
+      <datalist id="pi-projects"></datalist>
+      <label><input type="checkbox" id="pi-resumable"> 允许在 Pi 终端接续（Pi 保存本次会话记录）</label>
+      <button id="pi-open" type="button">开始新会话</button>
+      <button id="pi-handoff" type="button" disabled>在 Pi 终端继续</button>
+      <button id="pi-close" type="button">结束会话</button>
+      </details>
+      <div id="pi-terminal" hidden><p id="pi-shell"></p>
+        <textarea id="pi-command" rows="3" readonly aria-label="Pi 终端接续命令"></textarea>
+        <button id="pi-copy" type="button">复制命令</button>
+      </div>
+      <details id="pi-experience"><summary>处理经验</summary>
+        <label>每行一个「场景 → 经验」，同场景合并，只记通用做法。
+          <textarea id="pi-guide" rows="5" maxlength="16384" disabled></textarea></label>
+        <button id="pi-guide-save" type="button" disabled>保存经验</button>
+        <button id="pi-guide-load" type="button">重新读取</button>
+        <span id="pi-guide-status" role="status"></span>
+      </details>
+      </div>
+      <div id="pi-log" role="log" tabindex="0" aria-live="polite" aria-label="对话记录"></div>
+      <p id="pi-phase" role="status">正在连接…</p><div id="pi-dialog"></div>
+      <form id="pi-form"><label>发给 Pi <textarea id="pi-message" rows="2" maxlength="16000" placeholder="描述目标或追问。Enter 发送，Shift+Enter 换行" disabled required></textarea></label>
+      <button id="pi-send" class="btn btn-primary" disabled>发送</button> <button id="pi-stop" class="btn" type="button" disabled>停止</button></form>
+    </div>
+    <div id="pi-error" role="alert"></div>
+  </dialog>
   <main class="workspace">
     <aside id="node-inspector" class="node-inspector" aria-label="当前积木参数与状态">
       <section id="project-status" class="project-status" aria-label="工作台状态" aria-busy="false">
@@ -39,15 +78,10 @@
         <button id="btn-export-workflow-image" class="btn" type="button" title="立即按当前图片格式导出整棵积木树；不参与 Play" disabled>导出流程图</button>
         <button id="btn-save-recipe" class="btn" type="button" aria-haspopup="dialog">保存流程</button>
         <button id="btn-open-recipe-library" class="btn" type="button" aria-haspopup="dialog">流程仓库</button>
-        <details class="agent-composer">
-          <summary class="btn">Agent 编排</summary>
-          <div class="agent-composer-bar">
-            <input id="agent-goal-input" type="text" aria-label="编排目标" placeholder="描述处理目标…" />
-            <button id="btn-agent-compose" class="btn btn-primary" type="button">生成</button>
-          </div>
-        </details>
+        <button id="pi-toggle" class="btn btn-primary" type="button" aria-haspopup="dialog" aria-controls="pi-panel">Pi Agent 对话</button>
         <button id="btn-play" class="btn btn-teal" type="button" title="执行整棵积木树；有终点时下载勾选的图片、数据与 PPT">▶ Play</button>
       </div>
+      <section id="pi-playback" hidden aria-label="后端任务播放（只读）"><strong>Pi 任务</strong> <span role="status"></span><ol></ol></section>
       <nav id="tree-canvas-root" class="tree-root" aria-label="积木流程节点"></nav>
     </section>
   </main>
@@ -158,7 +192,7 @@
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
         <div style="font-size:12px;background:#FAF9F6;border:1px solid #E4E2DC;padding:8px 12px;border-radius:6px;">
-          <strong>发给 Agent 的轻量行李牌 (Claim-Check，不含原始大数组)：</strong>
+          <strong>本地数据摘要 (Claim-Check，不发送给 Agent)：</strong>
           <code id="smith-claim-check" style="display:block;margin-top:4px;word-break:break-all;color:#3F3F46;"></code>
         </div>
 
@@ -170,16 +204,17 @@
             value="计算双特征能量窗积分强度比值 (如白线比 L3/L2) 并输出空间分布图"
             placeholder="描述你想让 Agent 编写的新算子逻辑..."
           />
-          <button id="btn-smith-generate" class="btn btn-primary" type="button">让 Agent 生成模具代码</button>
+          <button id="btn-smith-generate" class="btn btn-primary" type="button">生成内置模具代码</button>
         </div>
 
+        <small>改过的 Python 请先在本机人工审阅并保存到 .pi/reviewed_blocks/tmp_名称.py，再粘贴相同源码。干跑不是安全沙盒。</small>
         <textarea id="smith-code-editor" class="code-editor" spellcheck="false" aria-label="积木模具 Python 代码"></textarea>
 
         <div id="smith-verify-feedback" style="display:none;padding:10px;border-radius:6px;font-size:12.5px;"></div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;border-top:1px solid #E4E2DC;padding-top:12px;">
           <div style="display:flex;gap:8px;align-items:center;">
-            <button id="btn-smith-dryrun" class="btn" type="button">1. 沙盒干跑自检</button>
+            <button id="btn-smith-dryrun" class="btn" type="button">1. 契约干跑自检</button>
             <button id="btn-smith-attach-temp" class="btn btn-amber" type="button">2. 作为临时块挂上画布</button>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
@@ -244,6 +279,8 @@
   <script src="/static/js/stitch-editor.js?v=absolute-crop-1"></script>
   <script src="/static/js/import-ui.js"></script>
   <script src="/static/js/live-execution.js?v=no-delay-1"></script>
-  <script src="/static/js/app.js?v=residual-eq-1"></script>
+  <script src="/static/js/app.js?v=pi-progress-1"></script>
+  <script src="/static/js/pi-experience.js"></script>
+  <script src="/static/js/pi-chat.js"></script>
 </body>
 </html>

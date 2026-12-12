@@ -4,13 +4,13 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import alignment_output_dtype, reduce_array
 from ..kernels.nan_lines import require_contiguous, trim_nan_lines
 from ..kernels.npy_io import AxisCoord
 from ..kernels.row_resampling import align_along_axis
 from ..kernels.spatial import estimate_row_shifts_1d
-from ..scratch_blocks.spatial_crop import companion_axes, transformed_meta
+from ..kernels.packet_grid import companion_axes, transformed_meta
 from ..kernels.spectral import align_energy, centers, mean_projection
 from ..kernels import zlp_distribution as zdist
 from ..packet import DataPacket
@@ -130,83 +130,81 @@ def _render_haadf_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_block(
-    BlockDefinition(
-        block_id="haadf_row_align",
-        title="HAADF 对齐 (指定空间维度)",
-        category="geometry",
-        summary="利用同谱 HAADF 梯度互相关自动校正逐行扫描漂移/回扫抖动，并严格同步平移 EELS 数据立方体",
-        produces_desc="保持原语义轴，同步更新 HAADF 与 EELS 空间对齐",
-        requires_min_spatial_dims=2,
-        params=[
-            ParamSpec(
-                name="align_dim",
-                label="对齐维度选择",
-                kind="select",
-                tier="heavy",
-                default="dim1_fast",
-                options=[
-                    {"value": "dim1_fast", "label": "维度 1 (横向快扫轴 x / q)"},
-                    {"value": "dim0_slow", "label": "维度 0 (纵向慢扫轴 y / z)"},
-                ],
-            ),
-            ParamSpec(
-                name="max_shift",
-                label="最大允许搜索位移 (px)",
-                kind="slider",
-                tier="heavy",
-                default=10,
-                min_val=1,
-                max_val=25,
-                step=1,
-            ),
-            ParamSpec(
-                name="ref_mode",
-                label="对齐参考策略",
-                kind="select",
-                tier="heavy",
-                default="median_profile",
-                options=[
-                    {"value": "median_profile", "label": "全局中位轮廓拉直 (适合纵向界面/纳米柱)"},
-                    {"value": "neighbor_chain", "label": "相邻行递推消抖 (保留自然斜率)"},
-                ],
-            ),
-            ParamSpec(
-                name="damping",
-                label="相邻递推阻尼系数",
-                kind="slider",
-                tier="heavy",
-                default=0.85,
-                min_val=0.2,
-                max_val=1.0,
-                step=0.05,
-            ),
-            ParamSpec(
-                name="inspect_row",
-                label="检视扫描标尺行号 (实时)",
-                kind="slider",
-                tier="light",
-                default=12,
-                min_val=0,
-                max_val=63,
-                step=1,
-            ),
-            ParamSpec(
-                name="cmap",
-                label="预览色卡 (实时)",
-                kind="select",
-                tier="light",
-                default="magma",
-                options=[
-                    {"value": "magma", "label": "Magma"},
-                    {"value": "gray", "label": "Gray"},
-                    {"value": "viridis", "label": "Viridis"},
-                ],
-            ),
-        ],
-        native_input=True, preserve_float32_output=True, compute_fn=_compute_haadf_align,
-        render_fn=_render_haadf_align,
-    )
+HAADF_ROW_ALIGN = BlockDefinition(
+    block_id="haadf_row_align",
+    title="HAADF 对齐 (指定空间维度)",
+    category="geometry",
+    summary="利用同谱 HAADF 梯度互相关自动校正逐行扫描漂移/回扫抖动，并严格同步平移 EELS 数据立方体",
+    produces_desc="保持原语义轴，同步更新 HAADF 与 EELS 空间对齐",
+    requires_min_spatial_dims=2,
+    params=[
+        ParamSpec(
+            name="align_dim",
+            label="对齐维度选择",
+            kind="select",
+            tier="heavy",
+            default="dim1_fast",
+            options=[
+                {"value": "dim1_fast", "label": "维度 1 (横向快扫轴 x / q)"},
+                {"value": "dim0_slow", "label": "维度 0 (纵向慢扫轴 y / z)"},
+            ],
+        ),
+        ParamSpec(
+            name="max_shift",
+            label="最大允许搜索位移 (px)",
+            kind="slider",
+            tier="heavy",
+            default=10,
+            min_val=1,
+            max_val=25,
+            step=1,
+        ),
+        ParamSpec(
+            name="ref_mode",
+            label="对齐参考策略",
+            kind="select",
+            tier="heavy",
+            default="median_profile",
+            options=[
+                {"value": "median_profile", "label": "全局中位轮廓拉直 (适合纵向界面/纳米柱)"},
+                {"value": "neighbor_chain", "label": "相邻行递推消抖 (保留自然斜率)"},
+            ],
+        ),
+        ParamSpec(
+            name="damping",
+            label="相邻递推阻尼系数",
+            kind="slider",
+            tier="heavy",
+            default=0.85,
+            min_val=0.2,
+            max_val=1.0,
+            step=0.05,
+        ),
+        ParamSpec(
+            name="inspect_row",
+            label="检视扫描标尺行号 (实时)",
+            kind="slider",
+            tier="light",
+            default=12,
+            min_val=0,
+            max_val=63,
+            step=1,
+        ),
+        ParamSpec(
+            name="cmap",
+            label="预览色卡 (实时)",
+            kind="select",
+            tier="light",
+            default="magma",
+            options=[
+                {"value": "magma", "label": "Magma"},
+                {"value": "gray", "label": "Gray"},
+                {"value": "viridis", "label": "Viridis"},
+            ],
+        ),
+    ],
+    native_input=True, preserve_float32_output=True, compute_fn=_compute_haadf_align,
+    render_fn=_render_haadf_align,
 )
 
 
@@ -394,33 +392,31 @@ def _render_zlp_align(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, A
     return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_block(
-    BlockDefinition(
-        block_id="zlp_energy_align",
-        title="ZLP Align",
-        category="geometry",
-        summary="以测得的零峰为新能轴零点，只校正相对能量漂移。含 q 轴时支持逐位置、逐动量点寻峰；寻峰窗须包含实测零峰，失败谱会标记需复核。",
-        produces_desc="以零峰为能轴原点，保持原维度",
-        requires_all_axes=["E"],
-        params=[
-            ParamSpec("alignment_mode", "校能模式", kind="select", default="local", options=[
-                {"value": "local", "label": "本谱寻峰"},
-                {"value": "binding", "label": "仅使用绑定参考"}]),
-            ParamSpec("peak_method", "寻峰与定心方法", kind="select", default="log_quadratic", options=[
-                {"value": "log_quadratic", "label": "七点对数二次寻峰 (默认)"},
-                {"value": "voigt_4d", "label": "Pseudo-Voigt 泊松最大似然 + 4D 解耦 (小会聚角推荐)"},
-                {"value": "voigt_mle", "label": "逐谱 Pseudo-Voigt 泊松最大似然拟合"},
-                {"value": "cross_correlation", "label": "局部谱带互相关 (备用)"}]),
-            ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="选中时只借用参考零峰能量位置，不拟合/缩放其背景；未选中时按校能模式处理。"),
-            ParamSpec("binding_max_shift", "绑定空间搜索范围 (px)", kind="number", default=10, min_val=0, step=1, advanced=True),
-            ParamSpec("binding_min_ncc", "绑定最低 HAADF 相关性", kind="number", default=.2, min_val=0, max_val=1, advanced=True),
-            ParamSpec("reference_search_lo_pct", "参考寻峰起点 (%)", kind="number", default=0., min_val=0, max_val=100, advanced=True),
-            ParamSpec("reference_search_hi_pct", "参考寻峰终点 (%)", kind="number", default=100., min_val=0, max_val=100, advanced=True),
-            ParamSpec("search_lo_pct", "寻峰起点 (%)", kind="slider", tier="heavy", default=2.0, min_val=0.0, max_val=60.0, step=1.0),
-            ParamSpec("search_hi_pct", "寻峰终点 (%)", kind="slider", tier="heavy", default=35.0, min_val=5.0, max_val=95.0, step=1.0),
-            ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
-        ],
-        native_input=True, preserve_float32_output=True, compute_fn=_compute_zlp_align,
-        render_fn=_render_zlp_align,
-    )
+ZLP_ENERGY_ALIGN = BlockDefinition(
+    block_id="zlp_energy_align",
+    title="ZLP Align",
+    category="geometry",
+    summary="以测得的零峰为新能轴零点，只校正相对能量漂移。含 q 轴时支持逐位置、逐动量点寻峰；寻峰窗须包含实测零峰，失败谱会标记需复核。",
+    produces_desc="以零峰为能轴原点，保持原维度",
+    requires_all_axes=["E"],
+    params=[
+        ParamSpec("alignment_mode", "校能模式", kind="select", default="local", options=[
+            {"value": "local", "label": "本谱寻峰"},
+            {"value": "binding", "label": "仅使用绑定参考"}]),
+        ParamSpec("peak_method", "寻峰与定心方法", kind="select", default="log_quadratic", options=[
+            {"value": "log_quadratic", "label": "七点对数二次寻峰 (默认)"},
+            {"value": "voigt_4d", "label": "Pseudo-Voigt 泊松最大似然 + 4D 解耦 (小会聚角推荐)"},
+            {"value": "voigt_mle", "label": "逐谱 Pseudo-Voigt 泊松最大似然拟合"},
+            {"value": "cross_correlation", "label": "局部谱带互相关 (备用)"}]),
+        ParamSpec("ref_node_id", "零峰绑定参考 (可选)", kind="node_ref", default="", description="选中时只借用参考零峰能量位置，不拟合/缩放其背景；未选中时按校能模式处理。"),
+        ParamSpec("binding_max_shift", "绑定空间搜索范围 (px)", kind="number", default=10, min_val=0, step=1, advanced=True),
+        ParamSpec("binding_min_ncc", "绑定最低 HAADF 相关性", kind="number", default=.2, min_val=0, max_val=1, advanced=True),
+        ParamSpec("reference_search_lo_pct", "参考寻峰起点 (%)", kind="number", default=0., min_val=0, max_val=100, advanced=True),
+        ParamSpec("reference_search_hi_pct", "参考寻峰终点 (%)", kind="number", default=100., min_val=0, max_val=100, advanced=True),
+        ParamSpec("search_lo_pct", "寻峰起点 (%)", kind="slider", tier="heavy", default=2.0, min_val=0.0, max_val=60.0, step=1.0),
+        ParamSpec("search_hi_pct", "寻峰终点 (%)", kind="slider", tier="heavy", default=35.0, min_val=5.0, max_val=95.0, step=1.0),
+        ParamSpec("zoom_halfwidth", "显示半宽", kind="slider", tier="light", default=18.0, min_val=1.0, max_val=200.0, step=1.0, description="仅改变显示范围；单位随 E 标尺，缺失标尺时为 ch。"),
+    ],
+    native_input=True, preserve_float32_output=True, compute_fn=_compute_zlp_align,
+    render_fn=_render_zlp_align,
 )

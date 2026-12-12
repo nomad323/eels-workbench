@@ -4,7 +4,7 @@ from functools import wraps
 
 import numpy as np
 
-from .block_spec import ParamSpec, register_block
+from .block_spec import ParamSpec
 from .kernels.large_arrays import empty_output, tiles
 from .kernels.npy_io import AxisCoord
 
@@ -131,7 +131,7 @@ def _scoped_fit(compute, pkt, params, ctx):
                          warnings=warnings, provenance=provenance)
 
 
-def register_background(definition):
+def with_background_scope(definition):
     """Opt in explicitly; other spectral operators are not background fits."""
     @wraps(definition.compute_fn)
     def compute(pkt, params, ctx):
@@ -152,4 +152,4 @@ def register_background(definition):
         ParamSpec(RANGES, 'q 选区边界', kind='q_background_ranges', default=[],
                   description='输入网格通道边界 [起点, 终点)，终点不含；选区外不扣背底。'),
     ]
-    return register_block(replace(definition, params=specs + definition.params, compute_fn=compute, render_fn=render))
+    return replace(definition, params=specs + definition.params, compute_fn=compute, render_fn=render)

@@ -10,7 +10,8 @@ from ..kernels.large_arrays import empty_output, reduction_tiles, tile_shape, ti
 from ..packet import ValueStats
 from .. import registered_sum
 from ..kernels.npy_io import AxisCoord
-from .spatial_crop import SPATIAL, integer, render as render_spatial, transform_companions, transformed_meta
+from ..kernels.packet_grid import SPATIAL, integer, transform_companions, transformed_meta
+from ..spatial_preview import render_spatial
 
 
 class _Projection:
@@ -161,7 +162,7 @@ def compute(pkt, params, ctx):
 
 
 def render(pkt, params, ctx):
-    return render_spatial(pkt, params, {**ctx, "block_id": "spatial_pooling"})
+    return render_spatial(pkt, ctx, "像素合并结果")
 
 
 BLOCK_SPEC = BlockDefinition(

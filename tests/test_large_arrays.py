@@ -62,8 +62,8 @@ class LargeArrayTests(unittest.TestCase):
                 np.testing.assert_equal(out.haadf[:, y, x], expected_h)
                 np.testing.assert_equal(out.masks['m'][:, y, x], mask[:, sl[0], sl[1]].all(axis=(1, 2)))
             self.assertEqual(out.claim_check_summary(stats=ctx['output_value_stats']), out.claim_check_summary())
-            with patch('workbench.scratch_blocks.spatial_crop.reduce_array', side_effect=AssertionError('reread volume')), \
-                    patch('workbench.scratch_blocks.spatial_crop.make_image_figure') as figure:
+            with patch('workbench.spatial_preview.reduce_array', side_effect=AssertionError('reread volume')), \
+                    patch('workbench.spatial_preview.make_image_figure') as figure:
                 POOL.render_fn(out, {}, ctx)
                 np.testing.assert_allclose(figure.call_args.args[0], np.nanmean(out.data, axis=(0, 1, 4)))
 

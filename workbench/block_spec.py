@@ -1,14 +1,11 @@
-"""Scratch Block Specification, Registry, Axis-Type Compatibility Matcher, and Sandbox Verifier."""
+"""Block definitions, registry and named-axis compatibility."""
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass, field
-import importlib.util
 from pathlib import Path
 import re
 from typing import Any, Callable
 
-from .kernels.large_arrays import has_finite
 from .packet import DataPacket, ValueStats
 from .plotting import RenderedFigure
 
@@ -100,6 +97,8 @@ class BlockDefinition:
     preserve_float32_output: bool = False
     show_local_eels: bool = True  # disable only when authored diagnostics replace the default output viewer
 
+    source_digest: str | None = None  # installed temporary source version; not a trust decision
+
     def default_params(self) -> dict[str, Any]:
         from copy import deepcopy
         return {p.name: deepcopy(p.default) for p in self.params}
@@ -151,87 +150,39 @@ class BlockDefinition:
 BLOCK_REGISTRY: dict[str, BlockDefinition] = {}
 
 
+def validate_definition(defn: BlockDefinition) -> None:
+    """Reject ambiguous recipe keys before installing or dry-running a definition."""
+    if not isinstance(defn.block_id, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", defn.block_id):
+        raise ValueError("积木 ID 须为稳定的 ASCII 标识符")
+    if defn.category not in BLOCK_CATEGORIES:
+        raise ValueError(f"未知积木分类: {defn.category}")
+    if not callable(defn.compute_fn) or not callable(defn.render_fn):
+        raise ValueError("BLOCK_SPEC 必须绑定 compute_fn 和 render_fn")
+    names = set()
+    for param in defn.params:
+        if not isinstance(param, ParamSpec) or not param.name or param.name in names:
+            raise ValueError("参数定义无效或重名")
+        if param.tier not in ("heavy", "light"):
+            raise ValueError(f"未知参数层级: {param.name} / {param.tier}")
+        names.add(param.name)
+
+
 def register_block(defn: BlockDefinition) -> BlockDefinition:
+    validate_definition(defn)
+    existing = BLOCK_REGISTRY.get(defn.block_id)
+    if existing is not None and existing is not defn:
+        raise ValueError(f"已有同 ID 的不同积木: {defn.block_id}")
     BLOCK_REGISTRY[defn.block_id] = defn
     return defn
 
 
-# --- Sandbox Verification & Promotion ("临时块 -> 转正") ---
-
-FORBIDDEN_IMPORTS = {"subprocess", "socket", "shutil", "requests", "urllib", "http"}
-
-
-def inspect_hardcoded_numbers(code_str: str) -> list[dict[str, Any]]:
-    """AST scan for magic numeric literals inside compute/render functions that should become slider params."""
-    tree = ast.parse(code_str)
-    findings: list[dict[str, Any]] = []
-    allowed_trivial = {0, 1, -1, 2, 0.0, 1.0, 0.5, 2.0, 100, 100.0}
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in ("compute", "render"):
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)) and not isinstance(sub.value, bool):
-                    val = sub.value
-                    if val not in allowed_trivial and abs(val) > 1e-6 and abs(val) < 1e8:
-                        findings.append({"line": getattr(sub, "lineno", 0), "value": val})
-    return findings
+# Compatibility entry points for existing scripts; source execution is isolated
+# from the spec layer in block_validation (itself NOT a Python security sandbox).
+def validate_and_load_custom_block(code_str: str, sample_packet: DataPacket, *, is_temporary=True, source_path: Path | None = None):
+    from .block_validation import validate_and_load_custom_block as verify
+    return verify(code_str, sample_packet, is_temporary=is_temporary, source_path=source_path)
 
 
-def validate_and_load_custom_block(
-    code_str: str,
-    sample_packet: DataPacket,
-    *,
-    is_temporary: bool = True,
-    source_path: Path | None = None,
-) -> tuple[BlockDefinition, BlockResult, list[dict[str, Any]]]:
-    """Static AST safety check + live sandbox contract dry-run against `sample_packet`."""
-    tree = ast.parse(code_str)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root_pkg = alias.name.split(".")[0]
-                if root_pkg in FORBIDDEN_IMPORTS:
-                    raise ValueError(f"沙盒禁止导入外部副作用模块: {root_pkg}")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_pkg = node.module.split(".")[0]
-            if root_pkg in FORBIDDEN_IMPORTS:
-                raise ValueError(f"沙盒禁止导入外部副作用模块: {root_pkg}")
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("open", "exec", "eval"):
-            raise ValueError(f"沙盒积木严禁直接调用 {node.func.id}() 读写裸路径，请只处理传入的 DataPacket")
-
-    mod_name = f"_custom_block_{abs(hash(code_str)) % 10_000_000}"
-    spec = importlib.util.spec_from_loader(mod_name, loader=None)
-    module = importlib.util.module_from_spec(spec)
-    # Provide safe helpers inside module namespace
-    exec(compile(tree, filename=str(source_path or "<sandbox_block>"), mode="exec"), module.__dict__)
-
-    if not hasattr(module, "BLOCK_SPEC") or not isinstance(module.BLOCK_SPEC, BlockDefinition):
-        raise ValueError("临时块代码必须定义 `BLOCK_SPEC = BlockDefinition(...)`")
-    defn: BlockDefinition = module.BLOCK_SPEC
-    defn.is_temporary = is_temporary
-    if source_path:
-        defn.source_file = str(source_path)
-
-    if defn.compute_fn is None or defn.render_fn is None:
-        raise ValueError("`BLOCK_SPEC` 必须绑定 `compute_fn` 和 `render_fn`")
-
-    # Dry-run contract check on real cached packet!
-    ok, reason = defn.check_compatibility(sample_packet)
-    if not ok:
-        raise ValueError(f"积木输入契约与当前节点数据包不兼容: {reason}")
-
-    defaults = defn.default_params()
-    out_pkt = defn.compute_fn(sample_packet, defaults, {})
-    if not isinstance(out_pkt, DataPacket):
-        raise ValueError("`compute_fn` 必须返回合法的 `DataPacket` 实例")
-    if out_pkt.data.ndim != len(out_pkt.axes):
-        raise ValueError(f"输出数组维度 ({out_pkt.data.ndim}) 与声明的语义轴 {out_pkt.axes} 数量不一致！")
-    if not has_finite(out_pkt.data):
-        raise ValueError("输出数组全部为 NaN/Inf，未通过有效支持域自检")
-
-    figs, metrics, status, status_reason = defn.render_fn(out_pkt, defaults, {})
-    if not isinstance(figs, list) or len(figs) == 0 or not all(isinstance(f, RenderedFigure) for f in figs):
-        raise ValueError("`render_fn` 必须返回至少一张 `RenderedFigure` 预览图")
-
-    hardcoded = inspect_hardcoded_numbers(code_str)
-    return defn, BlockResult(packet=out_pkt, figures=figs, metrics=metrics, status=status, status_reason=status_reason), hardcoded
+def inspect_hardcoded_numbers(code_str):
+    from .block_validation import inspect_hardcoded_numbers as inspect
+    return inspect(code_str)

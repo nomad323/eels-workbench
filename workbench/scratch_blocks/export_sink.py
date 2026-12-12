@@ -19,7 +19,7 @@ def render(pkt, params, ctx):
                 "接收块数": len(ctx.get("input_ids", []))}, "ok", ""
 
 
-BLOCK_SPEC = BlockDefinition(
+BLOCK_SPEC = BlockDefinition(show_local_eels=False,
     block_id="export_sink", title="终点", category="output",
     summary="通过“＋终点”添加的右侧统一出口，自动收集所有非终点块的图件，不合并或改变科学数组。保留图件勾选/页码、文件名、格式和批量范围；仅 Play 时导出。可用多个终点保留独立交付配置。",
     produces_desc="PPTX / PNG / SVG / HTML / MAT / TXT / NPY（数值附 JSON）；仅 Play 时执行",

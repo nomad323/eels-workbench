@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 
+from workbench.blocks import load_builtin_blocks
 from workbench.blocks.geometry_blocks import _compute_zlp_align, _render_zlp_align
 from workbench.block_spec import BLOCK_REGISTRY, BlockResult
 from workbench.engine import WorkbenchEngine
@@ -16,6 +17,10 @@ from workbench.packet import DataPacket
 
 
 class ZLPAlignTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        load_builtin_blocks()
+
     def make_packet(self, peaks, axes):
         peaks = np.asarray(peaks, dtype=float)
         channels = np.arange(128, dtype=float)

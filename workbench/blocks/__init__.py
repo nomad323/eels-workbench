@@ -1,41 +1,43 @@
-"""Built-in Genesis Block Library for STEM-EELS Workbench."""
-from __future__ import annotations
+"""Explicit built-in catalog. Importing an operator never mutates the registry."""
+from functools import cache
+from importlib import import_module
+
+# Installation order is also drawer order. Only reviewed fits get q-scoping,
+# raw-input retention, fit/residual previews and whole-field fit exports.
+_SCRATCH = (
+    "frame_stack", "spatial_crop", "spatial_pooling", "eels_image_clip", "eels_image_partition",
+    "q_balance_scan", "spectrum_stitch", "logratio_thickness", "spectrum_normalize",
+    "partition_area", "export_sink", "ingest_zlp_reference",
+)
+_SCRATCH_FITS = (
+    "zlp_vacuum", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4",
+    "zlp_power", "zlp_exp2",
+)
+FIT_BLOCKS = frozenset(("powerlaw_background", "pearson_background", *_SCRATCH_FITS))
+
+
+@cache
+def _definitions():
+    from . import advisor_blocks, geometry_blocks, ingest_blocks, integrate_blocks, partition_blocks, spectral_blocks
+    from ..background_scope import with_background_scope
+
+    definitions = [
+        ingest_blocks.INGEST_SYNCHRONIZED, geometry_blocks.HAADF_ROW_ALIGN, geometry_blocks.ZLP_ENERGY_ALIGN,
+        integrate_blocks.EELS_SPATIAL_INTEGRATE, integrate_blocks.ENERGY_WINDOW_MAP,
+        partition_blocks.AUTO_PARTITION, partition_blocks.CROSS_BRANCH_COMPARE,
+        spectral_blocks.POWERLAW_BACKGROUND, spectral_blocks.PEARSON_BACKGROUND, spectral_blocks.FOURIER_KK_TRANSFORM,
+        advisor_blocks.AI_WINDOW_ADVISOR,
+    ]
+    for name in (*_SCRATCH, *_SCRATCH_FITS):
+        definition = import_module(f"..scratch_blocks.{name}", __package__).BLOCK_SPEC
+        if definition.block_id != name:
+            raise ValueError(f"积木 ID 与清单不一致: {name}")
+        definitions.append(definition)
+    return tuple(with_background_scope(d) if d.block_id in FIT_BLOCKS else d for d in definitions)
 
 
 def load_builtin_blocks() -> None:
-    from . import (  # noqa: F401
-        ingest_blocks,
-        geometry_blocks,
-        integrate_blocks,
-        partition_blocks,
-        spectral_blocks,
-        advisor_blocks,
-    )
+    """Install the same definitions even after an earlier import or registry reset."""
     from ..block_spec import register_block
-    from ..background_scope import register_background
-    from ..scratch_blocks.spatial_crop import BLOCK_SPEC as crop
-    from ..scratch_blocks.spatial_pooling import BLOCK_SPEC as pooling
-    from ..scratch_blocks.frame_stack import BLOCK_SPEC as stack
-    register_block(stack)
-    register_block(crop)
-    register_block(pooling)
-    from ..scratch_blocks import eels_image_clip, eels_image_partition
-    register_block(eels_image_clip.BLOCK_SPEC)
-    register_block(eels_image_partition.BLOCK_SPEC)
-    from ..scratch_blocks.q_balance_scan import BLOCK_SPEC as q_balance_scan
-    register_block(q_balance_scan)
-    from ..scratch_blocks import spectrum_stitch, logratio_thickness, spectrum_normalize
-    for module in (spectrum_stitch, logratio_thickness, spectrum_normalize):
-        register_block(module.BLOCK_SPEC)
-    from ..scratch_blocks.partition_area import BLOCK_SPEC as area
-    from ..scratch_blocks.export_sink import BLOCK_SPEC as output
-    register_block(area)
-    register_block(output)
-    from ..scratch_blocks.ingest_zlp_reference import BLOCK_SPEC as reference
-    register_block(reference)
-    from ..scratch_blocks.zlp_vacuum import BLOCK_SPEC as vacuum
-    register_background(vacuum)
-    from ..scratch_blocks import (zlp_toolbox_pearson, zlp_exppoly2, zlp_exppoly3,
-                                  zlp_exppoly4, zlp_power, zlp_exp2)
-    for module in (zlp_toolbox_pearson, zlp_exppoly2, zlp_exppoly3, zlp_exppoly4, zlp_power, zlp_exp2):
-        register_background(module.BLOCK_SPEC)
+    for definition in _definitions():
+        register_block(definition)

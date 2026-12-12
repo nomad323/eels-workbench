@@ -5,6 +5,7 @@ import numpy as np
 
 from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import empty_output, reduce_array, tiles
+from ..kernels.packet_grid import companion_axes
 from ..packet import DataPacket, ValueStats
 from ..plotting import make_image_figure, make_spectra_figure
 
@@ -43,7 +44,6 @@ def compute(pkt: DataPacket, params, ctx):
     data = masked(source.data)
     haadf = source.haadf
     warnings = list(dict.fromkeys(pkt.warnings + source.warnings))
-    from .spatial_crop import companion_axes
     non_e = [a for a in source.axes if a != 'E']
     def mask_for(array):
         names = companion_axes(source,array,'区域伴随图像')
@@ -90,7 +90,6 @@ def render(pkt, params, ctx):
     if image.ndim > 2:
         image = reduce_array(image, tuple(range(image.ndim - 2)), 'nanmean')
     if image.ndim == 2:
-        from .spatial_crop import companion_axes
         spatial_axes = companion_axes(pkt,pkt.haadf,'HAADF') if pkt.haadf is not None else [ax for ax in pkt.axes if ax != 'E']
         x_axis, y_axis = spatial_axes[-1], spatial_axes[-2]
         figs.append(make_image_figure(image, slot_id="area_image",

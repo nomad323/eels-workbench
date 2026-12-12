@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import reduce_array
 from ..packet import DataPacket
 from ..plotting import make_spectra_figure
@@ -143,31 +143,30 @@ def _render_ai_advisor(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     return [fig], metrics, status, reason
 
 
-register_block(
-    BlockDefinition(
-        block_id="ai_window_advisor",
-        title="AI 直觉背景窗参谋",
-        category="advisor",
-        summary="只输出结构化推荐窗口与置信度，绝不篡改科学数组；自动线批处理遇到低置信度异常谱时自动亮黄灯提醒人工复核",
-        produces_desc="原样透传数据包，向下游注入 advisor_hints.bg_window",
-        requires_all_axes=["E"],
-        params=[
-            ParamSpec(
-                name="engine_mode",
-                label="参谋推理源",
-                kind="select",
-                tier="heavy",
-                default="hybrid_fast",
-                options=[
-                    {"value": "hybrid_fast", "label": "曲率导数 + 对数线性度快速诊断 (毫秒级免Token)"},
-                    {"value": "pi_rpc", "label": "调用本地 Pi Agent / 多模态 API 深度复核"},
-                ],
-            ),
-            ParamSpec("expected_edge_eV", "指定目标边能量 (0=自动寻边)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=1000.0, step=5.0),
-            ParamSpec("manual_nudge_eV", "人工窗口整体微调偏移", kind="slider", tier="heavy", default=0.0, min_val=-40.0, max_val=40.0, step=1.0),
-            ParamSpec("confidence_gate", "自动线放行置信度门限 (实时)", kind="slider", tier="light", default=0.82, min_val=0.50, max_val=0.98, step=0.02),
-        ],
-        compute_fn=_compute_ai_advisor,
-        render_fn=_render_ai_advisor,
-    )
+AI_WINDOW_ADVISOR = BlockDefinition(
+    block_id="ai_window_advisor",
+    show_local_eels=False,
+    title="AI 直觉背景窗参谋",
+    category="advisor",
+    summary="只输出结构化推荐窗口与置信度，绝不篡改科学数组；自动线批处理遇到低置信度异常谱时自动亮黄灯提醒人工复核",
+    produces_desc="原样透传数据包，向下游注入 advisor_hints.bg_window",
+    requires_all_axes=["E"],
+    params=[
+        ParamSpec(
+            name="engine_mode",
+            label="参谋推理源",
+            kind="select",
+            tier="heavy",
+            default="hybrid_fast",
+            options=[
+                {"value": "hybrid_fast", "label": "曲率导数 + 对数线性度快速诊断 (毫秒级免Token)"},
+                {"value": "pi_rpc", "label": "调用本地 Pi Agent / 多模态 API 深度复核"},
+            ],
+        ),
+        ParamSpec("expected_edge_eV", "指定目标边能量 (0=自动寻边)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=1000.0, step=5.0),
+        ParamSpec("manual_nudge_eV", "人工窗口整体微调偏移", kind="slider", tier="heavy", default=0.0, min_val=-40.0, max_val=40.0, step=1.0),
+        ParamSpec("confidence_gate", "自动线放行置信度门限 (实时)", kind="slider", tier="light", default=0.82, min_val=0.50, max_val=0.98, step=0.02),
+    ],
+    compute_fn=_compute_ai_advisor,
+    render_fn=_render_ai_advisor,
 )

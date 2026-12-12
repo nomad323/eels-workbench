@@ -17,12 +17,15 @@ class ValueStats:
 
     def add(self, chunk, count):
         self.finite += count
+        if not count:
+            return
         if count == chunk.size:
             self.lo = min(self.lo, float(chunk.min()))
             self.hi = max(self.hi, float(chunk.max()))
-        elif count or not np.isnan(chunk).all():
-            self.lo = min(self.lo, float(np.nanmin(chunk)))
-            self.hi = max(self.hi, float(np.nanmax(chunk)))
+        else:
+            valid = np.isfinite(chunk)
+            self.lo = min(self.lo, float(np.min(chunk, where=valid, initial=np.inf)))
+            self.hi = max(self.hi, float(np.max(chunk, where=valid, initial=-np.inf)))
 
 
 @dataclass
@@ -50,28 +53,14 @@ class DataPacket:
     warnings: list[str] = field(default_factory=list)
 
     def copy_with(self, **changes: Any) -> "DataPacket":
-        new_coords = {k: replace(v) for k, v in self.coords.items()}
-        pkt = DataPacket(
-            sample_id=self.sample_id,
-            acq_mode=self.acq_mode,
-            modality=self.modality,
-            kind=self.kind,
-            axes=list(self.axes),
-            data=self.data,
-            coords=new_coords,
-            haadf=self.haadf,
-            masks=dict(self.masks),
-            series=dict(self.series),
-            background=self.background,
-            lowloss_ref=dict(self.lowloss_ref) if self.lowloss_ref else None,
-            advisor_hints=dict(self.advisor_hints),
-            meta=dict(self.meta),
-            provenance=list(self.provenance),
-            warnings=list(self.warnings),
-        )
-        for k, v in changes.items():
-            setattr(pkt, k, v)
-        return pkt
+        """Detach mutable containers, share read-only arrays, reject misspelled fields."""
+        detached = dict(axes=list(self.axes), coords={k: replace(v) for k, v in self.coords.items()},
+                        masks=dict(self.masks), series=dict(self.series), meta=dict(self.meta),
+                        advisor_hints=dict(self.advisor_hints), provenance=list(self.provenance),
+                        warnings=list(self.warnings),
+                        lowloss_ref=None if self.lowloss_ref is None else dict(self.lowloss_ref))
+        detached.update(changes)
+        return replace(self, **detached)
 
     def axis_values(self, axis_name: str) -> np.ndarray:
         if axis_name not in self.axes:

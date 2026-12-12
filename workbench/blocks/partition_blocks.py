@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import check_dense_work, reduce_array
 from ..kernels.spectral import _spectrum_tiles
 from ..packet import DataPacket
@@ -44,7 +44,7 @@ def _simple_kmeans(features: np.ndarray, k: int, iters: int = 25) -> np.ndarray:
 
 
 def _compute_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
-    from ..scratch_blocks.spatial_crop import companion_axes
+    from ..kernels.packet_grid import companion_axes
     from ..kernels.region_geometry import assign_regions
     k = int(params.get("n_regions", 3))
     method = params.get("method", "contrast")
@@ -295,44 +295,43 @@ def _render_auto_partition(pkt: DataPacket, params: dict[str, Any], _ctx: dict[s
     return figs, counts_summary, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_block(
-    BlockDefinition(
-        block_id="auto_partition",
-        title="分区",
-        category="partition",
-        summary="在共同有效像素上按图像衬度、空间位置或谱形聚类分区；默认四邻接生长。可限定单方向直线，或在原图上拖线/手绘区域。输出独立区域和逐通道有效均谱。",
-        produces_desc="输出空间分区图 + 多区域 1D EELS 谱集 [E]",
-        requires_all_axes=["E"],
-        requires_any_axes=['x','y','z'],
-        params=[
-            ParamSpec(
-                name="method",
-                label="分区判据",
-                kind="select",
-                tier="heavy",
-                default="contrast",
-                options=[
-                    {"value": "manual", "label": "手动分区"},
-                    {'value':'contrast','label':'图像衬度（HAADF 优先，缺图用 EELS 均强度）'},
-                    {'value':'spatial_position','label':'按空间位置（不按强度）'},
-                    {"value": "haadf_quantile", "label": "同谱 HAADF 衬度分位数分区"},
-                    {"value": "spectral_kmeans", "label": "EELS 谱形状聚类 (SVD + K-Means)"},
-                ],
-            ),
-            *registered_sum.controls(temporal=True),
-            ParamSpec("connected", "每区联通（四邻接）", kind="checkbox", default=True),
-            ParamSpec("one_direction", "单方向直线边界", kind="checkbox", default=False),
-            ParamSpec("direction", "分区方向", kind="select", default="horizontal", options=[
-                {"value":"horizontal","label":"x"},{"value":"vertical","label":"y"}]),
-            ParamSpec("cuts","直线边界",kind="hidden",default=[]),
-            ParamSpec("polygons","手绘轮廓",kind="hidden",default=[]),
-            ParamSpec("n_regions", "分区数量 k", kind="number", tier="heavy", default=3, min_val=2, max_val=5, step=1),
-            ParamSpec("normalize", "峰值归一化叠谱 (实时)", kind="checkbox", tier="light", default=False),
-            ParamSpec("stack_offset", "纵向瀑布错位间距 (实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=500.0, step=10.0),
-        ],
-        compute_fn=_compute_auto_partition,
-        render_fn=_render_auto_partition,
-    )
+AUTO_PARTITION = BlockDefinition(
+    block_id="auto_partition",
+    show_local_eels=False,
+    title="分区",
+    category="partition",
+    summary="在共同有效像素上按图像衬度、空间位置或谱形聚类分区；默认四邻接生长。可限定单方向直线，或在原图上拖线/手绘区域。输出独立区域和逐通道有效均谱。",
+    produces_desc="输出空间分区图 + 多区域 1D EELS 谱集 [E]",
+    requires_all_axes=["E"],
+    requires_any_axes=['x','y','z'],
+    params=[
+        ParamSpec(
+            name="method",
+            label="分区判据",
+            kind="select",
+            tier="heavy",
+            default="contrast",
+            options=[
+                {"value": "manual", "label": "手动分区"},
+                {'value':'contrast','label':'图像衬度（HAADF 优先，缺图用 EELS 均强度）'},
+                {'value':'spatial_position','label':'按空间位置（不按强度）'},
+                {"value": "haadf_quantile", "label": "同谱 HAADF 衬度分位数分区"},
+                {"value": "spectral_kmeans", "label": "EELS 谱形状聚类 (SVD + K-Means)"},
+            ],
+        ),
+        *registered_sum.controls(temporal=True),
+        ParamSpec("connected", "每区联通（四邻接）", kind="checkbox", default=True),
+        ParamSpec("one_direction", "单方向直线边界", kind="checkbox", default=False),
+        ParamSpec("direction", "分区方向", kind="select", default="horizontal", options=[
+            {"value":"horizontal","label":"x"},{"value":"vertical","label":"y"}]),
+        ParamSpec("cuts","直线边界",kind="hidden",default=[]),
+        ParamSpec("polygons","手绘轮廓",kind="hidden",default=[]),
+        ParamSpec("n_regions", "分区数量 k", kind="number", tier="heavy", default=3, min_val=2, max_val=5, step=1),
+        ParamSpec("normalize", "峰值归一化叠谱 (实时)", kind="checkbox", tier="light", default=False),
+        ParamSpec("stack_offset", "纵向瀑布错位间距 (实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=500.0, step=10.0),
+    ],
+    compute_fn=_compute_auto_partition,
+    render_fn=_render_auto_partition,
 )
 
 
@@ -437,28 +436,27 @@ def _render_cross_compare(pkt: DataPacket, params: dict[str, Any], _ctx: dict[st
     return figs, {"合并谱线数": len(curves)}, "ok", ""
 
 
-register_block(
-    BlockDefinition(
-        block_id="cross_branch_compare",
-        title="跨分支叠谱与差谱对比",
-        category="partition",
-        summary="多头输入：主分支加上勾选的其他分支，在同一坐标系下叠谱；可选首末谱求差。所有输入参与依赖重算，禁止循环引用。",
-        produces_desc="输出合并对比谱集与可选差谱图 [E]",
-        requires_all_axes=["E"],
-        params=[
-            ParamSpec(
-                name="ref_node_ids",
-                label="对比输入",
-                kind="node_refs",
-                tier="heavy",
-                default=[],
-                description="多选其他含 E 轴的分支；主输入为父节点。",
-            ),
-            ParamSpec("normalize", "峰值归一化对齐 (实时)", kind="checkbox", tier="light", default=True),
-            ParamSpec("stack_offset", "纵向瀑布间距 (实时)", kind="slider", tier="light", default=0.25, min_val=0.0, max_val=2.0, step=0.05),
-            ParamSpec("show_diff", "同时输出首末两条谱的差谱图 (实时)", kind="checkbox", tier="light", default=True),
-        ],
-        compute_fn=_compute_cross_compare,
-        render_fn=_render_cross_compare,
-    )
+CROSS_BRANCH_COMPARE = BlockDefinition(
+    block_id="cross_branch_compare",
+    show_local_eels=False,
+    title="跨分支叠谱与差谱对比",
+    category="partition",
+    summary="多头输入：主分支加上勾选的其他分支，在同一坐标系下叠谱；可选首末谱求差。所有输入参与依赖重算，禁止循环引用。",
+    produces_desc="输出合并对比谱集与可选差谱图 [E]",
+    requires_all_axes=["E"],
+    params=[
+        ParamSpec(
+            name="ref_node_ids",
+            label="对比输入",
+            kind="node_refs",
+            tier="heavy",
+            default=[],
+            description="多选其他含 E 轴的分支；主输入为父节点。",
+        ),
+        ParamSpec("normalize", "峰值归一化对齐 (实时)", kind="checkbox", tier="light", default=True),
+        ParamSpec("stack_offset", "纵向瀑布间距 (实时)", kind="slider", tier="light", default=0.25, min_val=0.0, max_val=2.0, step=0.05),
+        ParamSpec("show_diff", "同时输出首末两条谱的差谱图 (实时)", kind="checkbox", tier="light", default=True),
+    ],
+    compute_fn=_compute_cross_compare,
+    render_fn=_render_cross_compare,
 )

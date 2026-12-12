@@ -8,13 +8,15 @@ from ..fit_jobs import fit_checkpoint
 from ..block_spec import BlockDefinition, ParamSpec
 from ..kernels.large_arrays import empty_output, reduce_array, tile_shape, tiles
 from .. import spectral_registration as reg
-from ..kernels.spatial import register_2d, register_monotone_x, sample_spatial
+from ..kernels.spatial import register_2d, register_monotone, sample_spatial
 from ..packet import ValueStats
 from ..plotting import make_image_figure, make_spectra_figure
-from .spatial_crop import SPATIAL, companion_axes, integer, transformed_meta
+from ..kernels.packet_grid import SPATIAL, companion_axes, integer, transformed_meta
 
 
 X_DRIFT_LABELS = {"free": "不限", "right": "向右漂移", "left": "向左漂移"}
+Y_DRIFT_LABELS = {"free": "不限", "up": "向上漂移", "down": "向下漂移"}
+_DRIFT_SIGN = {"free": 0, "right": 1, "left": -1, "up": -1, "down": 1}
 SPATIAL_ALIGN_LABELS = {
     "both": "双向平移 (x + y)",
     "x": "仅 x 方向平移 (固定 y=0，纵向超晶格/界面)",
@@ -242,13 +244,16 @@ def _stack_packet(pkt, params, ctx):
         raise ValueError("仅 x 方向空间配准需要输入包含命名 x 轴")
     if spatial_align == "y" and "y" not in plane:
         raise ValueError("仅 y 方向空间配准需要输入包含命名 y 轴")
-    drift = params["x_drift_direction"]
-    if drift not in ("free", "right", "left"):
-        raise ValueError("原图 x 漂移方向须为不限、向右漂移或向左漂移")
-    if drift != "free" and "x" not in plane:
-        raise ValueError("叠谱的 x 漂移方向约束需要输入有命名 x 轴；无 x 轴时请选择不限")
-    if drift != "free" and spatial_align in ("y", "none"):
-        raise ValueError("固定 x=0 时不能同时施加 x 单向漂移搜索；请将原图 x 漂移方向设为不限或启用 x 平移")
+    drift_signs = {}
+    for axis, labels in (("x", X_DRIFT_LABELS), ("y", Y_DRIFT_LABELS)):
+        drift = params[f"{axis}_drift_direction"]
+        if drift not in tuple(labels):
+            raise ValueError(f"原图 {axis} 漂移方向须为{'、'.join(labels.values())}")
+        if drift != "free" and axis not in plane:
+            raise ValueError(f"叠谱的 {axis} 漂移方向约束需要输入有命名 {axis} 轴；无该轴时请选择不限")
+        if drift != "free" and spatial_align not in ("both", axis):
+            raise ValueError(f"固定 {axis}=0 时不能施加 {axis} 单向漂移搜索；请将原图 {axis} 漂移方向设为不限或启用该轴平移")
+        drift_signs[axis] = _DRIFT_SIGN[drift]
     limit = integer(params["max_shift"], "最大搜索位移", -1)
     radius = integer(params["highpass_radius"], "高通核半径", 1)
     min_ncc = _number(params, "min_ncc")
@@ -279,9 +284,9 @@ def _stack_packet(pkt, params, ctx):
     ref = _guide(guide_array[reference])
     if np.count_nonzero(np.isfinite(ref)) < 2:
         raise ValueError("参考帧没有足够的有效图像像素，不能进行互相关匹配")
-    # “Unlimited” means every translation of the sampled grid that can still
-    # overlap the reference. Keep zero on the synthetic line-scan axis or locked axis.
-    ry, rx = (n - 1 if limit == -1 else min(limit, n - 1) for n in ref.shape)
+    # Bound integer and subpixel shifts by half the length of each input axis.
+    # The synthetic line-scan axis has length one, so its bound is zero.
+    ry, rx = (n // 2 if limit == -1 else min(limit, n // 2) for n in ref.shape)
     collapse_axis = None
     if spatial_align == "none":
         ry = rx = 0
@@ -301,8 +306,10 @@ def _stack_packet(pkt, params, ctx):
     if not use_collapsed:
         ref_reg = ref
 
+    grid_axes = plane if len(plane) == 2 else [None, plane[0]]
+    directions = tuple(drift_signs.get(a, 0) for a in grid_axes)
     guides, constrained = None, None
-    if drift != "free" and frames > 1 and spatial_align != "none":
+    if any(directions) and frames > 1:
         guides = guide_array
         if guides.ndim > 3:
             # Reuse only the small 2D projections across the search passes.
@@ -312,21 +319,12 @@ def _stack_packet(pkt, params, ctx):
                 guides[i] = ref if i == reference else _guide(guide_array[i])
         reg_guides = (np.stack([_collapse_locked_axis(guides[i], collapse_axis) for i in range(frames)])
                       if use_collapsed else guides)
-        transpose = len(plane) == 2 and plane[0] == "x"
         try:
-            constrained = register_monotone_x(reg_guides.swapaxes(1, 2) if transpose else reg_guides,
-                                              reference, 1 if drift == "right" else -1,
-                                              min_ncc=min_ncc, **settings)
+            constrained = register_monotone(reg_guides, reference, directions, min_ncc=min_ncc, **settings)
         except ValueError:
             if not use_collapsed:
                 raise
-            use_collapsed = False
-            constrained = register_monotone_x(guides.swapaxes(1, 2) if transpose else guides,
-                                              reference, 1 if drift == "right" else -1,
-                                              min_ncc=min_ncc, **settings)
-        if transpose:
-            for report in constrained:
-                report["sample_dy"], report["sample_dx"] = report["sample_dx"], report["sample_dy"]
+            constrained = register_monotone(guides, reference, directions, min_ncc=min_ncc, **settings)
 
     shifts = np.zeros((frames, 2), dtype=float)
     reports, warnings = [], list(pkt.warnings)
@@ -349,8 +347,8 @@ def _stack_packet(pkt, params, ctx):
                     report = alt
             if report["highpass_ncc"] <= -1 or report["highpass_ncc"] < min_ncc:
                 raise ValueError(f"叠谱：第 {i} 帧互相关匹配失败或相关性不足 (NCC={report['highpass_ncc']:.3f})；未跳帧或直接累加，请检查图像/参考帧/搜索范围")
-        if limit != -1 and report["search_boundary"]:
-            warnings.append(f"叠谱：第 {i} 帧配准触及搜索边界，需复核或增大最大位移。")
+        if report["search_boundary"]:
+            warnings.append(f"叠谱：第 {i} 帧配准触及搜索边界，请复核位移轨迹与搜索范围。")
         shifts[i] = report["sample_dy"], report["sample_dx"]
         _, valid = sample_spatial(moving, *shifts[i])
         common &= valid
@@ -389,8 +387,10 @@ def _stack_packet(pkt, params, ctx):
     meta["frame_stack"] = {"reference_frame": reference, "frame_values": pkt.axis_values("t"),
         "frame_label": pkt.axis_label("t"), "spatial_axes": plane, "spatial_align_axes": spatial_align,
         "guide_source": guide_source,
-        "sample_shifts_px": shifts, "registration": reports, "mode": mode, "x_drift_direction": drift,
+        "sample_shifts_px": shifts, "registration": reports, "mode": mode,
+        "x_drift_direction": params["x_drift_direction"], "y_drift_direction": params["y_drift_direction"],
         "max_allowed_spatial_px": None if limit == -1 else limit,
+        "max_allowed_spatial_px_by_axis": {a: cap for a, cap in zip(grid_axes, (ry, rx)) if a is not None},
         "zlp_alignment": zlp_info, "guide_common_fraction": float(common.mean()), "support_policy": "all_frames_per_channel",
         "sampling_convention": "output[y,x] = input_frame[y+sample_dy,x+sample_dx]"}
     coords = {a: c for a, c in pkt.copy_with().coords.items() if a != "t"}
@@ -435,6 +435,8 @@ def render(pkt, params, ctx):
         "匹配图像": info["guide_source"], "空间配准方向": SPATIAL_ALIGN_LABELS[info.get("spatial_align_axes", "both")],
         "叠加方式": info["mode"],
         "原图 x 漂移方向": X_DRIFT_LABELS[info["x_drift_direction"]],
+        "原图 y 漂移方向": Y_DRIFT_LABELS[info["y_drift_direction"]],
+        "各轴搜索上限 (px)": "，".join(f"{axis}: {cap}" for axis, cap in info["max_allowed_spatial_px_by_axis"].items()),
         "最大采样位移 (px)": float(np.abs(shifts).max()), "最低帧间 NCC": min(scores) if scores else None,
         "图像共同覆盖率": f"{100 * info['guide_common_fraction']:.1f}%", "输出轴": ", ".join(pkt.axes)}
     zlp = info["zlp_alignment"]
@@ -464,10 +466,14 @@ BLOCK_SPEC = BlockDefinition(
         ParamSpec("spatial_align_axes", "空间配准方向", kind="select", default="both",
             options=[{"value": value, "label": label} for value, label in SPATIAL_ALIGN_LABELS.items()],
             description="纵向超晶格/竖直界面（y 方向无明显衬度）请选择“仅 x 方向平移”，将沿 y 求均值轮廓做高信噪比一维配准并锁定 dy=0。"),
-        ParamSpec("max_shift", "最大搜索位移 (px；−1 不限)", kind="number", default=-1, min_val=-1, step=1),
+        ParamSpec("max_shift", "最大搜索位移 (px；−1 自动)", kind="number", default=-1, min_val=-1, step=1,
+            description="自动：各轴分别取输入像素数的一半（向下取整）。非负值只可缩小各轴搜索上限；0 表示固定。"),
         ParamSpec("x_drift_direction", "原图 x 漂移方向", kind="select", default="free",
             options=[{"value": value, "label": label} for value, label in X_DRIFT_LABELS.items()],
             description="沿 t 帧序限制原图特征的 x 像素漂移，可停顿。向右时采样位移非递减，图像补偿与采样位移符号相反。"),
+        ParamSpec("y_drift_direction", "原图 y 漂移方向", kind="select", default="free",
+            options=[{"value": value, "label": label} for value, label in Y_DRIFT_LABELS.items()],
+            description="沿 t 帧序限制原图特征的 y 像素漂移，可与 x 同时限制。向上朝较小行索引，向下朝较大行索引；允许停顿。"),
         ParamSpec("stack_mode", "叠加方式", kind="select", default="sum", options=[
             {"value": "sum", "label": "求和（累加计数）"}, {"value": "mean", "label": "平均（全部帧）"}]),
         ParamSpec("align_zlp", "叠加前匹配帧间 ZLP", kind="checkbox", default=True,

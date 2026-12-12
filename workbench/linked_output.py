@@ -6,7 +6,8 @@ from .fit_display import display_range
 from .kernels.nan_lines import grid_selector, pretrim_indices
 from .kernels.npy_io import AxisCoord
 from .plotting import RenderedFigure, apply_energy_display_weight, export_figure_slots, make_image_figure, make_spectra_figure
-from .spectrum_preview import FIT_BLOCKS, preview_mode, haadf_coordinate, haadf_display_axes, haadf_plane, local_display_curves, select_indices
+from .blocks import FIT_BLOCKS
+from .spectrum_preview import preview_mode, haadf_coordinate, haadf_display_axes, haadf_plane, local_display_curves, select_indices
 
 HAADF = 'linked_haadf'
 EELS = 'linked_eels'

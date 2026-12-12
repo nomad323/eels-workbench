@@ -9,7 +9,7 @@ from workbench.kernels.npy_io import AxisCoord
 from workbench.kernels.spectral import _spectrum_tiles
 from workbench.kernels.vacuum_background import strict_interp
 from workbench.plotting import make_spectra_figure
-from workbench.scratch_blocks.spatial_crop import integer
+from ..kernels.packet_grid import integer
 from workbench.spectral_tools import band_edges, ev_axis, last_e, mean_figure, number, output_meta
 
 
@@ -218,7 +218,7 @@ def render(pkt, params, ctx):
     return figures, metrics, 'needs_review' if pkt.warnings else 'ok', '; '.join(pkt.warnings)
 
 
-BLOCK_SPEC = BlockDefinition(block_id='spectrum_stitch', title='拼谱', category='integrate', requires_all_axes=['E'],
+BLOCK_SPEC = BlockDefinition(show_local_eels=False,block_id='spectrum_stitch', title='拼谱', category='integrate', requires_all_axes=['E'],
     summary='选择第二路已配准的谱。手动拖动第二条谱（横向能移、纵向倍率）；自动在共同实测能区最小化均谱密度差。无重叠仅同时展示，不填隙。以较粗步长按通道重叠份额拼接，输出每通道强度。',
     produces_desc='保留非能量轴；无重叠或匹配失败仅供对照，不传递伪拼谱', params=[
         ParamSpec('ref_node_id','第二路谱分支',kind='node_ref',default=''),

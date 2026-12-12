@@ -1,0 +1,38 @@
+#pi-panel {
+  width:min(34rem,calc(100vw - 1.5rem)); max-height:calc(100dvh - 1.5rem); box-sizing:border-box;
+  margin:auto 1rem auto auto; padding:1rem; overflow:auto; text-align:left; color:var(--text-primary);
+  background:white; border:1px solid var(--border-strong); border-radius:.75rem; box-shadow:var(--shadow-elevated);
+}
+#pi-panel::backdrop { background:#13223938; }
+.pi-header { display:flex; align-items:center; justify-content:space-between; gap:1rem; }
+.pi-header h2 { font-size:1.05rem; margin:0; }
+#pi-help { margin-top:.8rem; line-height:1.5; }
+#pi-connected:not([hidden]) { display:flex; flex-direction:column; gap:.55rem; margin-top:.6rem; height:min(37rem,75dvh); }
+.pi-tools { max-height:34%; flex:none; overflow:auto; border-bottom:1px solid var(--border-light); }
+.pi-tools summary { cursor:pointer; padding:.25rem; font-weight:600; }
+#pi-project-name { font-size:.8rem; overflow-wrap:anywhere; font-weight:400; }
+#pi-panel label, #pi-panel textarea, #pi-folder { display:block; width:100%; box-sizing:border-box; }
+#pi-panel button { margin:.15rem 0; }
+#pi-log {
+  flex:1 1 auto; min-height:4rem; overflow:auto; overscroll-behavior:contain; padding:.6rem;
+  border:1px solid var(--border-light); border-radius:.5rem; background:var(--bg-subtle);
+}
+#pi-log:empty::before { content:'你的消息和 Pi 的回复会显示在这里。'; color:var(--text-muted); }
+.pi-turn { width:fit-content; max-width:90%; padding:.45rem .7rem; margin:0 0 .5rem; border-radius:.6rem; background:white; border:1px solid var(--border-light); }
+.pi-turn[data-role=user] { margin-left:auto; background:#edf4ff; border-color:#ccdffc; }
+.pi-turn[data-role=status] { background:transparent; border:0; color:var(--text-secondary); }
+.pi-turn strong { font-size:.75rem; color:var(--text-secondary); }
+.pi-turn p, .pi-turn code, #pi-error { white-space:pre-wrap; overflow-wrap:anywhere; }
+.pi-turn p { margin:.12rem 0 0; }
+.pi-turn code { display:block; user-select:all; }
+#pi-phase { margin:0; font-size:.8rem; color:var(--text-secondary); }
+#pi-dialog:empty { display:none; }
+#pi-dialog { max-height:20%; overflow:auto; }
+#pi-message { resize:vertical; min-height:2.6rem; max-height:18dvh; }
+#pi-error { color:#923128; }
+#pi-playback { padding:.35rem .6rem; border-bottom:1px solid var(--border-light); background:#edf4ff; }
+#pi-playback ol { display:flex; overflow-x:auto; list-style:none; gap:.45rem; margin:.2rem 0; padding:0; }
+#pi-playback li { flex:none; font-size:.8rem; }
+#pi-playback li + li::before { content:'→ '; }
+#pi-return { position:fixed; z-index:80; top:.6rem; right:.75rem; }
+@media(max-width:600px) { #pi-panel { margin:auto; } }

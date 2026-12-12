@@ -13,6 +13,9 @@ const assets = {
   '/static/styles/index.css': 'static/styles/index.css',
   '/static/js/app.js': 'static/js/app.js',
   '/static/js/live-execution.js': 'static/js/live-execution.js',
+  '/static/js/pi-chat.js': 'static/js/pi-chat.js',
+  '/static/js/pi-experience.js': 'static/js/pi-experience.js',
+  '/static/styles/pi-chat.css': 'static/styles/pi-chat.css',
   '/static/js/geometry-editor.js':'static/js/geometry-editor.js',
   '/static/js/image-line-editor.js':'static/js/image-line-editor.js',
   '/static/js/recipe-library.js':'static/js/recipe-library.js',
@@ -2020,6 +2023,109 @@ test('release action is only shown for an eligible resident leaf and keeps its r
   assert.equal(await page.locator('.workflow-node-card').count(),5);
 });
 
+test('Agent launcher shows a local entry hint to an unauthorized browser without a pairing form or unsolicited RPC', async t => {
+  const {page,requests} = await openFixture(t, {width:390,height:760});
+  await page.getByRole('button',{name:'Pi Agent 对话'}).click();
+  const dialog=page.getByRole('dialog',{name:'Pi Agent 对话'});
+  assert.ok(await dialog.isVisible());
+  assert.match(await dialog.innerText(),/本机入口文件/);
+  assert.equal(await page.locator('#pi-pair,#pi-pair-key').count(),0);
+  assert.equal(await page.isVisible('#pi-form'),false);
+  await page.keyboard.press('Escape');
+  assert.equal(await dialog.isVisible(),false);
+  assert.equal(await page.locator('.agent-composer,#btn-agent-compose').count(),0);
+  assert.ok(!requests.some(([,url])=>url.startsWith('/api/pi/') || url.includes('compose-workflow')));
+});
+
+test('Pi guide edits survive a version conflict and can be reloaded', async t => {
+  const {page} = await openFixture(t);
+  let guide={revision:'r1',text:'- 扣背底 → 保留残差'}, busy=false;
+  await page.route('**/api/pi/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if(path.endsWith('/experience/edit')) {
+      const edit=route.request().postDataJSON();
+      if(edit.revision!==guide.revision) return route.fulfill({status:409,json:{detail:'经验已更新'}});
+      guide={revision:'r2',text:edit.text}; return route.fulfill({json:guide});
+    }
+    const json=path.endsWith('/experience/read') ? guide : path.endsWith('/projects') ? {projects:[]} :
+      {phase:busy?'working':'idle',busy,messages:[]};
+    return route.fulfill({json});
+  });
+  await page.evaluate(()=>localStorage.setItem('pi-local-key','test-key')); // authorized by the local launcher
+  await page.goto(origin+'/'); await page.click('#pi-toggle');
+  await page.click('#pi-experience summary');
+  const input=page.locator('#pi-guide');
+  await input.fill('叠谱 → 保留掩膜'); await page.click('#pi-guide-save');
+  await page.waitForFunction(()=>document.querySelector('#pi-guide-status').textContent==='已保存');
+  assert.equal(guide.text,'叠谱 → 保留掩膜');
+  guide={revision:'r3',text:'叠谱 → 保留坐标'};
+  await input.fill('叠谱 → 待合并'); await page.click('#pi-guide-save');
+  await page.waitForFunction(()=>document.querySelector('#pi-guide-status').textContent.includes('已更新'));
+  assert.equal(await input.inputValue(),'叠谱 → 待合并');
+  page.once('dialog',d=>d.accept()); await page.click('#pi-guide-load');
+  await page.waitForFunction(()=>document.querySelector('#pi-guide').value==='叠谱 → 保留坐标');
+  busy=true; await page.waitForFunction(()=>document.querySelector('#pi-guide').disabled);
+});
+
+test('Pi chat relays steering, shows actual node progress, and unlocks after stop', async t => {
+  const {page} = await openFixture(t);
+  const chat = {phase:'closed',busy:false,folder:'',messages:[]};
+  const actions = [];
+  await page.route('**/api/pi/**', async route => {
+    const action = new URL(route.request().url()).pathname.split('/').at(-1);
+    assert.equal(route.request().headers()['x-workbench-key'],'test-key');
+    const body = route.request().postDataJSON() || {};
+    if (action === 'open') Object.assign(chat,{folder:body.folder,phase:'idle',resumable:body.resumable});
+    if (action === 'handoff') Object.assign(chat,{phase:'closed',terminal:{shell:'本机 shell',command:"pi --session '/test/a b.jsonl'"}});
+    if (action === 'message') {
+      actions.push(body.message);
+      chat.messages.push({role:'user',text:body.message,files:[]});
+      if(body.message==='说明结果') {
+        chat.messages.push({role:'pi',text:'这是第一行。\n保留 <q> 轴。',files:[]});
+        chat.playback={status:'done',total_started:1,steps:[{node:'job-sum',title:'离线积分'}]};
+        Object.assign(chat,{phase:'idle',busy:false});
+      } else Object.assign(chat,{phase:'working',busy:true});
+    }
+    if (action === 'stop') Object.assign(chat,{phase:'idle',busy:false});
+    const progress = action==='state' && chat.busy ? {current:'align', nodes:fixture().nodes.map(
+      ({node_id,parent_id,title,block_id})=>({node_id,parent_id,title,block_id}))} : null;
+    await route.fulfill({json:action==='projects'?{projects:['/test/project']}:{...chat,progress}});
+  });
+  await page.evaluate(()=>localStorage.setItem('pi-local-key','test-key'));
+  await page.goto(origin+'/'); await page.click('#pi-toggle');
+  await page.fill('#pi-folder','/test/project');
+  await page.check('#pi-resumable');
+  page.once('dialog', dialog => dialog.accept());
+  await page.click('#pi-open');
+  await page.fill('#pi-message','执行'); await page.press('#pi-message','Shift+Enter');
+  await page.locator('#pi-message').dispatchEvent('keydown',{key:'Enter',isComposing:true});
+  assert.deepEqual(actions,[]);
+  await page.keyboard.insertText('当前块'); await page.press('#pi-message','Enter');
+  await page.waitForFunction(()=>document.querySelector('.workspace').inert);
+  await page.locator('.workflow-node-card.is-running').first().waitFor({timeout:5000});
+  await page.click('#pi-hide');
+  await page.getByRole('button',{name:'返回 Agent 对话'}).click();
+  assert.equal(await page.locator('#pi-log [data-role=user] p').innerText(),'执行\n当前块');
+  await page.fill('#pi-message','保留 q'); await page.click('#pi-send');
+  await page.waitForFunction(()=>document.querySelector('#pi-log').textContent.includes('保留 q'));
+  await page.click('#pi-stop');
+  await page.waitForFunction(()=>!document.querySelector('.workspace').inert);
+  await page.fill('#pi-message','说明结果'); await page.press('#pi-message','Enter');
+  await page.locator('#pi-log [data-role=pi]').waitFor();
+  await page.keyboard.press('Escape');
+  assert.match(await page.locator('#pi-playback').innerText(),/已完成[\s\S]*离线积分/);
+  assert.equal(await page.locator('#tree-canvas-root [data-node-id="job-sum"]').count(),0);
+  await page.click('#pi-toggle');
+  assert.deepEqual(actions,['执行\n当前块','保留 q','说明结果']);
+  assert.deepEqual(await page.locator('#pi-log article p').allTextContents(),[...actions,'这是第一行。\n保留 <q> 轴。']);
+  await page.click('#pi-setup summary');
+  page.once('dialog',d=>d.accept());
+  await page.click('#pi-handoff');
+  await page.locator('#pi-command').waitFor();
+  assert.equal(await page.inputValue('#pi-command'),"pi --session '/test/a b.jsonl'");
+  assert.ok(await page.isDisabled('#pi-send'));
+});
+
 test('global Play publishes pending nodes without a terminal or download', async t => {
   const {page,requests} = await openFixture(t, undefined, state => {
     state.nodes.forEach(n => { Object.assign(n, {pending:true,status:'pending',status_reason:'待执行'}); n.figures.forEach(f => f.checked=false); });
@@ -2188,6 +2294,27 @@ test('HAADF dropdown retains the selected axis through x-y-x updates', async t =
   await axis.selectOption('x');
   await page.waitForFunction(() => APP_STATE.nodes.find(n => n.node_id === 'align').params_values.align_dim === 'x');
   assert.equal(await axis.inputValue(), 'x');
+});
+
+test('frame stack exposes the automatic pixel limit and stages the y drift direction', async t => {
+  const { page, requests } = await openFixture(t, undefined, state => {
+    const node = state.nodes[1];
+    node.block_id = 'frame_stack';
+    node.params_schema = [
+      { name: 'max_shift', label: '最大搜索位移 (px；−1 自动)', kind: 'number', tier: 'heavy', min_val: -1, step: 1, default: -1 },
+      { name: 'y_drift_direction', label: '原图 y 漂移方向', kind: 'select', tier: 'heavy', default: 'free',
+        options: [{value:'free',label:'不限'}, {value:'up',label:'向上漂移'}, {value:'down',label:'向下漂移'}] },
+    ];
+    node.params_values = {max_shift:-1, y_drift_direction:'free'};
+  });
+  assert.equal(await page.getByLabel('最大搜索位移 (px；−1 自动)', { exact: true }).inputValue(), '-1');
+  const drift = page.getByLabel('原图 y 漂移方向', { exact: true });
+  assert.equal(await drift.inputValue(), 'free');
+  await drift.selectOption('down');
+  await page.waitForFunction(() => APP_STATE.nodes[1].params_values.y_drift_direction === 'down');
+  assert.equal(await drift.inputValue(), 'down');
+  assert.equal(requests.filter(([method]) => method === 'PATCH').length, 1);
+  assert.equal(requests.filter(([, url]) => url.endsWith('/execute')).length, 0);
 });
 
 test('partition count is numeric and commit-only; invalid and fractional counts never reach the API', async t => {

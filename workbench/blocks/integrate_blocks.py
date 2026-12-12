@@ -4,7 +4,8 @@ from __future__ import annotations
 from typing import Any
 import numpy as np
 
-from ..block_spec import BlockDefinition, ParamSpec, register_block
+from ..block_spec import BlockDefinition, ParamSpec
+from ..kernels.packet_grid import companion_axes, transform_companions
 from ..kernels.fitting_kk import WindowIntegral, strict_axis_sum
 from ..kernels.large_arrays import float64_input, reduce_array
 from ..kernels.npy_io import AxisCoord
@@ -73,7 +74,6 @@ def _integrate_axes(pkt, params, align):
         if agg_mode not in ('mean_valid', 'sum_valid'):
             raise ValueError('配准积分仅支持有效通道求和或平均')
         q_roi = slicer[pkt.axes.index('q')] if 'q' in pkt.axes else slice(None)
-        from ..scratch_blocks.spatial_crop import transform_companions
         from ..scratch_blocks.frame_stack import _stack_packet
         # Position/time cuts select members first; q cuts are on the reference
         # grid AFTER matching (the ZLP/q search still sees the original grid).
@@ -156,10 +156,9 @@ def _integrate_axes(pkt, params, align):
             else:
                 red_data = strict_axis_sum(s_data[tuple(q_sl)], (q_ax,), mode=agg_mode)
                 red_bg = strict_axis_sum(s_bg[tuple(q_sl)], (q_ax,), mode=agg_mode) if s_bg is not None else None
-            from ..scratch_blocks.spatial_crop import companion_axes as _comp_axes
             new_masks = {}
             for m_name, m_arr in out.masks.items():
-                m_axes = _comp_axes(out, m_arr, m_name)
+                m_axes = companion_axes(out, m_arr, m_name)
                 if 'q' in m_axes:
                     mq = m_axes.index('q')
                     msl = [slice(None)] * m_arr.ndim
@@ -201,7 +200,6 @@ def _integrate_axes(pkt, params, align):
     remaining = [ax for ax in pkt.axes if ax not in chosen]
     # Project each companion on its own named grid. A scan HAADF has no q
     # dimension; consuming q must neither discard it nor sum it q.size times.
-    from ..scratch_blocks.spatial_crop import companion_axes
     warnings = list(pkt.warnings)
     meta = dict(pkt.meta)
     changed = any(pkt.axes[i] in chosen or slicer[i] != slice(None) for i in non_e)
@@ -292,53 +290,51 @@ def _render_spatial_integrate(pkt: DataPacket, params: dict[str, Any], _ctx: dic
     return [fig], metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)
 
 
-register_block(
-    BlockDefinition(
-        block_id="eels_spatial_integrate",
-        title="积分",
-        category="integrate",
-        summary="沿选定空间/动量轴求平均谱或总和谱；开启配准时默认采用 Pseudo-Voigt 泊松最大似然分布定心 + 4D 亮场解耦（及消 q 前非等色弯曲拉直），保留互相关为备用方法",
-        produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
-        requires_all_axes=["E"],
-        requires_min_spatial_dims=0,
-        params=[
-            ParamSpec("axes", "积分轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
-            ParamSpec(
-                name="agg_mode",
-                label="有效像素聚合口径",
-                kind="select",
-                tier="heavy",
-                default="mean_valid",
-                options=[
-                    {"value": "mean_valid", "label": "有效支持像素均值 (Mean)"},
-                    {"value": "sum_valid", "label": "有效支持像素总计数 (Sum)"},
-                ],
-            ),
-            *registered_sum.controls(
-                temporal=True, label="先对齐 EELS，再积分", default=True,
-                description="新块默认开启，与叠谱同用 Pseudo-Voigt 泊松最大似然 + 4D 解耦。没有实测零峰时请关闭。",
-            ),
-            ParamSpec("subrange_lo_pct", "子区间裁切起点 (%)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=90.0, step=1.0),
-            ParamSpec("subrange_hi_pct", "子区间裁切终点 (%)", kind="slider", tier="heavy", default=100.0, min_val=10.0, max_val=100.0, step=1.0),
-            ParamSpec("view_e_lo_pct", "显示能区左端 (% 实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=95.0, step=1.0),
-            ParamSpec("view_e_hi_pct", "显示能区右端 (% 实时)", kind="slider", tier="light", default=100.0, min_val=5.0, max_val=100.0, step=1.0),
-            ParamSpec(
-                name="weight_mode",
-                label="显示能量权重 (实时)",
-                kind="select",
-                tier="light",
-                default="none",
-                options=[
-                    {"value": "none", "label": "None (原始强度)"},
-                    {"value": "e2", "label": "E² 增强高能特征"},
-                    {"value": "bose", "label": "Bose 因子对照 (293K)"},
-                ],
-            ),
-            ParamSpec("log_y", "对数纵坐标 (Log Y 实时)", kind="checkbox", tier="light", default=False),
-        ],
-        native_input=True, compute_fn=_compute_spatial_integrate,
-        render_fn=_render_spatial_integrate,
-    )
+EELS_SPATIAL_INTEGRATE = BlockDefinition(
+    block_id="eels_spatial_integrate",
+    title="积分",
+    category="integrate",
+    summary="沿选定空间/动量轴求平均谱或总和谱；开启配准时默认采用 Pseudo-Voigt 泊松最大似然分布定心 + 4D 亮场解耦（及消 q 前非等色弯曲拉直），保留互相关为备用方法",
+    produces_desc="消除勾选轴，保留其他命名维度；支持 E 轴聚合",
+    requires_all_axes=["E"],
+    requires_min_spatial_dims=0,
+    params=[
+        ParamSpec("axes", "积分轴", kind="axes", tier="heavy", default=None, description="多选要消除的轴；未选轴保留。E 表示聚合能量通道，空选保持原维度。"),
+        ParamSpec(
+            name="agg_mode",
+            label="有效像素聚合口径",
+            kind="select",
+            tier="heavy",
+            default="mean_valid",
+            options=[
+                {"value": "mean_valid", "label": "有效支持像素均值 (Mean)"},
+                {"value": "sum_valid", "label": "有效支持像素总计数 (Sum)"},
+            ],
+        ),
+        *registered_sum.controls(
+            temporal=True, label="先对齐 EELS，再积分", default=True,
+            description="新块默认开启，与叠谱同用 Pseudo-Voigt 泊松最大似然 + 4D 解耦。没有实测零峰时请关闭。",
+        ),
+        ParamSpec("subrange_lo_pct", "子区间裁切起点 (%)", kind="slider", tier="heavy", default=0.0, min_val=0.0, max_val=90.0, step=1.0),
+        ParamSpec("subrange_hi_pct", "子区间裁切终点 (%)", kind="slider", tier="heavy", default=100.0, min_val=10.0, max_val=100.0, step=1.0),
+        ParamSpec("view_e_lo_pct", "显示能区左端 (% 实时)", kind="slider", tier="light", default=0.0, min_val=0.0, max_val=95.0, step=1.0),
+        ParamSpec("view_e_hi_pct", "显示能区右端 (% 实时)", kind="slider", tier="light", default=100.0, min_val=5.0, max_val=100.0, step=1.0),
+        ParamSpec(
+            name="weight_mode",
+            label="显示能量权重 (实时)",
+            kind="select",
+            tier="light",
+            default="none",
+            options=[
+                {"value": "none", "label": "None (原始强度)"},
+                {"value": "e2", "label": "E² 增强高能特征"},
+                {"value": "bose", "label": "Bose 因子对照 (293K)"},
+            ],
+        ),
+        ParamSpec("log_y", "对数纵坐标 (Log Y 实时)", kind="checkbox", tier="light", default=False),
+    ],
+    native_input=True, compute_fn=_compute_spatial_integrate,
+    render_fn=_render_spatial_integrate,
 )
 
 
@@ -402,45 +398,44 @@ def _render_window_map(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     return [fig_map, fig_win], metrics, "ok", ""
 
 
-register_block(
-    BlockDefinition(
-        block_id="energy_window_map",
-        title="能量窗积分衬度图",
-        category="integrate",
-        summary="精确部分通道覆盖积分 (WindowIntegral)，拖动滑块毫秒级实时查看任意能量窗的空间/动量分布",
-        produces_desc="实时输出二维能量窗衬度图 + 选窗位置指示谱",
-        requires_all_axes=["E"],
-        requires_min_spatial_dims=1,
-        params=[
-            ParamSpec("center_pct", "能量窗中心位置 (% 实时)", kind="slider", tier="light", default=62.0, min_val=2.0, max_val=98.0, step=0.5),
-            ParamSpec("width_pct", "能量窗宽度 (% 实时)", kind="slider", tier="light", default=12.0, min_val=1.0, max_val=50.0, step=0.5),
-            ParamSpec(
-                name="cmap",
-                label="衬度图色卡 (实时)",
-                kind="select",
-                tier="light",
-                default="viridis",
-                options=[
-                    {"value": "viridis", "label": "Viridis"},
-                    {"value": "inferno", "label": "Inferno"},
-                    {"value": "RdBu_r", "label": "RdBu_r (双极残差)"},
-                    {"value": "magma", "label": "Magma"},
-                ],
-            ),
-            ParamSpec(
-                name="norm_mode",
-                label="强度映射 (实时)",
-                kind="select",
-                tier="light",
-                default="linear",
-                options=[
-                    {"value": "linear", "label": "Linear (线性)"},
-                    {"value": "asinh", "label": "Asinh (弱特征增强)"},
-                    {"value": "symlog", "label": "SymLog"},
-                ],
-            ),
-        ],
-        compute_fn=_compute_window_map,
-        render_fn=_render_window_map,
-    )
+ENERGY_WINDOW_MAP = BlockDefinition(
+    block_id="energy_window_map",
+    show_local_eels=False,
+    title="能量窗积分衬度图",
+    category="integrate",
+    summary="精确部分通道覆盖积分 (WindowIntegral)，拖动滑块毫秒级实时查看任意能量窗的空间/动量分布",
+    produces_desc="实时输出二维能量窗衬度图 + 选窗位置指示谱",
+    requires_all_axes=["E"],
+    requires_min_spatial_dims=1,
+    params=[
+        ParamSpec("center_pct", "能量窗中心位置 (% 实时)", kind="slider", tier="light", default=62.0, min_val=2.0, max_val=98.0, step=0.5),
+        ParamSpec("width_pct", "能量窗宽度 (% 实时)", kind="slider", tier="light", default=12.0, min_val=1.0, max_val=50.0, step=0.5),
+        ParamSpec(
+            name="cmap",
+            label="衬度图色卡 (实时)",
+            kind="select",
+            tier="light",
+            default="viridis",
+            options=[
+                {"value": "viridis", "label": "Viridis"},
+                {"value": "inferno", "label": "Inferno"},
+                {"value": "RdBu_r", "label": "RdBu_r (双极残差)"},
+                {"value": "magma", "label": "Magma"},
+            ],
+        ),
+        ParamSpec(
+            name="norm_mode",
+            label="强度映射 (实时)",
+            kind="select",
+            tier="light",
+            default="linear",
+            options=[
+                {"value": "linear", "label": "Linear (线性)"},
+                {"value": "asinh", "label": "Asinh (弱特征增强)"},
+                {"value": "symlog", "label": "SymLog"},
+            ],
+        ),
+    ],
+    compute_fn=_compute_window_map,
+    render_fn=_render_window_map,
 )

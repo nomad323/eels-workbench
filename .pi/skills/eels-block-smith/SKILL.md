@@ -1,8 +1,12 @@
 ---
 name: eels-block-smith
-description: Author, verify, and promote modular STEM-EELS Scratch blocks or compose declarative workflow trees without touching raw NumPy scripts.
+description: Process explicit STEM-EELS files with backend recipes and user experience, offline or from Pi chat without a canvas. Compose workflows or author, verify, and promote missing Scratch blocks.
 ---
 # EELS Scratch Block Smith & Workflow Composer Skill
+
+先查 [新增积木前的人机协作约定](../../../docs/block_authoring.md)，按职责选规则和合成反例，再决定复用配方还是新增算子。浏览器生成的是离线模具；非内置源码须经人审阅并放入 `.pi/reviewed_blocks/`，不能以 AI 写入该目录代替人工批准。干跑不提供 Python 隔离。
+
+做数据处理先用工作台根（本 Skill 目录上溯三级）下的 `scripts/pi-workflow.py experience` 查简短经验；新教的通用做法用 `remember 版本 场景 经验` 最简合并，不记一次性或禁止保存的内容。默认 `blocks [块ID]` 查参数，`process 任务.json` 用后端处理指定文件，不检查画布。原生 Pi 可完全离线；网页只播放实际进度。见 [后端任务格式](../../../docs/backend_jobs.md) 和 [会话规则](../../../docs/pi_chat_rules.md)。
 
 ## 1. 标准数据包契约 (`DataPacket`)
 每个积木接收上游 `pkt: DataPacket`，可通过以下标准接口访问数据与物理坐标（无需猜维度序号）：
@@ -58,7 +62,7 @@ BLOCK_SPEC = BlockDefinition(
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；全局中位轮廓/相邻行互相关，自动裁去结果的全 NaN 行列；联动 HAADF 与实时 EELS 就地导出（数据为全场），另显示 shift trace，网格不匹配时拒绝伪同步
 - `zlp_energy_align` (ZLP Align, 分类 `geometry`): EELS 零峰校准；可选七点对数二次寻峰、`Pseudo-Voigt 泊松最大似然 + 4D 解耦`、逐谱 Pseudo-Voigt 拟合及局部互相关备用方法；可用 `ref_node_id` 绑定只供校能的低损参考，转移 JSON 物理零点，不转移强度/背景
-- `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性空间平移配准（`spatial_align_axes` 可选双向 `both`、单向 `x` / `y` 或不平移 `none`；单向模式先沿锁定轴投影均值以适配纵向超晶格等单方向无特征样品）；空间匹配确定谱对后，默认采用 `voigt_mle`（亮场弹性 q 聚合 + 过曝平顶掩膜 Pseudo-Voigt 泊松最大似然定心 + 4D 同帧跨 q 解耦传递）校准帧间 ZLP 能移，保留 `cross_correlation`（局部 ZLP 带互相关）为备用方法；背景同移，不重设 E 零点，未匹配位置保留 NaN；无零峰时可关闭 `align_zlp`。随后同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
+- `frame_stack` (叠谱, 分类 `geometry`): 沿命名 t 帧轴逐帧做高通 NCC 刚性空间平移配准（`spatial_align_axes` 可选双向 `both`、单向 `x` / `y` 或不平移 `none`；单向模式先沿锁定轴投影均值以适配纵向超晶格等单方向无特征样品；各轴位移最多搜索相应输入轴像素数的一半，`x_drift_direction` / `y_drift_direction` 可独立或联合约束随帧单调漂移）；空间匹配确定谱对后，默认采用 `voigt_mle`（亮场弹性 q 聚合 + 过曝平顶掩膜 Pseudo-Voigt 泊松最大似然定心 + 4D 同帧跨 q 解耦传递）校准帧间 ZLP 能移，保留 `cross_correlation`（局部 ZLP 带互相关）为备用方法；背景同移，不重设 E 零点，未匹配位置保留 NaN；无零峰时可关闭 `align_zlp`。随后同步叠加 EELS/HAADF/背景，sum 默认、mean 可选；只移除 t，保留 E/q 与标尺。定义：`workbench/scratch_blocks/frame_stack.py`，参数/限制见 `docs/frame_stack.md`。
 - 空间处理结果自动同步裁去 x/y/z 的全 NaN 行/列（包括内部），保留原坐标及 E/q/t；旧 `spatial_crop` 仅兼容配方，不能新增，详见 `docs/spatial_blocks.md`。
 - `eels_spatial_integrate`（「先对齐 EELS，再积分」）、`spatial_pooling`、`auto_partition` 的 `register_members` 控制聚合前 q/E 配准（新积分块默认开启；Pooling、分区仍关闭，旧积分配方缺少此字段时按关闭载入；开启默认 `voigt_mle` 分布最大似然 + 4D 解耦，`cross_correlation` 为备用）。积分选 t 直接走叠谱的帧间配准；选空间轴则按组配准，默认算法支持纯 EELS。适用的消 q 积分可做非等色 Smile 校正，开关下方显示上次执行的实际配准。见 `docs/frame_stack.md`。
 - `spatial_pooling` (Pooling · 像素合并, 分类 `geometry`): x/y/z 整数因子（默认 1），sum/mean；同步 HAADF/背景/掩膜，标尺为合并单元中心和步长。NaN 严格传播、掩膜全覆盖；非整除边缘 trim+警告或 error。定义：`workbench/scratch_blocks/spatial_pooling.py`。不沿用旧网格诊断/附带积分谱，详见 `docs/spatial_blocks.md`。

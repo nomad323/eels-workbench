@@ -7,7 +7,7 @@ import numpy as np
 from .block_spec import ParamSpec
 from .kernels.large_arrays import copy_output
 from .kernels.npy_io import AxisCoord, to_jsonable
-from .scratch_blocks.spatial_crop import integer, transform_companions, transformed_meta
+from .kernels.packet_grid import integer, transform_companions, transformed_meta
 from .spectrum_preview import haadf_coordinate, haadf_display_axes, local_curve, raster_view, select_indices
 
 CLIP = 'eels_image_clip'

@@ -69,7 +69,7 @@ class RegisteredReductionTests(unittest.TestCase):
         lag,_ = match_windows(periodic,periodic,limit=24,min_channels=5,min_overlap=.8,min_ncc=.9,subchannel=True)
         self.assertTrue(np.isnan(lag[0]))  # FFT screen must not hide a distant tied maximum
 
-    def test_default_full_spatial_and_energy_search_and_q_cap_twenty(self):
+    def test_default_half_axis_spatial_search_and_q_cap_twenty(self):
         rng = np.random.default_rng(28)
         nx, ne, nq = 44, 128, 76
         image = rng.normal(size=nx)
@@ -87,7 +87,7 @@ class RegisteredReductionTests(unittest.TestCase):
         out = _stack_packet(pkt, {'refinement_radius':0}, {})
         info = out.meta['frame_stack']
         self.assertEqual(info['sample_shifts_px'][1,1], 13.)
-        self.assertIsNone(info['max_allowed_spatial_px'])
+        self.assertEqual(info['max_allowed_spatial_px_by_axis'], {'x': nx // 2})
         self.assertEqual(info['zlp_alignment']['q_limit'], 20)
         self.assertEqual(info['zlp_alignment']['max_abs_sample_shift_ch'],37.)
         self.assertEqual(info['zlp_alignment']['q_range_per_frame'][1], [20.,20.])
@@ -111,6 +111,14 @@ class RegisteredReductionTests(unittest.TestCase):
                 out = _stack_packet(pkt, {'refinement_radius':0, 'x_drift_direction':direction}, {})
                 np.testing.assert_array_equal(out.meta['frame_stack']['sample_shifts_px'],[[0,0],[3,14],[1,18]])
                 np.testing.assert_allclose(out.data[:ny-3,:nx-18], 3*base[:ny-3,:nx-18])
+        # The wide FFT search must keep candidates for both constrained axes.
+        monotone = pkt.copy_with(data=np.stack([base, frame(1,14), frame(3,18)]))
+        params = {'x_drift_direction':'right', 'y_drift_direction':'down', 'min_ncc':.98}
+        out = _stack_packet(monotone, params, {})
+        np.testing.assert_array_equal(out.meta['frame_stack']['sample_shifts_px'], [[0,0],[1,14],[3,18]])
+        np.testing.assert_allclose(out.data[:ny-3,:nx-18], 3*base[:ny-3,:nx-18])
+        with self.assertRaisesRegex(ValueError, '单向漂移约束下匹配失败'):
+            _stack_packet(pkt, params, {})
 
     def test_shared_haadf_stays_static_when_pooling_separate_frames_without_q(self):
         pkt,_ = line()

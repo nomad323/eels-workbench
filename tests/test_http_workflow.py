@@ -70,6 +70,25 @@ class WorkflowHTTPTests(unittest.TestCase):
             payload = response.read()
             return payload if binary else json.loads(payload)
 
+    def test_workshop_accepts_generated_template_and_rejects_unreviewed_edits(self):
+        parent = self.engine.node_order[0]
+        prompt = '平滑'
+        with patch('subprocess.run', side_effect=AssertionError("HTTP must not start an agent")):
+            draft = self.request('/api/agent/forge-template', {'parent_id': parent, 'prompt': prompt})
+        self.assertIsNone(draft['claim_check_sent_to_agent'])
+        body = {'parent_id': parent, 'code': draft['code'], 'template_prompt': prompt}
+        ok = self.request('/api/agent/verify-temp-block', body)
+        self.assertTrue(ok['verified'])
+        self.assertNotIn(ok['block_id'], self.module.BLOCK_REGISTRY)  # preview only
+        with patch.object(self.module, 'validate_and_load_custom_block', side_effect=AssertionError('not authorized')), \
+             patch.object(self.module, 'promote_block_to_official', side_effect=AssertionError('not authorized')):
+            for action in ('verify-temp-block', 'promote-block'):
+                with self.assertRaises(HTTPError) as error:
+                    self.request('/api/agent/' + action, {**body, 'code': draft['code'] + '# not reviewed', 'title': 'Edited'})
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
+                    self.assertIn('人工复核', json.load(response)['detail'])
+
     def test_replace_selected_roundtrip_preserves_graph_and_rejects_unsafe_requests(self):
         with tempfile.TemporaryDirectory() as directory:
             graph = WorkbenchEngine(directory, manual_execution=True)
@@ -190,6 +209,47 @@ class WorkflowHTTPTests(unittest.TestCase):
                                 self.assertIn(fit, graph.dirty_nodes)
                         finally:
                             proceed.set(); control('cancel', 4)
+
+    def test_pi_workflow_client_reports_slots_and_exports_real_files(self):
+        import subprocess
+        import sys
+        script = Path(__file__).resolve().parents[1] / 'scripts/pi-workflow.py'
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            g = WorkbenchEngine(folder, manual_execution=True)
+            root = g.add_root_block(item=next(iter(self.engine.datasets.values())), apply_import=True).node_id
+            leaf = g.add_child_block(root, 'eels_spatial_integrate', {'register_members': False}).node_id
+            recipe = folder/'draft.workflow.json'
+            recipe.write_text(json.dumps(g.export_recipe_dict()), encoding='utf-8')
+            def client(*args):
+                return subprocess.run([sys.executable, str(script), *args], cwd=directory, text=True,
+                                      capture_output=True, timeout=30, env={**os.environ,
+                                      'EELS_WORKBENCH_URL':self.origin,'EELS_WORKBENCH_KEY':'synthetic'})
+            with patch.object(self.module, 'engine', g):
+                self.assertIn(leaf,json.loads(client('load',recipe.name).stdout)['nodes'])
+                original = dict(g.nodes[leaf].params)
+                trial = {'subrange_lo_pct':2,'log_y':True,'max_shift':4}
+                response = client('params',leaf,json.dumps(trial))
+                self.assertEqual(response.returncode,0,response.stderr)
+                staged = json.loads(response.stdout)
+                self.assertTrue(staged['pending'])
+                self.assertEqual(staged['values'],trial)
+                self.assertEqual(g.nodes[leaf].params,{**original,**trial})
+                bad = client('params',leaf,'{"log_y":false,"invented":3}')
+                self.assertNotEqual(bad.returncode,0)
+                self.assertNotIn('invented',g.nodes[leaf].params)
+                self.assertTrue(g.nodes[leaf].params['log_y'])
+                report = json.loads(client('execute',leaf).stdout)
+                self.assertIn('integrated_eels_1d',report['figures'])
+                self.assertNotIn('data_url',report)
+                for fmt, name in [('png','out.png'),('npy','out.zip')]:
+                    reply = client('export',leaf,'integrated_eels_1d',fmt,name)
+                    self.assertEqual(reply.returncode,0,reply.stderr)
+                    self.assertEqual(json.loads(reply.stdout)['file'],str(folder/name))
+                    self.assertNotEqual(client('export',leaf,'integrated_eels_1d',fmt,name).returncode,0)
+                self.assertTrue((folder/'out.png').read_bytes().startswith(b'\x89PNG'))
+                with zipfile.ZipFile(folder/'out.zip') as z:
+                    self.assertTrue(any(k.endswith('.npy') for k in z.namelist()))
 
     def test_open_ended_play_then_manual_replay_and_release_over_http(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1359,24 +1419,13 @@ class WorkflowHTTPTests(unittest.TestCase):
             self.assertFalse(list(Path(self.tmp.name).rglob("*.workflow.json")))
         finally:
             self.engine.load_recipe_dict(recipe)
-
-    def test_compose_failure_is_a_client_error_and_keeps_the_current_workflow(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            isolated = WorkbenchEngine(temporary)
-            item = scan_synchronized_directory(self.data_dir)[0]
-            isolated.register_datasets([item])
-            isolated.set_dataset(item)
-            before = sorted(isolated.nodes)
-            with patch.multiple(self.module, engine=isolated):
-                # The synthetic core-loss demo has no zero-loss peak, so the phonon chain cannot run.
-                with self.assertRaises(HTTPError) as error:
-                    self.request("/api/agent/compose-workflow", {"goal": "声子"})
-                self.assertEqual(error.exception.code, 400)
-                self.assertIn("零损失峰", json.loads(error.exception.read())["detail"])
-                error.exception.close()
-                self.assertEqual(sorted(isolated.nodes), before)
-                composed = self.request("/api/agent/compose-workflow", {"goal": "exppoly2"})
-                self.assertEqual([n["block_id"] for n in composed["state"]["nodes"]], ["ingest_synchronized", "zlp_exppoly2"])
+    def test_removed_example_endpoint_cannot_replace_the_workflow(self):
+        before = self.engine.export_recipe_dict()
+        with self.assertRaises(HTTPError) as err:
+            self.request("/api/agent/compose-workflow", {"goal":"声子"})
+        self.assertEqual(err.exception.code,404)
+        err.exception.close()
+        self.assertEqual(self.engine.export_recipe_dict(),before)
 
     def test_real_add_axis_multiselect_multihead_play_ppt_and_images(self):
         boot = self.request("/api/bootstrap")

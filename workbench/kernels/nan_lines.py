@@ -7,7 +7,7 @@ from .large_arrays import empty_output, tiles
 from .npy_io import AxisCoord
 from ..fit_jobs import fit_checkpoint
 from ..packet import ValueStats
-from ..scratch_blocks.spatial_crop import SPATIAL, companion_axes
+from .packet_grid import SPATIAL, companion_axes
 
 
 def _runs(indices):
