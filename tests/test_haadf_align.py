@@ -88,6 +88,43 @@ class HAADFAlignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "网格不匹配"):
             _compute_haadf_align(packet, {"align_dim": "x"}, {})
 
+    @staticmethod
+    def drift_free(image):
+        return DataPacket(sample_id="s", axes=["y", "x", "E"], data=image[..., None] * np.ones(8), haadf=image,
+                          coords={"y": AxisCoord(1, 0, "nm"), "x": AxisCoord(1, 0, "nm"), "E": AxisCoord(1, 0, "eV")})
+
+    def test_straightened_tilted_interface_is_flagged_for_review(self):
+        y, x = np.mgrid[:64, :64].astype(float)
+        tilted = self.drift_free(100 + 80 / (1 + np.exp(-(x - 20 - 0.35 * y))))
+        for mode in ("median_profile", "neighbor_chain"):
+            with self.subTest(mode=mode):
+                output = _compute_haadf_align(tilted, {"align_dim": "x", "ref_mode": mode, "max_shift": 10}, {})
+                trend = [w for w in output.warnings if "线性趋势" in w]
+                self.assertEqual(len(trend), 1)
+                _, _, status, reason = _render_haadf_align(output, {}, {})
+                self.assertEqual(status, "needs_review")
+                self.assertIn(trend[0], reason)
+
+    def test_shifts_pinned_at_search_bound_are_flagged(self):
+        y, x = np.mgrid[:64, :64].astype(float)
+        jitter = np.random.default_rng(0).uniform(-6, 6, 64)
+        edge = self.drift_free(100 + 80 / (1 + np.exp(-(x - 32 - jitter[:, None]))))
+        output = _compute_haadf_align(edge, {"align_dim": "x", "max_shift": 3}, {})
+        self.assertTrue(any("饱和" in w for w in output.warnings))
+        self.assertEqual(_render_haadf_align(output, {}, {})[2], "needs_review")
+
+    def test_vertical_edge_with_row_jitter_is_corrected_without_warning(self):
+        y, x = np.mgrid[:64, :64].astype(float)
+        jitter = np.random.default_rng(0).uniform(-3, 3, 64)
+        edge = self.drift_free(100 + 80 / (1 + np.exp(-(x - 32 - jitter[:, None]))))
+        for mode in ("median_profile", "neighbor_chain"):
+            with self.subTest(mode=mode):
+                output = _compute_haadf_align(edge, {"align_dim": "x", "ref_mode": mode, "max_shift": 10}, {})
+                self.assertEqual(output.warnings, [])
+                self.assertEqual(_render_haadf_align(output, {}, {})[2], "ok")
+        shifts = _compute_haadf_align(edge, {"align_dim": "x", "max_shift": 10}, {}).meta["row_shifts_px"]
+        np.testing.assert_allclose(shifts - shifts.mean(), jitter - jitter.mean(), atol=.1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
