@@ -8,6 +8,10 @@ description: Process explicit STEM-EELS files with backend recipes and user expe
 
 做数据处理先用工作台根（本 Skill 目录上溯三级）下的 `scripts/pi-workflow.py experience` 查简短经验；新教的通用做法用 `remember 版本 场景 经验` 最简合并，不记一次性或禁止保存的内容。默认 `blocks [块ID]` 查参数，`process 任务.json` 用后端处理指定文件，不检查画布。原生 Pi 可完全离线；网页只播放实际进度。见 [后端任务格式](../../../docs/backend_jobs.md) 和 [会话规则](../../../docs/pi_chat_rules.md)。
 
+## 推荐流程：正能翼
+
+对已校零、未扣底的振动 EELS 正能损，未指定其他算法时**优先**用 `zlp_fit` 的 `power` / `mixture`、手动两段分离正窗、关闭修正。有 q 且允许按核心选段时先 `q_core_band`，保留 q 并开启 `wing_review`；使用 `recipes/positive-wing.workflow.json` 的副本。不要替用户确认校零、改动指定 q 或套用别的样品窗口。先核对原谱、锚窗、负带、触边和失败，再比较单幂、扣底顺序、分段与换窗；不以目标峰选段，不将候选直接指认为声子。详见 [推荐流程与对照](../../../docs/positive_wing.md)。
+
 ## 1. 标准数据包契约 (`DataPacket`)
 每个积木接收上游 `pkt: DataPacket`，可通过以下标准接口访问数据与物理坐标（无需猜维度序号）：
 - `pkt.axes`: 语义轴列表，例如 `["y", "x", "E"]`、`["z", "q", "E"]` 或 `["E"]`
@@ -57,7 +61,7 @@ BLOCK_SPEC = BlockDefinition(
 
 界面分组与底层 category 不同：`geometry/integrate/partition` 合并为“图像处理”，依此顺序平铺；`zlp/spectral` 合并为“背底扣除”的“零峰/远端”上下段。没有“全部”入口；导入/终点分别从工具栏新增。保留下列底层键/ID 以兼容旧配方，不据此恢复旧分类标签。
 
-共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。六族和真空块由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用积分谱0/1/2阶差分辅助避峰。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开提交后即计算当前块；切块保留参数，后续按所选块需要补算。旧配方主窗保持；按用户要求移除替代拟合窗、第二次拟合及窗口敏感性对照，旧相关字段忽略、不改写原配方文件；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
+共享零峰方法的源码、已批准六族提取、使用与限制见 `docs/zlp_methods.md`。新建用 `zlp_fit`，由上游 DataPacket 输入；新拟合默认零点左右各30通道内的两个初始区间，可在主图区拖动/数字输入，自动用所选范围的有限均谱多尺度避峰，需复核。参数区不放小谱图；拖动只临时计算当前谱预览，Pearson BG 使用与正式计算相同的上游均谱形状＋局部缩放；松开提交后即计算当前块；切块保留参数，后续按所选块需要补算。旧配方主窗保持；按用户要求移除替代拟合窗、第二次拟合及窗口敏感性对照，旧相关字段忽略、不改写原配方文件；不套用来源项目的实验窗口。绑定/真空/新选窗详见 `docs/reference_zlp.md`。阈值/数值尺度/求解器设置为显式 ParamSpec（`advanced=True` 默认折叠）；新增方法不得冒名或静默借用其他项目后端。
 - `ingest_synchronized` (同步采集配对导入, 分类 `ingest`): EELS/HAADF/配对，主入口只上传目录，按父目录/前缀/采集模式/编号自动配对，多个编号存入会话待批量队列，暂不执行批处理、不预加载数组。单文件仅从各角色上传；缺 JSON 默认 ch/px，DM4 用内置标尺并可混合格式。多个候选静默留空待手选，不提示唯一匹配；默认替换当前起点，新起点只从“＋起点”添加。详见 `docs/directory_imports.md`，原数组不覆盖。无历史数据选择项，启动不扫描持久数据目录；上传只作服务会话临时文件，不写导入清单，正常退出清理。可通过“＋ 起点”增加独立文件输入，额外起点用 `dataset_key` 固定当前会话来源，适用于跨文件分支对比。
 - `ingest_zlp_reference` (零峰绑定, 分类 `ingest`): 只作能量校准参考，支持积分/空间对齐；在测量谱 ZLP Align 中引用。未积分参考通过同步 HAADF 平移匹配；禁止用于背景拟合。定义：`workbench/scratch_blocks/ingest_zlp_reference.py`
 - `haadf_row_align` (HAADF 对齐, 分类 `geometry`): 命名空间轴选择，兼容旧索引值；同步变换 EELS/背景/掩膜；全局中位轮廓/相邻行互相关，自动裁去结果的全 NaN 行列；联动 HAADF 与实时 EELS 就地导出（数据为全场），另显示 shift trace，网格不匹配时拒绝伪同步
@@ -77,6 +81,7 @@ BLOCK_SPEC = BlockDefinition(
 - `cross_branch_compare` (分支对比, 分类 `partition`): 主输入 + `ref_node_ids` 多头输入；兼容旧 `ref_node_id`，按所有输入拓扑重算，禁止循环引用；UI 独立浮动、按输入中心避让布局和最近边缘端口虚线连接，不改配方依赖
 - `export_sink` (终点, 分类 `output`，旧 ID 保留): 从“＋终点”创建右侧统一出口，直接依赖各分支末端（祖先通过处理边间接依赖），不再重复连接全部祖先；只收集图件，不合并科学数组。删除处理分支不会删除终点配置；保留失效图件引用以披露。`formats`、`scope`、`figure_keys`、`report_name` 及 Play 导出语义不变。定义：`workbench/scratch_blocks/export_sink.py`
 - `powerlaw_background` (幂律背景扣除, 分类 `spectral` / 背底扣除): 绝对能量多窗前置幂律背景拟合；显示名 C·E^(−r)，不集成能窗成图
+- `zlp_fit`（零峰拟合，分类 `zlp`）：`fit_model=pearson/toolbox-pearson/exppoly2/exppoly3/exppoly4/power/exp2/vacuum`。Power 默认 `power_mode=single`，可选 `mixture` 做正能侧非负逆幂组合（须有分开的正能锚窗，不拟合峰核、不自动聚合 q）。手动保护 `protect_windows`，可选 `refine` 多点修正和 `quiet_windows` 可信零净谱锚点。区间单位 meV；不视作物理确认。以下八个零峰 ID 仅供兼容旧配方。
 - `pearson_background` (Pearson VII 弹性峰包络扣除, 分类 `zlp` / 背底扣除·零峰): 有界阻尼软 L1 弹性尾扣除与双极残差图
 - `zlp_toolbox_pearson` (Toolbox Pearson, 分类 `zlp`): 独立逐谱 FWHM 模型、sqrt(abs(E)) 权重、过拟合惩罚；不是 pooled Pearson。定义：`workbench/scratch_blocks/zlp_toolbox_pearson.py`
 - `zlp_exppoly2` / `zlp_exppoly3` / `zlp_exppoly4` (ExpPoly 2/3/4, 分类 `zlp`): 正侧带 log 多项式拟合，不制造小正数。定义：对应 `workbench/scratch_blocks/zlp_exppoly*.py`
@@ -84,5 +89,6 @@ BLOCK_SPEC = BlockDefinition(
 - `zlp_exp2` (双指数 Exp2, 分类 `zlp`): 双非负振幅指数分量，有界 SciPy 拟合。定义：`workbench/scratch_blocks/zlp_exp2.py`
 - `zlp_vacuum` (真空零峰, 分类 `zlp`): 导入或引用实测真空模板，直接缩放/平移或真 Voigt FFT 卷积 WLS，固定额外底默认0；保留 NaN/负残差与 padding/未知尾部警告。定义：`workbench/scratch_blocks/zlp_vacuum.py`
 - `fourier_kk_transform` (Fourier-Log 去卷积 / 有限带 KK, 分类 `physics` / 物理量计算): 单散射去卷积与有限带 KK 主值算子
+- `q_core_band`（零峰核心选段 · q，分类 `integrate`）：已校零 q、E 计数；按共同覆盖和核心强度取连续段，可等分并保留 q 或严格平均。`workbench/scratch_blocks/q_core_band.py`。
 - `q_balance_scan` (Q_scan · q 窗详细平衡诊断，分类 `physics`): 仅接收显式聚合后的双侧 q–E 谱。拟合窗 meV，不默认使用项目窗口；全 q 基线及等宽滑窗 T0/b/R²/RMSE、可选噪声 SNR 与零点扰动。不修改科学数组、不自动选窗，逐窗表随基线图导出。定义：`workbench/scratch_blocks/q_balance_scan.py`；见 `docs/q_balance_scan.md`。
 - `ai_window_advisor` (AI 直觉背景窗参谋, 分类 `advisor`): 只出推荐背景窗与置信度，低置信度亮黄灯复核

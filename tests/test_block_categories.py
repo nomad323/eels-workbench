@@ -48,7 +48,9 @@ class BlockCategoryTests(unittest.TestCase):
 
     def test_all_zlp_introductions_start_with_the_implemented_function(self):
         zlp = [block for block in BLOCK_REGISTRY.values() if block.category == "zlp"]
-        self.assertEqual(len(zlp), 8)
+        from workbench.zlp_models import LEGACY
+        self.assertEqual({b.block_id for b in zlp}, set(LEGACY) | {'zlp_fit'})
+        self.assertEqual(len(LEGACY), 8)
         for block in zlp:
             with self.subTest(block=block.block_id):
                 self.assertTrue(block.summary.startswith("B(E)="))

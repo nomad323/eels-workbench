@@ -10,6 +10,8 @@ python scripts/pi-workflow.py process /项目/任务.json
 
 `process` 每次创建独立引擎。原生 Pi 不需要浏览器、HTTP 服务或配对码；网页 RPC 的同一命令则委托当前后端运行，相同引擎函数发布只读的节点开始、完成/失败/停止状态。手动编辑树里的节点、参数、已发布结果不会被读入或替换。普通 shell 命令不伪装成积木播放。
 
+振动 EELS 的正能损优先参考[正能翼工作流](positive_wing.md)：`recipes/positive-wing.workflow.json` 是待确认校零和窗口的配方，不是可直接处理任意数据的任务。目标 `band` 用于核对 q 选段，`wing` 用于扣底与顺序对照。
+
 任务示例（假设输入确有 `x,E` 轴）：
 
 ```json

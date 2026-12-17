@@ -82,7 +82,7 @@ def fit_profile(e, y, windows, method, settings=None):
     return prepare_profile(e, windows, method, settings).fit(y)
 
 
-def prepare_profile(e, windows, method, settings=None):
+def prepare_profile(e, windows, method, settings=None, *, excluded=None):
     """Prepare the immutable grid, open window masks and solver configuration once."""
     cfg = validate_settings(method, settings or {})
     e = np.asarray(e, dtype=float)
@@ -96,11 +96,16 @@ def prepare_profile(e, windows, method, settings=None):
         parts &= e > 0
     x = e / cfg["energy_scale_mev"]
     within = (e >= windows[:, 0].min()) & (e <= windows[:, 1].max())
-    return PreparedProfile(e, x, within, parts, method, cfg)
+    return PreparedProfile(e, x, within, parts, method, cfg, excluded)
 
 
 class PreparedProfile:
-    def __init__(self, e, x, within, parts, method, cfg):
+    def __init__(self, e, x, within, parts, method, cfg, excluded=None):
+        # Keep prediction support separate from seed/bound normalization.
+        self.scale_support = True
+        if excluded is not None and np.any(excluded):
+            self.scale_support = ~excluded
+            parts &= self.scale_support
         self.e, self.x, self.within, self.parts = e, x, within, parts
         self.use = parts.any(axis=0)
         self.method, self.cfg = method, cfg
@@ -117,7 +122,7 @@ class PreparedProfile:
                 self.use.sum() < self.minimum or self.window_counts.min() < self.cfg["min_window_channels"]):
             return None
         sub = rows[:, self.use]
-        scales = np.fmax.reduce(rows, axis=1)
+        scales = np.fmax.reduce(rows, axis=1, where=self.scale_support, initial=-np.inf)
         ids = np.flatnonzero(np.all(np.isfinite(sub) & (sub > 0), axis=1) & np.isfinite(scales) & (scales > 0))
         if len(ids) < 2:
             return None
@@ -153,16 +158,16 @@ class PreparedProfile:
         valid = finite & (y > 0) if self.method.startswith("exppoly") or self.method == "power" else finite
         mask = self.use & valid
         counts = np.count_nonzero(self.parts & valid, axis=1).tolist()
-        return _fit_prepared(self.e, self.x, self.within, y, finite, mask, counts, self.method, self.cfg, self.minimum)
+        scale = float(np.fmax.reduce(y, where=self.scale_support, initial=-np.inf))
+        return _fit_prepared(self.e, self.x, self.within, y, finite, mask, counts, self.method, self.cfg, self.minimum, scale)
 
 
-def _fit_prepared(e, x, within, y, finite, mask, counts, method, cfg, minimum):
+def _fit_prepared(e, x, within, y, finite, mask, counts, method, cfg, minimum, scale):
     diag = dict(success=False, background=None, parameters=None, boundary=False,
                 mse=np.nan, r2=np.nan, fit_channels=0, fit_mask=mask,
                 window_channels=counts, reason="", warnings=[])
     if min(counts) < cfg["min_window_channels"] or mask.sum() < minimum:
         return {**diag, "reason": "insufficient fit-window support"}
-    scale = float(np.nanmax(y))
     if not np.isfinite(scale) or scale <= 0:
         return {**diag, "reason": "nonpositive or nonfinite scale"}
     yy = y[mask] / scale

@@ -35,7 +35,7 @@
     const finer = compact(pair[1] - pair[0]);
     return finer[0] !== finer[1] ? finer : pair.map(String);
   }
-  function intervals({ value, label, id, onCommit, step, factor = 1 }) {
+  function intervals({ value, label, id, onCommit, step, factor = 1, pick = null }) {
     const box = text('div', 'interval-control'); box.id = id;
     box.setAttribute('role', 'group'); box.setAttribute('aria-label', label);
     const rows = text('div', 'interval-rows'); box.appendChild(rows);
@@ -106,6 +106,12 @@
     const addButton = text('button', 'btn interval-add', '＋ 区间'); addButton.type = 'button';
     addButton.onclick = () => { add(); rows.lastChild.querySelector('input').focus(); };
     box.appendChild(addButton);
+    if (pick) {
+      const select = text('button', 'btn interval-add', '图上框选');
+      select.type = 'button'; select.setAttribute('aria-label', '框选' + label);
+      select.onclick = () => pick(select, pair => { add(pair); submit(); });
+      box.append(select);
+    }
     return box;
   }
   function picker(editor, onCommit) {

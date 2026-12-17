@@ -1,6 +1,24 @@
 """Compose declarative recipe drafts; never evaluate scientific data here."""
 from typing import Any
 
+from .zlp_models import UNIFIED
+
+
+def _positive_wing(goal, with_q):
+    """Draft only: neither external zero calibration nor anchors can be inferred from text."""
+    nodes = [{"node_id": "src", "block_id": "ingest_synchronized", "parent_id": None,
+              "params": {"rows": "all"}}]
+    if with_q:
+        nodes.append({"node_id": "band", "parent_id": "src", "block_id": "q_core_band",
+                      "params": {"verified_zero": False, "keep_q": True}})
+    nodes.append({"node_id": "wing", "parent_id": nodes[-1]["node_id"], "block_id": UNIFIED,
+                  "params": {"fit_model": "power", "power_mode": "mixture", "refine": False,
+                             "window_mode": "manual", "primary_windows": "", "wing_review": with_q},
+                  "checked_figures": {"linked_residual": 1, **({"wing_orders": 2} if with_q else {})}})
+    return {"schema": "eels-scratch-workflow-v1", "name": "振动 EELS · 正能翼（推荐）",
+            "description": goal + "；仅适合已校零未扣背底的实测计数，需核对覆盖并指定两段正能锚窗。",
+            "nodes": nodes}
+
 
 def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[str, Any]:
     """Agent as Workflow Composer: generate a valid branching WorkflowGraph JSON using ONLY registered blocks!"""
@@ -15,18 +33,26 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
         }
     ]
 
-    # Explicit toolbox requests create a safe draft: no borrowed fit windows or implicit calibration.
+    # Keep explicit model/geometry requests ahead of the general recommendation.
     compact = "".join(g.split())
-    toolbox_aliases = [
-        (("toolbox-pearson", "toolboxpearson"), "zlp_toolbox_pearson"),
-        (("exppoly2",), "zlp_exppoly2"), (("exppoly3",), "zlp_exppoly3"),
-        (("exppoly4",), "zlp_exppoly4"), (("zlppower", "零峰幂律"), "zlp_power"),
-        (("exp2", "双指数"), "zlp_exp2"),
+    wing = any(k in compact for k in ("正能翼", "正能损", "正能侧", "振动eels", "声子", "phonon", "positivewing", "vibrationaleels"))
+    mixture = any(k in compact for k in ("非负幂律组合", "逆幂组合", "power-mixture", "powermixture"))
+    other = any(k in compact for k in ("单幂", "单一幂", "singlepower", "pearson", "真空", "vacuum",
+                                         "exp2", "exppoly", "双指数", "增益", "gain", "温度", "详细平衡",
+                                         "core-loss", "coreloss", "远端幂律", "对齐", "align"))
+    if (wing or mixture) and not other and active_modality != "HAADF":
+        with_q = active_modality == "EELS Image" or "q–e" in compact or "q-e" in compact
+        return _positive_wing(goal, with_q)
+    model_aliases = [
+        (("toolbox-pearson", "toolboxpearson"), "toolbox-pearson"),
+        (("exppoly2",), "exppoly2"), (("exppoly3",), "exppoly3"),
+        (("exppoly4",), "exppoly4"), (("zlppower", "零峰幂律", "单幂", "单一幂", "singlepower"), "power"),
+        (("exp2", "双指数"), "exp2"), (("真空零峰", "vacuumzlp"), "vacuum"),
     ]
-    for aliases, block_id in toolbox_aliases:
+    for aliases, model in model_aliases:
         if any(alias in compact for alias in aliases):
-            nodes.append({"node_id": "n_toolbox_zlp", "parent_id": "n_root", "block_id": block_id,
-                          "params": {}, "checked_figures": {"linked_residual": 2}})
+            nodes.append({"node_id": "n_toolbox_zlp", "parent_id": "n_root", "block_id": UNIFIED,
+                          "params": {"fit_model": model}, "checked_figures": {"linked_residual": 2}})
             return {"schema": "eels-scratch-workflow-v1", "name": f"Agent 编排: {goal[:18]}",
                     "description": goal + "；需核对校能与默认零点左右30通道窗，必要时手动或自动调整", "nodes": nodes}
 
@@ -55,9 +81,9 @@ def compose_workflow_for_goal(goal: str, active_modality: str = "EELS") -> dict[
                 },
                 {
                     "node_id": "n_pearson",
-                    "block_id": "pearson_background",
+                    "block_id": UNIFIED,
                     "parent_id": "n_zlp",
-                    "params": {"asymmetric": True, "neg_penalty": 4.0, "left_win_lo_pct": 6.0, "left_win_hi_pct": 20.0, "right_win_lo_pct": 72.0, "right_win_hi_pct": 94.0, "weight_mode": "e2", "norm_mode": "asinh"},
+                    "params": {"fit_model": "pearson", "asymmetric": True, "neg_penalty": 4.0, "weight_mode": "e2", "norm_mode": "asinh"},
                     "checked_figures": {"linked_fit": 2, "linked_residual": 2, "pearson_residual_2d_map": 2},
                 },
             ]

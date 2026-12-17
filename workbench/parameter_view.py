@@ -6,6 +6,7 @@ the engine afterwards. A released parent may have only axes, coords and shape.
 from .background_scope import MODE, RANGES, SEGMENTED
 from .blocks import FIT_BLOCKS
 from .image_lines import LINE_BLOCKS, selected_axis
+from .zlp_models import UNIFIED
 
 _REGISTRATION = {"frame_stack", "eels_spatial_integrate", "spatial_pooling", "auto_partition"}
 _TIME = {"reference_frame", "spatial_align_axes", "max_shift"}
@@ -62,6 +63,12 @@ def local_controls(definition, specs, values, parent, output):
     for base in specs:
         spec = dict(base)
         name = spec["name"]
+        if block == UNIFIED:
+            from .zlp_controls import present
+            if not present(spec, values):
+                continue
+            if name == 'pearson_by_q' and source is not None and 'q' not in source.axes:
+                continue
         if block in FIT_BLOCKS:
             segmented = values.get(MODE) == SEGMENTED
             if not segmented and (name == RANGES or name == MODE and source is not None and "q" not in source.axes):

@@ -12,6 +12,7 @@ from .block_spec import ParamSpec
 from .fit_jobs import fit_checkpoint
 from .fit_windows import resolve_windows, window_params
 from .kernels.large_arrays import empty_output, full_output, has_finite
+from .kernels.power_mixture import PowerMixture
 from .kernels.spectral import _spectrum_tiles
 from .kernels.toolbox_background import PARAMETERS, SOLVER_DEFAULTS, default_settings, prepare_profile, validate_settings
 
@@ -19,7 +20,7 @@ SOURCE = "AlGaN/scripts/eels_toolbox_background.py::profile (approved pure-array
 VERSION = "toolbox-background-array-port-v1"
 TITLES = {"toolbox-pearson": "Toolbox Pearson", "exppoly2": "C·e^(ax+bx²)", "exppoly3": "C·e^(ax+bx²+cx³)",
           "exppoly4": "C·e^(ax+bx²+cx³+dx⁴)", "power": "C·x^p", "exp2": "双指数 Exp2",
-          "vacuum-direct": "真空零峰", "vacuum-voigt": "真空零峰 * Voigt"}
+          "power-mixture": "正能侧非负幂律组合", "vacuum-direct": "真空零峰", "vacuum-voigt": "真空零峰 * Voigt"}
 
 
 def params_for(method):
@@ -68,20 +69,24 @@ def _settings(method, params):
     return validate_settings(method, settings)
 
 
-def _fit_spectra(spectra, e, primary, method, settings, prepare_fn=None, npars=None):
+def _fit_spectra(spectra, e, primary, method, settings, prepare_fn=None, npars=None, *, excluded=None):
     """Last-axis batch wrapper. No pooling of model shapes between positions."""
     shape, length = spectra.shape[:-1], spectra.shape[-1]
     rows = spectra.size // length
-    bg = full_output((rows, length), np.nan)
-    support = full_output(bg.shape, False, bool)
-    pars = np.full((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
+    # Initialize and finalize each tile while its input is still hot. A whole
+    # mmap fill followed by separate validity and subtraction passes thrashes
+    # when the two float64 outputs exceed RAM.
+    bg, residual = empty_output((rows, length)), empty_output((rows, length))
+    support, valid = empty_output(bg.shape, bool), empty_output(bg.shape, bool)
+    overflow = False
+    pars = full_output((rows, npars if npars is not None else len(PARAMETERS[method])), np.nan)
     attempted = np.zeros(rows, bool)
     success = np.zeros(rows, bool); boundary = success.copy()
     r2 = np.full(rows, np.nan); mse = r2.copy()
     channels = np.zeros(rows, int)
-    window_counts = np.zeros((rows, len(primary)), int)
+    window_counts = full_output((rows, len(primary)), 0, int)
     reasons, numerical_warnings = ["no measured support"] * rows, set()
-    prepared = prepare_profile(e, primary, method, settings) if prepare_fn is None else None
+    prepared = prepare_profile(e, primary, method, settings, excluded=excluded) if prepare_fn is None else None
     fit = prepared.fit if prepared else prepare_fn(primary)
     start = 0
     for tile in _spectrum_tiles(spectra.shape):
@@ -110,23 +115,24 @@ def _fit_spectra(spectra, e, primary, method, settings, prepare_fn=None, npars=N
                 bg[i], pars[i] = result["background"], result["parameters"]
                 success[i], boundary[i] = True, result["boundary"]
                 r2[i], mse[i], channels[i] = result["r2"], result["mse"], result["fit_channels"]
+        bg[sl][~success[sl]] = np.nan
+        support[sl][~attempted[sl]] = False
+        np.isfinite(bg[sl], out=valid[sl])
+        difference = residual[sl]
+        with np.errstate(over="ignore", invalid="ignore"):
+            np.subtract(flat, bg[sl], out=difference)
+        infinite = np.isinf(difference)
+        overflow |= bool(infinite.any())
+        difference[infinite] = np.nan
         start = sl.stop
     primary_fit = dict(background=bg.reshape(spectra.shape),
-                       background_valid=np.isfinite(bg, out=empty_output(bg.shape, bool)).reshape(spectra.shape),
+                       background_valid=valid.reshape(spectra.shape),
                        parameters=pars.reshape(shape + (pars.shape[-1],)), success=success.reshape(shape),
                        boundary=boundary.reshape(shape), r2=r2.reshape(shape), mse=mse.reshape(shape),
                        fit_channels=channels.reshape(shape), fit_mask=support.reshape(spectra.shape),
                        window_channels=window_counts.reshape(shape + (len(primary),)),
                        failure_reason=np.array(reasons).reshape(shape), numerical_warnings=sorted(numerical_warnings))
-    with np.errstate(over="ignore", invalid="ignore"):
-        residual = np.subtract(spectra, primary_fit["background"], out=empty_output(spectra.shape))
-    overflow = False
-    for tile in _spectrum_tiles(spectra.shape):
-        difference = residual[tile]
-        infinite = np.isinf(difference)
-        overflow |= bool(infinite.any())
-        difference[infinite] = np.nan
-    return residual, dict(primary=primary_fit, attempted=attempted.reshape(shape), nonfinite_difference=overflow)
+    return residual.reshape(spectra.shape), dict(primary=primary_fit, attempted=attempted.reshape(shape), nonfinite_difference=overflow)
 
 
 def _diagnostic_warnings(info, label):
@@ -144,12 +150,15 @@ def _diagnostic_warnings(info, label):
     return warnings
 
 
-def compute_background(pkt, params, _ctx, *, method):
+def compute_background(pkt, params, _ctx, *, method, selection=None):
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不作为背景拟合输入")
-    primary, editor, selection_warnings = resolve_windows(pkt, params, positive_only=method == "power")
-    report = dict(version=VERSION, source=SOURCE, method=method, configured=False,
-                  parameter_order=PARAMETERS[method], physical_acceptance=False,
+    mixture = method == "power-mixture"
+    positive = mixture or method == "power"
+    primary, editor, selection_warnings = selection or resolve_windows(pkt, params, positive_only=positive)
+    report = dict(version="power-mixture-v1" if mixture else VERSION,
+                  source="workbench.kernels.power_mixture" if mixture else SOURCE, method=method, configured=False,
+                  parameter_order=list(PowerMixture.names) if mixture else PARAMETERS[method], physical_acceptance=False,
                   primary_windows_mev=primary)
     if primary is None:
         reason = editor.get("reason", "请选取主拟合区间")
@@ -164,12 +173,27 @@ def compute_background(pkt, params, _ctx, *, method):
     e = pkt.axis_values("E") * factor
     if len(e) < 2 or not np.isfinite(e).all() or not (np.all(np.diff(e) > 0) or np.all(np.diff(e) < 0)):
         raise ValueError("能轴须有限且严格单调，不能猜测或重置零点")
-    if method == "power" and any(lo <= 0 for lo, hi in primary):
+    if positive and any(lo <= 0 for lo, hi in primary):
         raise ValueError("ZLP Power 的拟合窗必须完全位于 E > 0")
-    settings = _settings(method, params)
+    excluded = editor.get('excluded') if selection is not None else None
+    options = dict(excluded=excluded)
+    if mixture:
+        steps = params["mixture_steps"]
+        if not isinstance(steps, (int, float)) or not 2 <= steps <= 100 or int(steps) != steps:
+            raise ValueError("组合迭代上限须为 2–100 的整数")
+        keys = ("energy_scale_mev", "min_window_channels", "extra_fit_channels")
+        checked = validate_settings("power", {k: params[k] for k in keys})
+        settings = {k: checked[k] for k in keys}
+        settings.update(mixture_steps=int(steps), powers=PowerMixture.powers)
+        profile = PowerMixture(e, primary, excluded, settings)
+        options.update(prepare_fn=lambda _: profile.fit, npars=len(profile.names))
+        if not profile.separated:
+            selection_warnings = [*selection_warnings, "非负幂律组合需要两个分开的正能背景窗"]
+    else:
+        settings = _settings(method, params)
     axis = pkt.axes.index("E")
-    moved = np.moveaxis(np.asarray(pkt.data, dtype=np.float64), axis, -1)
-    residual, main = _fit_spectra(moved, e, primary, method, settings)
+    moved = np.moveaxis(pkt.data, axis, -1)  # _fit_spectra promotes only the current tile
+    residual, main = _fit_spectra(moved, e, primary, method, settings, **options)
     residual = np.moveaxis(residual, -1, axis)
     for key in ("background", "background_valid", "fit_mask"):
         main["primary"][key] = np.moveaxis(main["primary"][key], -1, axis)
@@ -179,7 +203,7 @@ def compute_background(pkt, params, _ctx, *, method):
         curve = np.asarray(curve, dtype=np.float64)
         if curve.shape != e.shape:
             raise ValueError(f"附带谱 {label} 与 E 轴长度不匹配，不能保留未扣除旧谱")
-        new_series[label], series_info[label] = _fit_spectra(curve, e, primary, method, settings)
+        new_series[label], series_info[label] = _fit_spectra(curve, e, primary, method, settings, **options)
         warnings += _diagnostic_warnings(series_info[label], f"{label} · ")
     window_support = []
     for lo, hi in primary:
@@ -197,7 +221,7 @@ def compute_background(pkt, params, _ctx, *, method):
                   interpretation="Signed candidate residual, not proven phonon-only spectrum")
     return pkt.copy_with(data=residual, background=main["primary"]["background"], series=new_series,
                          meta={**pkt.meta, "toolbox_zlp": report, "window_editor": editor, "unavailable": not available},
-                         warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"{VERSION}:{method}"])
+                         warnings=list(dict.fromkeys(warnings)), provenance=pkt.provenance + [f"{report['version']}:{method}"])
 
 
 def render_background(pkt, params, _ctx):

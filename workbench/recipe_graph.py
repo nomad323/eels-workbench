@@ -5,6 +5,7 @@ from typing import Any
 
 from .block_spec import BLOCK_REGISTRY
 from .blocks import FIT_BLOCKS
+from .zlp_models import UNIFIED, clean_reference
 from .image_lines import PARTITION_BLOCKS
 from .kernels.npy_io import to_jsonable
 from .kernels.packet_grid import integer
@@ -61,6 +62,8 @@ def node_params(block_id, override_params):
         if block_id == "cross_branch_compare" and "ref_node_id" in override_params and "ref_node_ids" not in override_params:
             params["ref_node_ids"] = [override_params["ref_node_id"]] if override_params["ref_node_id"] else []
             params.pop("ref_node_id", None)
+    if block_id == UNIFIED:
+        clean_reference(params)
     if block_id in ("haadf_row_align", "frame_stack"):
         params.pop("trim_empty", None)  # retired; auto-trim is part of producing the node's grid
     if block_id == "zlp_energy_align":

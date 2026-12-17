@@ -15,6 +15,7 @@ from threading import RLock
 from .background_scope import MODE, OUTSIDE, RANGES, SEGMENTED, q_size, scoped_input, scoped_ranges, selected_q
 from .block_spec import BLOCK_REGISTRY, BlockResult
 from .blocks import FIT_BLOCKS
+from .zlp_models import UNIFIED, clean_reference, model_of
 from .forward import ForwardExecution
 from .recipe_graph import GraphNode, RETIRED_FIT_VIEW_PARAMS, dependencies, graph_order, node_params, parse_recipe
 from .fit_jobs import fit_checkpoint
@@ -28,6 +29,11 @@ from .spectrum_preview import preview_mode
 from .image_lines import LINE_BLOCKS, PARTITION_BLOCKS, PARTITION, fit_residual_guide, selected_axis, source_guides, zlp_search_guide
 from . import recipe_files, linked_output
 from .figure_data_export import DATA_FORMATS, figure_context
+
+
+def _vacuum_packet(item):
+    from .blocks.ingest_blocks import _compute_ingest
+    return _compute_ingest(None, BLOCK_REGISTRY['ingest_synchronized'].default_params(), {'paired_item': item})
 
 
 def _science_packet(packet, *, preserve_float32_output=False):
@@ -552,6 +558,8 @@ class WorkbenchEngine(ForwardExecution):
                     changed = True
                     node.params[key] = deepcopy(value)
                     heavy |= key not in specs or specs[key].tier == "heavy"
+            if node.block_id == UNIFIED:
+                clean_reference(node.params)
             self._topological_order()
             if self.manual_execution:
                 if changed:
@@ -668,6 +676,11 @@ class WorkbenchEngine(ForwardExecution):
         ranges = scoped_ranges(raw, params)
         if ranges == []:
             return {'primary': [], 'reason': '请先添加 q 选区'}
+        if block_id == UNIFIED:
+            from .zlp_selection import select_windows
+            source = scoped_input(raw, ranges) if params.get('window_mode') == 'auto' else raw
+            _, editor, _ = select_windows(source, params, diagnostics=False)
+            return {key: editor.get(key) for key in ('primary', 'reason', 'protected', 'quiet', 'upper')}
         primary = parse_windows(params.get('primary_windows'))
         mode = params.get('window_mode')
         if primary is not None:
@@ -734,9 +747,16 @@ class WorkbenchEngine(ForwardExecution):
             ranges = scoped_ranges(packet, params) if input_only and primary_windows is not None else None
             if ranges and selected_q(ranges, selected['q']) is None:
                 base['background_skipped'] = OUTSIDE
-            pooled_pearson = definition.block_id == "pearson_background" and raw.data.ndim > 1
+            model = model_of(node.block_id, params)
+            pooled_pearson = model == 'pearson' and raw.data.ndim > 1
             pool_label = 'q 选区内' if (ranges if input_only else packet.meta.get(RANGES)) else '上游'
+            per_q = (pooled_pearson and node.block_id == UNIFIED and params.get('pearson_by_q')
+                     and params.get('local_fit') != 'scale' and 'q' in raw.axes)
+            if per_q:
+                pool_label = '当前 q 的'
             scope_note = f'；Pearson 使用{pool_label}均谱拟合形状，再按当前位置缩放（与正式计算一致）' if pooled_pearson else ''
+            if pooled_pearson and params.get('local_fit', 'scale') != 'scale':
+                scope_note = f'；Pearson 使用{pool_label}均谱定形，再按当前位置有界拟合'
             base["fit_scope"] = "local_qe_map" if "eq_map" in base else "pooled_shape_local_scale" if pooled_pearson else "local_trace"
             base["note"] += scope_note
             # A paused full-grid packet may merely inherit another upstream fit's metadata.
@@ -762,21 +782,35 @@ class WorkbenchEngine(ForwardExecution):
                    "node_packets": dict(self.cached_packets), "input_ids": self._dependencies(node)}
             # Reuse the already reviewed/prepared vacuum template, not a new
             # full-cube alignment/aggregation on every pointer event.
-            if node.block_id == "zlp_vacuum":
-                template = packet.meta.get("toolbox_zlp", {}).get("template", {})
+            vacuum_item = None
+            if model == 'vacuum':
+                template = {} if input_only else packet.meta.get("toolbox_zlp", {}).get("template", {})
                 if "energy_mev" in template and "shape" in template:
                     e = np.asarray(template["energy_mev"])
                     ctx["vacuum_packet"] = DataPacket(sample_id=template.get("sample_id", "vacuum-preview"), axes=["E"],
                         data=np.asarray(template["shape"]), coords={"E": AxisCoord(float(e[1]-e[0]), float(e[0]), "meV")},
                         meta={"zlp_axis_rezeroed": True})
                     params.update(ref_node_id="", template_align=False)
+                elif not params.get('ref_node_id') and params.get('vacuum_dataset_key'):
+                    vacuum_item = self.datasets.get(params['vacuum_dataset_key'])
         # Fit only the necessary 1D inputs outside the graph lock. Pooled Pearson
         # must use the same pooled shape/local scale as its formal full-packet fit.
         # No official params, caches, science arrays or descendants are changed.
         # The local trace already represents one selected q; it has no q axis.
+        # Drag previews contain only the cursor trace, never a comparison of q averages.
+        ctx['local_fit_preview'] = True
         params.update(primary_windows=primary_windows or "", window_mode="manual", **{MODE: 'all'})
         try:
-            if pooled_pearson:
+            if vacuum_item is not None:
+                ctx['vacuum_packet'] = _vacuum_packet(vacuum_item)
+            if pooled_pearson and node.block_id == UNIFIED:
+                if per_q:
+                    from .zlp_q_profiles import q_slice
+                    ctx.update(preview_source=q_slice(raw, raw_selected['q']))
+                else:
+                    ctx.update(preview_source=scoped_input(raw, ranges), preview_pool=pooled)
+                output = definition.compute_fn(trace, params, ctx)
+            elif pooled_pearson:
                 from .blocks.spectral_blocks import _preview_pearson_bg
                 output = _preview_pearson_bg(scoped_input(raw, ranges), trace, params, pooled=pooled)
             else:
@@ -878,13 +912,11 @@ class WorkbenchEngine(ForwardExecution):
         if node.block_id == "ingest_zlp_reference":
             from .blocks.ingest_blocks import _compute_ingest
             ctx["source_packet"] = _compute_ingest(None, node.params, ctx)
-        if node.block_id == "zlp_vacuum" and not node.params.get("ref_node_id") and node.params.get("vacuum_dataset_key"):
-            from .blocks.ingest_blocks import _compute_ingest
+        if model_of(node.block_id, node.params) == 'vacuum' and not node.params.get("ref_node_id") and node.params.get("vacuum_dataset_key"):
             key = node.params["vacuum_dataset_key"]
             if key not in self.datasets:
                 raise ValueError(f"真空数据源尚未导入: {key}")
-            ctx["vacuum_packet"] = _compute_ingest(None, BLOCK_REGISTRY["ingest_synchronized"].default_params(),
-                                                   {"paired_item": self.datasets[key]})
+            ctx["vacuum_packet"] = _vacuum_packet(self.datasets[key])
         # Only reviewed numerical paths opt in to tile-local promotion. For
         # wider-than-double floats the original finite domain is that of the cast.
         if parent is not None and not defn.is_root and node.block_id != 'export_sink':
@@ -961,7 +993,7 @@ class WorkbenchEngine(ForwardExecution):
                 return '请先为此独立起点应用导入数据'
             key = node.params.get('dataset_key')
             return f'固定起点数据源尚未导入: {key}' if key and key not in self.datasets else ''
-        if node.block_id == 'zlp_vacuum' and not node.params.get('ref_node_id'):
+        if model_of(node.block_id, node.params) == 'vacuum' and not node.params.get('ref_node_id'):
             key = node.params.get('vacuum_dataset_key')
             if key and key not in self.datasets:
                 return f'真空数据源尚未导入: {key}'
@@ -1150,7 +1182,7 @@ class WorkbenchEngine(ForwardExecution):
                     (node.block_id != "zlp_energy_align" or
                      (self.cached_packets[c["value"]].meta.get("source_role") == "alignment_reference" and
                       not self.cached_packets[c["value"]].meta.get("zlp_axis_rezeroed"))) and
-                    (node.block_id != "zlp_vacuum" or self.cached_packets[c["value"]].meta.get("source_role") != "alignment_reference")]
+                    (node.block_id not in ("zlp_vacuum", UNIFIED) or self.cached_packets[c["value"]].meta.get("source_role") != "alignment_reference")]
                 if self.manual_execution:
                     # Pending inputs have no verified axes yet. Keep authored references visible.
                     offered = {c['value'] for c in spec['options']}

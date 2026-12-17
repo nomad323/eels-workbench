@@ -66,35 +66,42 @@ def strict_axis_sum(
 
 # --- Pearson VII + Bounded Soft-L1 Solver ---
 
-def pearson(e: np.ndarray, p: np.ndarray, unit: float) -> np.ndarray:
+def pearson(e: np.ndarray, p: np.ndarray, unit: float, beta=2.) -> np.ndarray:
     amp = np.exp(p[0])
     center = p[1] * unit
     width = np.exp(p[2]) * unit
     m = np.exp(p[3])
     ratio = np.exp(p[4]) if len(p) > 4 else 1.0
     w = np.where(e > center, width * ratio, width)
+    if beta != 2.:
+        return amp * (1. + np.expm1(np.log(2.) / m) * np.abs(2. * (e - center) / w) ** beta) ** (-m)
     return amp * (1.0 + 4.0 * np.expm1(np.log(2.0) / m) * ((e - center) / w) ** 2) ** (-m)
 
 
-def pearson_jacobian(e: np.ndarray, p: np.ndarray, unit: float) -> np.ndarray:
+def pearson_jacobian(e: np.ndarray, p: np.ndarray, unit: float, beta=2.) -> np.ndarray:
     e = np.asarray(e, dtype=np.float64)
-    g = pearson(e, p, unit)
+    g = pearson(e, p, unit, beta)
     m = np.exp(p[3])
     width = np.exp(p[2]) * unit
-    right = e > p[1] * unit
+    center = p[1] * unit
+    right = e > center
     ratio = np.exp(p[4]) if len(p) > 4 else 1.0
     w = width * np.where(right, ratio, 1.0)
-    z = (e - p[1] * unit) / w
+    z = (e - center) / w
     h = np.log(2.0) / m
     t = np.expm1(h)
-    q = 1.0 + 4.0 * t * z * z
-    dw = 8.0 * m * t * z * z / q
-    columns = [
-        np.ones_like(e),
-        8.0 * m * t * z / (w * q) * unit,
-        dw,
-        -m * np.log(q) + 4.0 * m * z * z * h * np.exp(h) / q,
-    ]
+    if beta == 2.:
+        q = 1.0 + 4.0 * t * z * z
+        dw = 8.0 * m * t * z * z / q
+        dc = 8.0 * m * t * z / (w * q) * unit
+        dm = -m * np.log(q) + 4.0 * m * z * z * h * np.exp(h) / q
+    else:
+        power = np.abs(2 * z) ** beta
+        q = 1. + t * power
+        dw = beta * m * t * power / q
+        dc = np.divide(dw * unit, e - center, out=np.zeros_like(dw), where=e != center)
+        dm = -m * np.log(q) + m * power * h * np.exp(h) / q
+    columns = [np.ones_like(e), dc, dw, dm]
     if len(p) > 4:
         columns.append(dw * right)
     return np.stack(columns, axis=-1) * g[..., None]
@@ -181,23 +188,33 @@ def fit_pearson_background_1d(
     fit_windows: list[tuple[float, float]],
     asymmetric: bool = True,
     neg_penalty: float = 4.0,
+    *,
+    excluded=None,
+    beta=2.,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Fit Pearson VII ZLP/elastic tail over one or two sideband windows on 1D or pooled spectrum."""
+    """Fit Pearson VII; excluded channels cannot influence the seed or constant floor."""
     e = np.asarray(e, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
+    if not 2 <= beta <= 8:
+        raise ValueError("平顶指数须在 2–8 之间")
     use = np.zeros(len(e), dtype=bool)
     for lo_w, hi_w in fit_windows:
         use |= (e >= lo_w) & (e <= hi_w)
-    use &= np.isfinite(y)
+    support = np.isfinite(y)
+    if excluded is not None:
+        support &= ~excluded
+    use &= support
     if np.count_nonzero(use) < 6:
         raise ValueError("Need at least 6 finite channels inside Pearson fit windows")
 
-    de = float(np.median(np.diff(e)))
+    steps = np.diff(e)
+    if not np.isfinite(e).all() or not (np.all(steps > 0) or np.all(steps < 0)):
+        raise ValueError("Pearson 拟合需要有限、严格单调的能量轴")
+    de = float(np.median(np.abs(steps)))
     unit = max(de, 1e-3)
-    finite_y = np.where(np.isfinite(y), y, -np.inf)
-    peak_idx = int(np.argmax(finite_y))
+    peak_idx = int(np.argmax(np.where(support, y, -np.inf)))
     c0 = float(e[peak_idx])
-    baseline = float(np.nanpercentile(y[np.isfinite(y)], 5))
+    baseline = float(np.nanpercentile(y[support], 5))
     peak_amp = max(float(y[peak_idx] - baseline), 1.0)
     fwhm_est = max(4.0 * de, float(np.ptp(e)) * 0.03)
 
@@ -211,23 +228,27 @@ def fit_pearson_background_1d(
     sigma = np.sqrt(np.maximum(np.abs(yy), 1.0))
 
     def fun(p):
-        pred = baseline + pearson(xx, p, unit)
+        pred = baseline + pearson(xx, p, unit, beta)
         res = (pred - yy) / sigma
         return res * np.where(pred > yy, neg_penalty, 1.0)
 
     def jac(p):
-        pred = baseline + pearson(xx, p, unit)
-        raw = pearson_jacobian(xx, p, unit)
+        pred = baseline + pearson(xx, p, unit, beta)
+        raw = pearson_jacobian(xx, p, unit, beta)
         factor = np.where(pred > yy, neg_penalty, 1.0) / sigma
         return raw * factor[:, None]
 
     best_p, info = bounded_robust(fun, p0, lo, hi, iterations=600, jac=jac)
-    bg = baseline + pearson(e, best_p, unit)
+    bg = baseline + pearson(e, best_p, unit, beta)
+    bg[~np.isfinite(y)] = np.nan
     residual = y - bg
     info.update(
         center=float(best_p[1] * unit),
         fwhm_left=float(np.exp(best_p[2]) * unit),
+        fwhm_right=float(np.exp(best_p[2] + (best_p[4] if asymmetric else 0.)) * unit),
+        at_bound=bool(np.any((best_p == lo) | (best_p == hi))),
         shape_m=float(np.exp(best_p[3])),
+        peak_height=float(np.exp(best_p[0])), beta=float(beta),
         baseline=baseline,
     )
     return bg, residual, info

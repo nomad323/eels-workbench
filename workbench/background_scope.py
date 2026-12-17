@@ -81,10 +81,10 @@ def scoped_input(pkt, ranges):
 
 def _scoped_fit(compute, pkt, params, ctx):
     mode = params.get(MODE, 'all')
-    if mode == SEGMENTED or RANGES in pkt.meta:
+    if mode == SEGMENTED or RANGES in pkt.meta or 'zlp_fit' in pkt.meta:
         # Scoped diagnostics index the compact q grid, never an upstream fit grid.
         pkt = pkt.copy_with(meta={k: v for k, v in pkt.meta.items()
-                                  if k not in (RANGES, 'toolbox_zlp', 'pl_info', 'pearson_raw_1d', 'window_editor')})
+                                  if k not in (RANGES, 'toolbox_zlp', 'pl_info', 'pearson_raw_1d', 'window_editor', 'zlp_fit')})
     ranges = scoped_ranges(pkt, params)
     if ranges is None:
         return compute(pkt, params, ctx)

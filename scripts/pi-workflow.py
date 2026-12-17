@@ -63,13 +63,13 @@ def main():
         import sys
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root))
-        from workbench.blocks import load_builtin_blocks
+        from workbench.blocks import catalog_blocks, load_builtin_blocks
         from workbench.pi_bridge import load_persisted_custom_blocks
         from workbench.block_spec import BLOCK_REGISTRY
         load_builtin_blocks()
         load_persisted_custom_blocks(root)
         if a.action == 'blocks':
-            result = BLOCK_REGISTRY[a.block].to_catalog_item() if a.block else {k:b.summary for k,b in BLOCK_REGISTRY.items()}
+            result = BLOCK_REGISTRY[a.block].to_catalog_item() if a.block else {b.block_id:b.summary for b in catalog_blocks()}
         else:
             from workbench.backend_job import run_job
             result = run_job(a.job)

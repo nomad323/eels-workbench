@@ -277,6 +277,13 @@ select:focus, input[type="text"]:focus, textarea:focus {
 .params-box { display: flex; flex-direction: column; gap: 6px; }
 .param-row { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .param-note { color: var(--text-secondary); font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
+.fit-section-title { font-size: 11px; font-weight: 650; margin-top: 5px; padding-top: 7px; border-top: 1px solid var(--border-light); }
+.param-row[data-region] { border-left: 3px solid #ea850b; padding-left: 6px; }
+.param-row[data-region="quiet_windows"] { border-color: #059669; }
+.param-row[data-region="upper_windows"] { border-color: #9333ea; }
+.interval-add + .interval-add { margin-left: 5px; }
+.interval-add[aria-pressed=true] { color: #fff; background: #334155; }
+.local-spectrum-plot.region-brush, .local-spectrum-plot.region-brush * { cursor: crosshair; }
 .interval-rows { display: flex; flex-direction: column; gap: 4px; }
 .interval-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 22px; gap: 3px; align-items: center; }
 .interval-number { width: 100%; min-width: 0; min-height: 28px; padding: 2px 3px; font: 11px var(--font-mono); appearance: textfield; }

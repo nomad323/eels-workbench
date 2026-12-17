@@ -48,5 +48,5 @@ def transformed_meta(pkt):
     # Keep calibration origins (used to map HAADF coordinates), source role and
     # energy-zero flags; do not pass stale grid arrays/means to downstream tools.
     excluded = ("partition_", "zlp_shift", "zlp_valid", "zlp_good", "zlp_binding",
-                "before_mean", "zlp_after_mean", "aligned_", "row_shifts", "area_mask", "window_editor")
+                "before_mean", "zlp_after_mean", "aligned_", "row_shifts", "area_mask", "window_editor", "zlp_fit", "toolbox_zlp")
     return {key: value for key, value in pkt.meta.items() if not key.startswith(excluded)}

@@ -151,8 +151,8 @@ class ToolboxPacketTests(unittest.TestCase):
                              ("exppoly3", "zlp_exppoly3"), ("exppoly4", "zlp_exppoly4"),
                              ("ZLP Power", "zlp_power"), ("双指数", "zlp_exp2")]:
             recipe = compose_workflow_for_goal(request)
-            self.assertEqual(recipe["nodes"][-1]["block_id"], bid)
-            self.assertEqual(recipe["nodes"][-1]["params"], {})
+            self.assertEqual(recipe["nodes"][-1]["block_id"], "zlp_fit")
+            self.assertEqual(recipe["nodes"][-1]["params"], {"fit_model": bid[4:].replace("_", "-")})
 
     def test_named_energy_axes_1d_through_4d_companions_masks_and_input_are_preserved(self):
         base, params = packet_for()

@@ -205,18 +205,18 @@ def _scale_pearson_background(values, bg_1d, fit_mask):
     return out
 
 
-def _preview_pearson_bg(raw, trace, params, pooled=None):
+def _preview_pearson_bg(raw, trace, params, pooled=None, *, selection=None):
     """Fit the formal pooled shape, but scale only the selected trace.
 
     A 1D input keeps the original unscaled 1D fit. No full background/residual
     cube is allocated and no scientific packet or descendant is modified.
     """
     if raw.data.ndim == 1:
-        return _compute_pearson_bg(trace, params, {})
+        return _compute_pearson_bg(trace, params, {}, selection=selection)
     if pooled is None:
         axes = tuple(i for i, a in enumerate(raw.axes) if a != "E")
-        pooled = reduce_array(raw.data, axes, 'nanmean')
-    model = _compute_pearson_bg(trace.copy_with(data=pooled), params, {})
+        pooled = reduce_array(raw.data, axes, 'mean_valid' if selection is not None else 'nanmean')
+    model = _compute_pearson_bg(trace.copy_with(data=pooled), params, {}, selection=selection)
     if model.meta.get("unavailable"):
         return model.copy_with(data=trace.data, background=None)
     energy = trace.axis_values("E")
@@ -227,7 +227,7 @@ def _preview_pearson_bg(raw, trace, params, pooled=None):
     return model.copy_with(data=trace.data - background, background=background)
 
 
-def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any]) -> DataPacket:
+def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, Any], *, selection=None) -> DataPacket:
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不参与背景拟合")
     e_vals = pkt.axis_values("E")
@@ -236,11 +236,11 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     w1_hi = float(e_vals[0] + float(params.get("left_win_hi_pct", 22.0)) / 100.0 * span)
     w2_lo = float(e_vals[0] + float(params.get("right_win_lo_pct", 68.0)) / 100.0 * span)
     w2_hi = float(e_vals[0] + float(params.get("right_win_hi_pct", 92.0)) / 100.0 * span)
-    windows = [(w1_lo, max(w1_lo + 1e-6, w1_hi)), (w2_lo, max(w2_lo + 1e-6, w2_hi))]
+    windows = [tuple(sorted(pair)) for pair in ((w1_lo, w1_hi), (w2_lo, w2_hi))]
     editor, notes = None, []
     if params.get("window_mode", "legacy") != "legacy":
         from ..fit_windows import resolve_windows
-        primary, editor, notes = resolve_windows(pkt, params)
+        primary, editor, notes = selection or resolve_windows(pkt, params)
         if primary is None:
             reason = editor.get("reason", "请在积分谱选择主拟合区间")
             return pkt.copy_with(series={}, meta={**pkt.meta, "unavailable": True, "window_editor": editor}, warnings=pkt.warnings + [reason])
@@ -250,14 +250,28 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     neg_penalty = float(params.get("neg_penalty", 4.0))
 
     sp = tuple(i for i, a in enumerate(pkt.axes) if a != "E")
-    y_pool = reduce_array(pkt.data, sp, 'nanmean') if sp else pkt.data
-    bg_1d, res_1d, info = fit_pearson_background_1d(
-        e_vals,
-        y_pool,
-        windows,
-        asymmetric=asymmetric,
-        neg_penalty=neg_penalty,
-    )
+    if sp and selection is not None:
+        y_pool = editor['y']
+    else:
+        y_pool = reduce_array(pkt.data, sp, 'nanmean') if sp else np.asarray(pkt.data, dtype=np.float64)
+    shape = params.get('peak_shape', 'classic') if selection is not None else 'classic'
+    if shape not in ('classic', 'flat', 'auto'):
+        raise ValueError('未知 Pearson 峰形')
+    beta = params.get('flat_beta', 4.) if shape != 'classic' else 2.
+
+    def solve(exponent):
+        return fit_pearson_background_1d(
+            e_vals, y_pool, windows, asymmetric=asymmetric, neg_penalty=neg_penalty,
+            excluded=editor.get('excluded') if selection is not None else None, beta=exponent)
+
+    bg_1d, res_1d, info = solve(beta if shape == 'flat' else 2.)
+    if shape == 'auto' and beta != 2.:
+        # Equal parameter counts, same anchors, fixed exponents. No signal-band selection.
+        alternative = solve(beta)
+        scores = (info['objective'], alternative[2]['objective'])
+        if alternative[2]['converged'] and (not info['converged'] or scores[1] < scores[0]):
+            bg_1d, res_1d, info = alternative
+        info['shape_objectives'] = scores
 
     fit_mask = np.zeros(len(e_vals), bool)
     for lo, hi in windows:
@@ -286,6 +300,10 @@ def _compute_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str,
     )
     if editor is not None:
         meta["window_editor"] = editor
+    if not info["converged"]:
+        notes.append(f"Pearson 求解未收敛（{info['stop_reason']}），仅供复核。")
+    if info["at_bound"]:
+        notes.append("Pearson 参数触及边界，请检查能量范围和模型适用性。")
     meta["unavailable"] = not has_finite(res_full)
     return pkt.copy_with(
         data=res_full, series=series,
@@ -307,12 +325,13 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
     weight_mode = str(params.get("weight_mode", "none"))
     norm_mode = str(params.get("norm_mode", "asinh"))
 
+    name = 'Pearson VII' if info.get('beta', 2) == 2 else f"广义平顶 β={info['beta']:g}"
     figs = [
         make_spectra_figure(
             e_vals,
-            {"原始谱": raw_1d, "Pearson VII 弹性包络": bg_1d},
+            {"原始谱": raw_1d, f"{name} 弹性包络": bg_1d},
             slot_id="pearson_envelope_fit",
-            title=f"Pearson VII 弹性尾包络拟合 ({pkt.sample_id})",
+            title=f"{name} 弹性尾包络拟合 ({pkt.sample_id})",
             e_range=display_range(pkt, params),
             e_label=pkt.axis_label("E"),
             shaded_windows=[(w[0], w[1], "#3B82F6") for w in wins],
@@ -357,7 +376,7 @@ def _render_pearson_bg(pkt: DataPacket, params: dict[str, Any], _ctx: dict[str, 
 
     metrics = {
         "求解器收敛": "是" if info.get("converged") else info.get("stop_reason", ""),
-        "拟合半高宽": f"{info.get('fwhm_left', 0.0):.3g}",
+        "左/右侧宽度参数": f"{info['fwhm_left']:.3g} / {info['fwhm_right']:.3g}",
         "Pearson 指数 m": round(float(info.get("shape_m", 2.0)), 3),
     }
     return figs, metrics, "needs_review" if pkt.warnings else "ok", "; ".join(pkt.warnings)

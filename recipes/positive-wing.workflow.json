@@ -1,0 +1,46 @@
+{
+  "schema": "eels-scratch-workflow-v1",
+  "name": "振动 EELS · 正能翼与 q 顺序复核（推荐）",
+  "description": "实测已校零的 q–E 计数。先核对校零、覆盖和核心选段，再填两段正能锚窗；不自动对齐或借用样品窗口。",
+  "nodes": [
+    {
+      "node_id": "src",
+      "block_id": "ingest_synchronized",
+      "parent_id": null,
+      "params": {
+        "rows": "all"
+      }
+    },
+    {
+      "node_id": "band",
+      "block_id": "q_core_band",
+      "parent_id": "src",
+      "params": {
+        "verified_zero": false,
+        "keep_q": true,
+        "core_half_mev": 5,
+        "core_fraction": 0.25,
+        "support_mev": 140,
+        "parts": 1,
+        "part": 0
+      }
+    },
+    {
+      "node_id": "wing",
+      "block_id": "zlp_fit",
+      "parent_id": "band",
+      "params": {
+        "fit_model": "power",
+        "power_mode": "mixture",
+        "refine": false,
+        "window_mode": "manual",
+        "primary_windows": "",
+        "wing_review": true
+      },
+      "checked_figures": {
+        "linked_residual": 1,
+        "wing_orders": 2
+      }
+    }
+  ]
+}

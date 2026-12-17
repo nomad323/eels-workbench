@@ -158,6 +158,40 @@ class WorkflowHTTPTests(unittest.TestCase):
                 self.assertFalse(node['fit_waiting'] or node['fit_input_only'] or node['pending'])
                 self.assertEqual(node['window_editor']['primary'], auto)
 
+    def test_unified_vacuum_initial_preview_refinement_and_model_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            e = np.arange(-80.,81.)
+            y = 1250. / (1 + (e/4.)**2)
+            for acq, curve in [(851,y), (852, 3*y + 15.*np.exp(-.5*((e-25)/3)**2))]:
+                stem = folder / f'Sequence Synchronized EELS {acq}'
+                np.save(stem.with_suffix('.npy'), curve)
+                stem.with_suffix('.json').write_text(json.dumps({'spatial_calibrations': [
+                    {'offset':-80., 'scale':1., 'units':'meV'}]}))
+            graph = WorkbenchEngine(directory, manual_execution=True)
+            items = {item.acq_id:item for item in scan_synchronized_directory(folder)}
+            graph.register_datasets(items.values())
+            root = graph.add_root_block(item=items['852'], apply_import=True)
+            with patch.object(self.module, 'engine', graph):
+                windows = [[-60,60]]
+                params = dict(fit_model='vacuum', vacuum_dataset_key=items['851'].group_key, refine=True,
+                              protect_windows=[[13,37]], primary_windows=windows)
+                added = self.request('/api/nodes', {'parent_id':root.node_id, 'block_id':'zlp_fit', 'params':params})
+                nid = added['added_node_id']
+                path = '/api/nodes/' + nid
+                self.assertEqual(self.request(path + '/fit-windows')['protected'], [[13,37]])
+                draft = self.request(path + '/spectrum', {'indices':{}, 'primary_windows':windows})
+                self.assertNotIn(nid,graph.cached_packets)
+                ready = self.request(path + '/execute', {})
+                active = next(n for n in ready['state']['nodes'] if n['node_id']==nid)
+                self.assertFalse(active['unavailable'])
+                self.assertEqual(active['window_editor']['protected'], [[13,37]])
+                result = graph.cached_packets[nid]
+                np.testing.assert_allclose(np.asarray(draft['curves']['拟合谱'],float), result.background)
+                self.assertAlmostEqual(result.data[105],15.,places=2)
+                self.request(path + '/params', {'params':{'fit_model':'exppoly3'}}, method='PATCH')
+                self.assertFalse(graph.nodes[nid].params['vacuum_dataset_key'])
+
     def test_live_fit_pause_cancel_and_atomic_publication(self):
         from concurrent.futures import ThreadPoolExecutor
         from workbench.block_spec import BLOCK_REGISTRY
@@ -1450,9 +1484,8 @@ class WorkflowHTTPTests(unittest.TestCase):
         self.assertEqual([f["slot_id"] for f in restored["figures"]], ["aligned_haadf_clean", "haadf_shift_trace"])
         catalog = self.request(f"/api/catalog/{areas[0]['node_id']}")
         groups = {block["block_id"]: (block["category"], block["category_label"]) for block in catalog["blocks"]}
-        self.assertEqual(groups["pearson_background"], ("zlp", "背底扣除"))
-        for bid in ("zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4", "zlp_power", "zlp_exp2"):
-            self.assertEqual(groups[bid], ("zlp", "背底扣除"))
+        self.assertEqual(groups["zlp_fit"], ("zlp", "背底扣除"))
+        self.assertEqual([k for k, (category, _) in groups.items() if category == 'zlp'], ['zlp_fit'])
         self.assertEqual(groups["fourier_kk_transform"], ("physics", "物理量计算"))
         self.assertEqual(groups["powerlaw_background"], ("spectral", "背底扣除"))
         self.assertNotIn("export_sink", [block["block_id"] for block in catalog["blocks"]])

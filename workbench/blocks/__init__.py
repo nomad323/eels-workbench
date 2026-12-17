@@ -6,14 +6,21 @@ from importlib import import_module
 # raw-input retention, fit/residual previews and whole-field fit exports.
 _SCRATCH = (
     "frame_stack", "spatial_crop", "spatial_pooling", "eels_image_clip", "eels_image_partition",
-    "q_balance_scan", "spectrum_stitch", "logratio_thickness", "spectrum_normalize",
+    "q_core_band", "q_balance_scan", "spectrum_stitch", "logratio_thickness", "spectrum_normalize",
     "partition_area", "export_sink", "ingest_zlp_reference",
 )
 _SCRATCH_FITS = (
-    "zlp_vacuum", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4",
+    "zlp_fit", "zlp_vacuum", "zlp_toolbox_pearson", "zlp_exppoly2", "zlp_exppoly3", "zlp_exppoly4",
     "zlp_power", "zlp_exp2",
 )
 FIT_BLOCKS = frozenset(("powerlaw_background", "pearson_background", *_SCRATCH_FITS))
+
+
+def catalog_blocks():
+    """Keep old identifiers for replay, but offer only the unified ZLP block."""
+    from ..block_spec import BLOCK_REGISTRY
+    from ..zlp_models import LEGACY
+    return (block for key, block in BLOCK_REGISTRY.items() if key not in LEGACY)
 
 
 @cache

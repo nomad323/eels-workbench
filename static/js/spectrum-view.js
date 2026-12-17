@@ -340,6 +340,8 @@
     let measured, fromFitStart = cropToFitStart(node);
     // Use the published candidate, not a draft or the local point's fit status.
     let automaticWindows = node.window_editor?.mode === 'auto' ? clone(node.window_editor.primary) : [];
+    let regions = node.window_editor || {};
+    const colors = {protect_windows:'#ea850b', quiet_windows:'#059669', upper_windows:'#9333ea'};
     function prepareAxes() {
       if (data.eq_map) { rawCrop.hidden = true; return; }
       measured = extent(data.x);
@@ -552,7 +554,9 @@
     function insertFitRange() {
       if (addFit.hidden || !box.dataset.zoom) return;
       const [lo,hi] = plotSpan(rawState);
-      const min = node.block_id === 'zlp_power' || node.block_id === 'powerlaw_background' ? Number.MIN_VALUE : measured[0];
+      const positiveOnly = node.block_id === 'zlp_power' || node.block_id === 'powerlaw_background' ||
+        (node.block_id === 'zlp_fit' && node.params_values?.fit_model === 'power');
+      const min = positiveOnly ? Number.MIN_VALUE : measured[0];
       const visible = intersect(displayRanges(rawState), Math.max(lo, measured[0], min), Math.min(hi, measured[1]));
       const room = widest(visible.flatMap(pair => gaps(pair, windows))) || widest(visible);
       if (!room) return;
@@ -748,6 +752,18 @@
           text(spectrum,px(a)+4,28,`${bounds.join('–')} ${unit}`,{'text-anchor':'start',class:'fit-window-label'});
         }
       }
+      // A window drag leaves auto mode. The backend uses only explicit
+      // protection in the draft, not the previous automatic suggestions.
+      const protection = draftWindows !== null && node.block_id === 'zlp_fit'
+        ? FitWindowUI.parse(node.params_values?.protect_windows) : regions.protected;
+      for (const [kind, areas] of [['protect_windows', protection], ['quiet_windows', regions.quiet], ['upper_windows', regions.upper]]) {
+        for (const [left, right] of areas || []) {
+          const a = Math.max(lo, left), b = Math.min(hi, right);
+          if (b <= a) continue;
+          windowLayer.appendChild(sv('rect', {x:px(a), y:rawTop, width:px(b)-px(a), height:rawBottom-rawTop,
+            'data-region':kind, fill:colors[kind], 'fill-opacity':.22, stroke:colors[kind], 'pointer-events':'none'}));
+        }
+      }
       const extrapolated = data.extrapolated?.some(Boolean);
       for(const [name,color] of [['原始谱','#1d4ed8'],['拟合谱','#c2410c'],['残差','#0f766e']]){
         if(!Object.hasOwn(curves,name) || (name==='残差' && !residualValues.length) || (name==='拟合谱' && !hasFit))continue;
@@ -777,6 +793,47 @@
     }
     const channelStep = () => data.display?.channel_step || Math.abs(data.x[1] - data.x[0]);
     const energy = (x, view) => { const [a,b] = plotSpan(view); return a+(x-48)/570*(b-a); };
+    // One-shot annotation. Do not send provisional brush coordinates to the fit worker.
+    let cancelBrush;
+    box.pickRegion = (button, kind, commit) => {
+      const active = button.getAttribute('aria-pressed') === 'true';
+      cancelBrush?.();
+      if (active || !data || !drawnAxes.get(spectrum)) return;
+      const controller = new AbortController(), options = {capture:true, signal:controller.signal};
+      const band = sv('rect', {y:rawTop, height:rawBottom-rawTop, 'pointer-events':'none', fill:colors[kind], opacity:.35});
+      let start, pointer;
+      button.setAttribute('aria-pressed','true'); button.textContent = '拖选原谱 · 取消';
+      spectrum.classList.add('region-brush');
+      cancelBrush = () => {
+        controller.abort(); band.remove(); spectrum.classList.remove('region-brush');
+        button.setAttribute('aria-pressed','false'); button.textContent = '图上框选'; cancelBrush = null;
+      };
+      spectrum.addEventListener('pointerdown', event => {
+        const p = point(event,spectrum);
+        if (event.button || !event.isPrimary || !inFrame(p)) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        pointer = event.pointerId; start = p.x;
+        spectrum.setPointerCapture(pointer); spectrum.append(band);
+      }, options);
+      const endX = event => Math.min(618,Math.max(48,point(event,spectrum).x));
+      spectrum.addEventListener('pointermove', event => {
+        if (pointer !== event.pointerId) return;
+        const x = endX(event);
+        band.setAttribute('x',Math.min(x,start)); band.setAttribute('width',Math.abs(x-start));
+      }, options);
+      spectrum.addEventListener('pointerup', event => {
+        if (pointer !== event.pointerId) return;
+        const x = endX(event);
+        cancelBrush();
+        if (Math.abs(x-start) > 2) commit([energy(start,rawState),energy(x,rawState)].sort((a,b)=>a-b));
+      }, options);
+      for (const type of ['pointercancel','lostpointercapture']) spectrum.addEventListener(type, cancelBrush, options);
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+          event.stopImmediatePropagation(); cancelBrush();
+        }
+      }, options);
+    };
     function rangeBounds(ranges, index, display) {
       const [a,b] = ranges[index];
       return [display ? ranges[index-1]?.[1] ?? measured[0] : Math.min(measured[0],a),
@@ -856,6 +913,7 @@
         if (!response.ok) throw Error(candidate.detail || response.statusText);
         if (!box.isConnected || draftWindows !== null) return;
         candidateNote = candidate.reason || '';
+        regions = candidate;
         windows = clone(candidate.primary); drawSpectrum(); onCandidates(clone(windows));
       } catch (error) {
         if (error.name === 'AbortError' || !box.isConnected || draftWindows !== null) return;
@@ -925,6 +983,7 @@
     }
     function reload(delay = 0) { clearTimeout(timer); pointPending = false; ++sequence; scheduleTrace(delay); }
     box.updateNode = (updated, keepWindows = false) => {
+      regions = updated.window_editor || {};
       fromFitStart = cropToFitStart(updated);
       automaticWindows = updated.window_editor?.mode === 'auto' ? clone(updated.window_editor.primary) : [];
       if (!drag && !keepWindows) windows = clone(updated.window_editor?.primary);
@@ -965,7 +1024,7 @@
     }
     box.addEventListener('measure-export',scheduleSizes);
     box.exportIndices = () => data?.indices || {};
-    box.dispose = () => { candidateRequest?.abort(); clearTimeout(sizeTimer); sizeController?.abort(); endPoint(); clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
+    box.dispose = () => { cancelBrush?.(); candidateRequest?.abort(); clearTimeout(sizeTimer); sizeController?.abort(); endPoint(); clearTimeout(timer); ++sequence; pointPending=false; controller?.abort(); };
     // Scheduled after the card is attached; detached cards cannot issue requests.
     resetResidualPane(fitView, '正在读取局部谱…');
     reload(); return box;

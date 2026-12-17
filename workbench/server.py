@@ -20,7 +20,7 @@ from .block_spec import (
     BLOCK_REGISTRY,
     validate_and_load_custom_block,
 )
-from .blocks import load_builtin_blocks
+from .blocks import catalog_blocks, load_builtin_blocks
 from .engine import WorkbenchEngine
 from .fit_jobs import FitCancelled, FitJobs
 from .exporter import (
@@ -486,7 +486,7 @@ def api_catalog_for_node(parent_id: str) -> dict[str, Any]:
     pkt = engine.cached_packets.get(parent_id)
     items = [
         defn.to_catalog_item(pkt)
-        for defn in BLOCK_REGISTRY.values()
+        for defn in catalog_blocks()
         if not defn.is_root and defn.block_id not in ("spatial_crop", "partition_area", "export_sink") and engine.nodes[parent_id].block_id != "export_sink"
     ]
     if engine.manual_execution and (parent_id in engine.dirty_nodes or pkt is None or pkt.meta.get("unavailable")):

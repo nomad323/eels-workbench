@@ -3406,6 +3406,39 @@ test('absolute windows translate, resize, and keep numeric focus through Enter a
   assert.equal(await page.locator('.fit-window-band').count(),2);
 });
 
+test('unified ZLP protection brush adds one physical interval without changing automatic fit windows', async t => {
+  const {page,requests} = await openFixture(t,undefined,state=>{
+    linkedSpectrum(state);
+    const n = state.nodes[1];
+    n.block_id = 'zlp_fit';
+    n.params_values.window_mode = 'auto';
+    n.params_values.primary_windows = '';
+    n.window_editor.protected = [[32,40]];
+    n.window_editor.quiet = [[55,60]];
+    n.window_editor.upper = [[33,39]];
+    n.params_schema.push({name:'protect_windows',label:'信号保护区 (meV)',section:'能量区间',kind:'windows',default:''});
+  });
+  const svg=page.locator('.local-spectrum-plot');
+  await svg.locator('[data-region="protect_windows"]').waitFor();
+  assert.equal(await svg.locator('[data-region="quiet_windows"]').count(),1);
+  assert.equal(await svg.locator('[data-region="upper_windows"]').count(),1);
+  assert.equal(await page.locator('.local-residual-plot [data-region]').count(),0);
+  const select=page.getByRole('button',{name:'框选信号保护区 (meV)'});
+  await select.click();
+  await page.keyboard.press('Escape');
+  assert.equal(await select.getAttribute('aria-pressed'),'false');
+  await select.click();
+  const a=await svgPoint(svg,48+.7*570,180), b=await svgPoint(svg,48+.6*570,180);
+  const pending=page.waitForRequest(r=>r.method()==='PATCH',{timeout:3000});
+  await page.mouse.move(a.x,a.y); await page.mouse.down(); await page.mouse.move(b.x,b.y,{steps:4});
+  assert.equal(requests.filter(([m])=>m==='PATCH').length,0);
+  await page.mouse.up();
+  const patch=(await pending).postDataJSON().params;
+  assert.deepEqual(Object.keys(patch),['protect_windows']);
+  const [[lo,hi]]=patch.protect_windows;
+  assert.ok(Math.abs(lo-20)<1 && Math.abs(hi-40)<1);
+});
+
 test('window dragging requests local prefits; release stages the full fit once', async t => {
   const {page,requests}=await openFixture(t,undefined,linkedSpectrum);
   const previews=[];page.on('request',req=>{if(req.url().endsWith('/spectrum'))previews.push(req.postDataJSON());});

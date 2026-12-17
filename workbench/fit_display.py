@@ -14,6 +14,8 @@ def full_background_curve(pkt, indices):
     if pkt.background is None:
         return None
     existing = local_curve(pkt, pkt.background, indices)
+    if 'correction' in pkt.meta.get('zlp_fit', {}):
+        return existing  # never substitute the uncorrected analytic function in previews
     report = pkt.meta.get('toolbox_zlp', {})
     indices = pretrim_indices(pkt, indices)
     if ranges := pkt.meta.get(RANGES):

@@ -854,12 +854,20 @@ function buildBlockCardDOM(node, views = {}, keepControls = false) {
   const advanced = element("details", "advanced-params");
   advanced.appendChild(element("summary", "panel-title", "高级拟合设置"));
   const advancedBox = element("div", "params-box");
+  const groups = new Map();
   (node.params_schema || []).filter(spec => spec.kind !== "hidden").forEach(spec => {
     let value = node.params_values?.[spec.name] ?? spec.default;
     if (!value && node.window_editor && spec.name === "primary_windows" && !node.pending)
       value = node.window_editor.primary;
-    (spec.advanced ? advancedBox : pBox).appendChild(buildParamControlDOM(node, spec, value));
+    const row = buildParamControlDOM(node, spec, value);
+    if (!spec.advanced && spec.section) {
+      if (!groups.has(spec.section)) groups.set(spec.section, []);
+      groups.get(spec.section).push(row);
+    } else (spec.advanced ? advancedBox : pBox).appendChild(row);
   });
+  for (const name of ['函数设置','能量区间','可选约束','显示']) {
+    if (groups.has(name)) pBox.append(element('div','fit-section-title',name), ...groups.get(name));
+  }
   panel.appendChild(pBox);
   if (node.live_fit && node.spectrum_preview) panel.appendChild(displayRangesControls(node));
   if (["auto_partition","eels_image_partition"].includes(node.block_id) && node.params_values?.omitted_areas?.length) {
@@ -939,7 +947,8 @@ async function executeSelected(id, button) {
 function paramUnits(node, spec) {
   const axis = node.energy_axis, name = spec.name;
   const axisBased = ['zoom_halfwidth','half_width','override_dispersion','expected_edge_eV','manual_nudge_eV'].includes(name);
-  const mixed = node.block_id === 'zlp_toolbox_pearson' && ['initial_guess','lower_bounds','upper_bounds'].includes(name);
+  const mixed = (node.block_id === 'zlp_toolbox_pearson' || name.startsWith('toolbox_pearson_')) &&
+    ['initial_guess','lower_bounds','upper_bounds'].includes(name.replace(/^toolbox_pearson_/,''));
   const native = axisBased ? axis?.native : mixed ? 'meV' : spec.label.match(/meV|eV/)?.[0];
   const unit = ['meV','eV'].includes(native) && ['meV','eV'].includes(axis?.display) ? axis.display : null;
   const factor = !unit || native === unit ? 1 : unit === 'meV' ? 1000 : .001;
@@ -992,12 +1001,21 @@ function buildParamControlDOM(node, spec, value) {
   row.appendChild(labelLine);
 
   if (isWindows) {
-    row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId,
+    const auxiliary = ['protect_windows','quiet_windows','upper_windows'].includes(spec.name);
+    if (auxiliary) row.dataset.region = spec.name;
+    const pick = auxiliary && node.spectrum_preview ? (button, accept) => {
+      const view = document.getElementById('card-' + nodeId)?.querySelector('.spectrum-view');
+      view?.pickRegion(button, spec.name, accept);
+    } : null;
+    row.appendChild(FitWindowUI.intervals({ value, label: lbl.textContent, id: controlId, pick,
       factor:units.factor, step:FitWindowUI.channelStep(node.energy_axis, units.unit || 'meV', node.window_editor?.x, units.factor),
       onCommit: windows => {
         if (spec.name === "primary_windows") stageWindows(nodeId, windows || [], false);
-        else patchNodeParam(nodeId, { [spec.name]: windows, window_mode: "manual" });
+        else patchNodeParam(nodeId, { [spec.name]: windows });
       } }));
+    if (spec.name === 'upper_windows') row.append(element('small', 'param-note', '紫色 · ' + spec.description));
+    else if (auxiliary) row.append(element('small', 'param-note', spec.name === 'protect_windows'
+      ? '橙色 · 拟合时避开，保留有效域内的净谱。' : '绿色 · 只标记确信无信号的区间。'));
     return row;
   }
   if (spec.kind === "q_background_ranges") {
@@ -1059,6 +1077,8 @@ function buildParamControlDOM(node, spec, value) {
       if (spec.name === "window_mode" && ["split", "default", "auto"].includes(sel.value)) {
         patch.primary_windows = "";
       }
+      if (spec.name === 'fit_model' && sel.value === 'power' && FitWindowUI.parse(node.params_values.primary_windows).some(([a]) => a <= 0))
+        showToast('Power 仅支持正能侧，请调整主窗或选择默认窗。');
       patchNodeParam(nodeId, patch);
     });
     row.appendChild(sel);
@@ -1123,6 +1143,10 @@ function buildParamControlDOM(node, spec, value) {
     row.appendChild(txt);
   }
   if (spec.kind !== "slider") row.querySelector("input, select").id = controlId;
+  if (node.block_id === 'zlp_fit' && ['fit_model','peak_shape','local_fit','spline_loss','power_mode'].includes(spec.name) && spec.description)
+    row.append(element('small', 'param-note', spec.description));
+  if (node.block_id === 'zlp_fit' && spec.name === 'refine' && value)
+    row.append(element('small','param-note','平滑调节基础函数的局部倍率，只输出最外拟合窗之间的净谱。'));
   if (node.block_id === "eels_spatial_integrate" && spec.name === "register_members") {
     const note = element("small", "param-note", spec.description);
     note.id = controlId + "-note";

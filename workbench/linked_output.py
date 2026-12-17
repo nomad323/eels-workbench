@@ -65,7 +65,12 @@ def _fit_image(pkt, raw, params, slot, indices, title):
     elif slot == FIT:
         del curves['残差']
         factor = 1000. if pkt.coords.get('E') and pkt.coords['E'].unit == 'eV' else 1.
-        windows = [(lo / factor, hi / factor, '#3B82F6') for lo, hi in pkt.meta.get('window_editor', {}).get('primary', [])]
+        editor = pkt.meta.get('window_editor', {})
+        windows = [(lo / factor, hi / factor, color)
+                   for bands, color in ((editor.get('effective', editor.get('primary', [])), '#3B82F6'),
+                                        (editor.get('protected', []), '#EA850B'), (editor.get('quiet', []), '#059669'),
+                                        (editor.get('upper', []), '#9333EA'))
+                   for lo, hi in bands]
     else:
         residual, ylabel = apply_energy_display_weight(e, curves['残差'], params.get('weight_mode', 'none'))
         curves = {'有符号残差': residual}

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr
 from .backend_job import run_job
 from .browser_launch import ROUTE as LAUNCH_ROUTE, mount_login
 from .block_spec import BLOCK_REGISTRY
+from .blocks import catalog_blocks
 from .chat_paths import projects
 from .experience import LIMIT, read_guide, update_guide
 from .fit_jobs import FitCancelled
@@ -168,12 +169,12 @@ def mount_chat(app, engine, url, access_key, *, launch_ticket=None):
                         'all_axes': b.requires_all_axes, 'any_axes': b.requires_any_axes,
                         'haadf': b.requires_haadf, 'min_spatial_dims': b.requires_min_spatial_dims,
                         'params': [p.to_dict() for p in b.params]}
-            return {'recipe': engine.export_recipe_dict(), 'blocks': {k:b.summary for k,b in BLOCK_REGISTRY.items()}}
+            return {'recipe': engine.export_recipe_dict(), 'blocks': {b.block_id:b.summary for b in catalog_blocks()}}
 
     @router.get('/blocks')
     def blocks(block: str | None = None):
         if block is None:
-            return {k:b.summary for k,b in BLOCK_REGISTRY.items()}
+            return {b.block_id:b.summary for b in catalog_blocks()}
         if block not in BLOCK_REGISTRY:
             raise HTTPException(404, '没有该积木')
         return BLOCK_REGISTRY[block].to_catalog_item()

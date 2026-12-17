@@ -107,10 +107,10 @@ def prepare_template(pkt, params):
                           reference_q_matches_sample_verified=False, normalized_to="template peak; fitted A is count scale, not transmission")
 
 
-def compute_vacuum(pkt, params, ctx):
+def compute_vacuum(pkt, params, ctx, *, selection=None):
     if pkt.meta.get("source_role") == "alignment_reference":
         raise ValueError("零峰绑定仅用于能量对齐，不参与背景扣除")
-    primary, editor, notes = resolve_windows(pkt, params)
+    primary, editor, notes = selection or resolve_windows(pkt, params)
     mode = params.get("vacuum_mode", "direct")
     if mode not in ("direct", "voigt"):
         raise ValueError("未知真空模型")
